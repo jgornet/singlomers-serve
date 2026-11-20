@@ -1,0 +1,48 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "singlomers-serve"
+version = "0.1.0"
+description = "An HTTP server for 1 singlomers model, made to be minted and restored by Cedana."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    # The pinned commit names the exact model code in the image.
+    "singlomers[spatial,sklearn] @ git+ssh://git@github.com/jgornet/singlomers.git@f03e4f65e818f7c9ca47c1e695648a737a485355",
+    "torch==2.7.0",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+]
+
+[project.optional-dependencies]
+testing = ["pytest", "httpx"]
+quality = ["ruff==0.14.10"]
+
+[project.scripts]
+singlomers-serve = "singlomers_serve.cli:main"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/singlomers_serve"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.ruff]
+target-version = "py311"
+line-length = 119
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "SIM", "C4"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
