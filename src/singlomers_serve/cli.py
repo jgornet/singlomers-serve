@@ -19,6 +19,12 @@ def parse(argv=None) -> argparse.Namespace:
     parser.add_argument("--classifier", help="A skops file of a tissue classifier. Classification needs it.")
     parser.add_argument("--device", help="Defaults to cuda:0 when there is a GPU, else cpu.")
     parser.add_argument("--threads", type=int, help="CPU threads. Defaults to the CPU limit of the container.")
+    parser.add_argument("--s3-credentials", help="An AWS credentials file for the URI form, read for each request.")
+    parser.add_argument("--s3-endpoint", help="The S3 endpoint URL. Defaults to AWS.")
+    parser.add_argument("--s3-region", help="The S3 region.")
+    parser.add_argument(
+        "--max-uri-bytes", type=int, default=8 * 2**30, help="The largest input object of the URI form."
+    )
     return parser.parse_args(argv)
 
 
@@ -33,6 +39,7 @@ def main(argv=None) -> None:
 
     from .app import create_app
     from .server import Server
+    from .storage import S3Settings
 
     apply_torch_threads(threads)
     device = args.device or ("cuda:0" if torch.cuda.is_available() else "cpu")
@@ -57,7 +64,8 @@ def main(argv=None) -> None:
         time.perf_counter() - loaded,
     )
     # 1 process, no reload: there is 1 process to dump.
-    uvicorn.run(create_app(server), host=args.host, port=args.port, workers=1, access_log=False)
+    s3 = S3Settings(args.s3_credentials, args.s3_endpoint, args.s3_region, args.max_uri_bytes)
+    uvicorn.run(create_app(server, s3), host=args.host, port=args.port, workers=1, access_log=False)
 
 
 if __name__ == "__main__":
