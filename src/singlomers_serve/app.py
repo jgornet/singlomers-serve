@@ -5,6 +5,7 @@ server is ready. The server starts to listen only after the warm-up pass, so a l
 """
 
 import asyncio
+import json
 
 from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
@@ -12,11 +13,13 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
 from . import tissue
 from .server import TASKS, Server, TaskError, parse_arguments, timed
+from .storage import S3Settings, run_uri
 
 CELLS_HEADER = "x-singlomers-cells"
 
 
-def create_app(server: Server) -> FastAPI:
+def create_app(server: Server, s3: S3Settings | None = None) -> FastAPI:
+    s3 = s3 or S3Settings()
     app = FastAPI(title="singlomers-serve", docs_url=None, redoc_url=None, openapi_url=None)
     # The pipeline needs batch_size=1, and 1 GPU has 1 model: 1 request at a time.
     lock = asyncio.Lock()
@@ -42,13 +45,16 @@ def create_app(server: Server) -> FastAPI:
         try:
             arguments = parse_arguments(task, dict(request.query_params))
             content_type = request.headers.get("content-type", "").split(";")[0].strip()
-            if content_type != tissue.H5AD:
-                raise TaskError(415, f"the content type must be {tissue.H5AD}")
             data = await request.body()
+            if content_type == tissue.H5AD:
+                function = lambda: server.run(task, data, arguments)  # noqa: E731
+            elif content_type == "application/json":
+                payload = _json(data)
+                function = lambda: run_uri(server, task, payload, arguments, s3)  # noqa: E731
+            else:
+                raise TaskError(415, f"the content type must be {tissue.H5AD} or application/json")
             async with lock:
-                result = await run_in_threadpool(
-                    timed, server.metrics, task, lambda: server.run(task, data, arguments)
-                )
+                result = await run_in_threadpool(timed, server.metrics, task, function)
         except TaskError as error:
             return _error(error.status, str(error))
         finally:
@@ -57,6 +63,13 @@ def create_app(server: Server) -> FastAPI:
         return Response(result.body, media_type=result.media_type, headers={CELLS_HEADER: str(result.cells)})
 
     return app
+
+
+def _json(data: bytes):
+    try:
+        return json.loads(data)
+    except ValueError as error:
+        raise TaskError(400, f"the body is not JSON: {error}") from error
 
 
 def _error(status: int, message: str) -> JSONResponse:

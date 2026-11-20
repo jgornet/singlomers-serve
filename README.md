@@ -28,6 +28,25 @@ The body has `Content-Type: application/x-hdf5`. The query string has the pipeli
 `gene_key` (an `adata.var` column with the gene IDs, or `index`) and, for embedding, `with_centre_cells`. Each
 task response has the header `x-singlomers-cells`. Classification needs `--classifier <skops file>`.
 
+## The URI form
+
+A tissue larger than the 256 MiB body limit of Switchyard goes through S3. The request has
+`Content-Type: application/json` and the same query string:
+
+```json
+{"input_uri": "s3://bucket/in.h5ad", "output_uri": "s3://bucket/out.npy"}
+```
+
+Embedding and simulation write the output to `output_uri` and return `{"output_uri": ..., "cells": N}`.
+Classification returns the probabilities and needs no `output_uri`. The server reads an object of up to
+`--max-uri-bytes` (default 8 GiB) and returns 413 for a larger one, 400 for a URI that is not `s3://`, and 502
+when S3 refuses a read or a write.
+
+Start the server with `--s3-credentials <file>`, an AWS credentials file with a `[default]` profile, and
+`--s3-endpoint <url>` for a store other than AWS. The server reads the file and builds a new S3 client for each
+request and closes the client after it. A mint then holds no open S3 connection and no client with a key, and a
+rotated key works without a new mint.
+
 ## Settings for a checkpoint
 
 The server sets the thread count from the CPU limit of the container before `torch` loads, sets
