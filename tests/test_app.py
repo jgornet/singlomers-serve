@@ -140,3 +140,9 @@ def test_metrics_count_requests_and_cells(client, body):
     assert "singlomers_requests_in_flight 0" in text
     assert 'singlomers_requests_total{task="embedding",status="200"}' in text
     assert 'singlomers_cells_total{task="embedding"}' in text
+
+
+def test_the_model_id_is_the_name_of_the_linked_directory(model_dir, tmp_path):
+    link = tmp_path / "current"
+    link.symlink_to(model_dir)
+    assert Server.load(link, ["embedding"], "cpu").model_id == model_dir.name
