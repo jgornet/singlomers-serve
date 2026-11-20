@@ -111,7 +111,8 @@ class Server:
         architecture = (config.architectures or ["CIFMForMaskedCellModeling"])[0]
         model = getattr(singlomers, architecture).from_pretrained(path).eval()
         classifier = singlomers.load_tissue_classifier(classifier_path) if classifier_path else None
-        return cls(model, model_id or Path(str(path)).name, tasks, device, classifier)
+        # The image links /models/current to the model directory. The id is the name of the directory.
+        return cls(model, model_id or Path(str(path)).resolve().name, tasks, device, classifier)
 
     def warm_up(self) -> None:
         """Run each task 1 time on a synthetic tissue. A mint then holds the CUDA context, the cuBLAS handles and
