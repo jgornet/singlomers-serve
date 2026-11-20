@@ -23,9 +23,12 @@ def cpu_limit() -> int:
     return max(1, len(os.sched_getaffinity(0)))
 
 
-def prepare_process(threads: int | None = None) -> int:
+def prepare_process(threads: int | None = None, deterministic: bool = False) -> int:
     """Set the environment for a checkpoint. Call it before `import torch`. Returns the thread count."""
     threads = threads or cpu_limit()
+    if deterministic:
+        # cuBLAS reads this when it creates its handle. torch.use_deterministic_algorithms() needs it.
+        os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
     for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         os.environ[name] = str(threads)
     # No connection to the Hub at load time, and none open at dump time. The weights are in the image.

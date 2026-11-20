@@ -11,7 +11,7 @@ uv sync
 uv run singlomers-serve --model /models/cifm-v1-100m-data-v1-23m --port 8000
 ```
 
-The server loads the model, runs 1 warm-up pass on a synthetic tissue of 512 cells, releases the allocator
+The server loads the model, runs 1 warm-up pass on a synthetic tissue of 128 cells, releases the allocator
 cache and then starts to listen.
 
 | Method | Path                         | Body in    | Body out                  |

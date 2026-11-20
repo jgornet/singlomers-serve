@@ -52,3 +52,31 @@ def test_the_pipelines_get_no_worker_processes(model_dir):
         """
     )
     assert output == "True"
+
+
+def test_deterministic_sets_the_cublas_workspace():
+    output = run(
+        """
+        import os
+        from singlomers_serve.process import prepare_process
+        prepare_process(2, deterministic=True)
+        print(os.environ["CUBLAS_WORKSPACE_CONFIG"])
+        """
+    )
+    assert output == ":4096:8"
+
+
+def test_each_task_releases_the_gpu_cache(model_dir):
+    output = run(
+        f"""
+        import torch
+        calls = []
+        torch.cuda.is_initialized = lambda: True
+        torch.cuda.empty_cache = lambda: calls.append(1)
+        from singlomers_serve.server import Server
+        server = Server.load({str(model_dir)!r}, ["embedding", "simulation"], "cpu")
+        server.warm_up()
+        print(len(calls))
+        """
+    )
+    assert output == "2"
