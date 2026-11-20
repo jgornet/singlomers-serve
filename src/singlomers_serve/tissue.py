@@ -34,10 +34,12 @@ def write_npy(array: np.ndarray) -> bytes:
     return buffer.getvalue()
 
 
-def synthetic_tissue(num_genes: int, num_cells: int = 512, seed: int = 0):
+def synthetic_tissue(num_genes: int, num_cells: int = 128, seed: int = 0):
     """A tissue of 1 sample with random expressions and coordinates, for the warm-up pass.
 
-    The cells are on a square of 200 x 200 units, so a radius of 20 gives about 16 neighbors for each cell.
+    The density is 1 cell for each 78 square units, so a radius of 20 gives about 16 neighbors for each cell.
+    128 cells on all the 18,289 genes of the cifm-v1-100m model need about 1 GB of GPU memory at the peak, in the
+    deterministic mode too. 512 cells need 14 GB, and more than 23 GB in the deterministic mode.
     """
     import anndata
     from scipy.sparse import csr_matrix
@@ -48,5 +50,6 @@ def synthetic_tissue(num_genes: int, num_cells: int = 512, seed: int = 0):
     totals = counts.sum(axis=1, keepdims=True)
     expressions = np.log1p(counts / totals * 1e4).astype(np.float32)
     adata = anndata.AnnData(X=csr_matrix(expressions))
-    adata.obsm["spatial"] = rng.uniform(0.0, 200.0, size=(num_cells, 2)).astype(np.float32)
+    side = 200.0 * (num_cells / 512) ** 0.5
+    adata.obsm["spatial"] = rng.uniform(0.0, side, size=(num_cells, 2)).astype(np.float32)
     return adata

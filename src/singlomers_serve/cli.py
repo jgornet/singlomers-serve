@@ -19,6 +19,11 @@ def parse(argv=None) -> argparse.Namespace:
     parser.add_argument("--classifier", help="A skops file of a tissue classifier. Classification needs it.")
     parser.add_argument("--device", help="Defaults to cuda:0 when there is a GPU, else cpu.")
     parser.add_argument("--threads", type=int, help="CPU threads. Defaults to the CPU limit of the container.")
+    parser.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="Deterministic GPU kernels: the same input gives the same bytes, at about 1.5 times the latency.",
+    )
     parser.add_argument("--s3-credentials", help="An AWS credentials file for the URI form, read for each request.")
     parser.add_argument("--s3-endpoint", help="The S3 endpoint URL. Defaults to AWS.")
     parser.add_argument("--s3-region", help="The S3 region.")
@@ -31,7 +36,7 @@ def parse(argv=None) -> argparse.Namespace:
 def main(argv=None) -> None:
     args = parse(argv)
     # Before torch is imported: OpenMP reads the thread count 1 time.
-    threads = prepare_process(args.threads)
+    threads = prepare_process(args.threads, deterministic=args.deterministic)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
     import torch
@@ -42,6 +47,8 @@ def main(argv=None) -> None:
     from .storage import S3Settings
 
     apply_torch_threads(threads)
+    if args.deterministic:
+        torch.use_deterministic_algorithms(True)
     device = args.device or ("cuda:0" if torch.cuda.is_available() else "cpu")
     tasks = [task for task in args.tasks.split(",") if task]
 
@@ -51,15 +58,13 @@ def main(argv=None) -> None:
     server.warm_up()
     if device.startswith("cuda"):
         torch.cuda.synchronize()
-        # The warm-up of 512 cells leaves about 15 GB in the allocator cache of the cifm-v1-100m model. A mint
-        # copies all of it. The CUDA context and the library handles stay, and they are the slow part.
-        torch.cuda.empty_cache()
     logger.info(
-        "model %s on %s, tasks %s, %d threads: load %.1f s, warm-up %.1f s",
+        "model %s on %s, tasks %s, %d threads, deterministic %s: load %.1f s, warm-up %.1f s",
         server.model_id,
         device,
         sorted(server.pipelines),
         threads,
+        args.deterministic,
         loaded - start,
         time.perf_counter() - loaded,
     )
