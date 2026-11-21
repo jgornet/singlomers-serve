@@ -4,7 +4,7 @@
 #     --secret id=hf_token,src=$HOME/.cache/huggingface/token \
 #     --build-arg MODEL_REPO=jamesgornet/cifm-v1-100m-data-v1-23m \
 #     --build-arg MODEL_REVISION=a6409b6d9aa14e534d417a51ef983d9063fa5d1d \
-#     -t cr.jamesgornet.com/library/singlomers-serve:cifm-v1-100m-data-v1-23m-<commit> .
+#     -t cr.jamesgornet.com/singlomers/singlomers-serve:cifm-v1-100m-data-v1-23m-<commit> .
 # Neither the key nor the token is in a layer of the image.
 
 FROM ubuntu:24.04 AS build
