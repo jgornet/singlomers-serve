@@ -43,5 +43,9 @@ COPY --from=weights /models /models
 ARG MODEL_REPO
 ENV PATH=/opt/venv/bin:$PATH MODEL_DIR=/models
 RUN ln -s "/models/${MODEL_REPO##*/}" /models/current
+# cedana-gpu's GPU dedup dlopens libnvrtc by name. The torch wheels keep it in the venv, outside the
+# loader's search path, so a checkpoint with dedup on fails ("GpuMemHash unavailable") without this.
+RUN echo /opt/venv/lib/python3.12/site-packages/nvidia/cuda_nvrtc/lib > /etc/ld.so.conf.d/cuda-nvrtc.conf \
+    && ldconfig
 EXPOSE 8000
 ENTRYPOINT ["singlomers-serve", "--model", "/models/current"]
