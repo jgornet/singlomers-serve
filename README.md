@@ -47,6 +47,59 @@ Start the server with `--s3-credentials <file>`, an AWS credentials file with a 
 request and closes the client after it. A mint then holds no open S3 connection and no client with a key, and a
 rotated key works without a new mint.
 
+## A demonstration of the 3 tasks
+
+`scripts/demo_tasks.py` runs the 3 tasks on a public tumour and scores each task against a control. The data are
+the 10x Genomics Xenium FFPE human breast cancer sections: 2 sections of 1 tumour, 313 genes and 1 row for each
+cell. The script downloads 44 MB. Section 1 is the reference. Section 2 is the query: the server gets
+no cell type of it.
+
+```bash
+uv run python scripts/demo_tasks.py --model /models/cifm-v1-100m-data-v1-23m
+uv run python scripts/demo_tasks.py --url http://127.0.0.1:8000
+INFERENCE_KEY=ck_... uv run python scripts/demo_tasks.py --url https://<host>/v1/models/<logical model>
+```
+
+With `--model`, the script starts a server on a free port, and starts it again with the classifier that it fits.
+With `--url`, the script uses an `http://` or `https://` endpoint on any host: a server, or a model on
+Switchyard. It appends `/v1/tissue/<task>` to the URL. When `INFERENCE_KEY` is set, each request has the header
+`Authorization: Bearer <key>`, and the script sends the key only over HTTPS or to this machine. For a certificate
+of a private certificate authority, set `REQUESTS_CA_BUNDLE` to the CA file. `--timeout` sets the read timeout of
+a request, 3600 s by default. Classification needs an endpoint that was started with
+`--classifier <out>/classifier.skops`. The script writes `results.json`, `query.png` and
+`classifier.skops` to `--out`, and exits with status 1 when a check fails.
+
+The results of 2026-11-30 on 1 RTX 3090 Ti, with `cifm-v1-100m-data-v1-23m` and the default 2 mm by 2 mm part of
+each section (22,236 reference cells and 16,913 query cells), in 4 min 50 s:
+
+| Task           | Score on the query                                          | Server | Baseline | Control |
+|----------------|-------------------------------------------------------------|--------|----------|---------|
+| embedding      | R2 of the share of each class in the cells within 50 um     | 0.88   | 0.89     | 0.69    |
+| classification | Accuracy on 8 classes                                       | 0.75   | 0.70     | 0.35    |
+| simulation     | Median Pearson r of a gene with the measured expression     | 0.25   | 0.24     | 0.00    |
+
+- Embedding describes the neighbourhood of each cell. A linear model reads the classes of the cells near a cell
+  from the embedding of the cell. The baseline is the mean expression within 40 um, and the control is the
+  expression of the cell alone.
+- Classification gives the class at a position from the neighbours of the cell. The baseline is a classifier on
+  the mean expression of the neighbours, and the control is the most frequent class.
+- Simulation predicts the expression of a cell from its neighbours. The baseline is the mean of the neighbours,
+  and the control is the same request with the positions of the cells shuffled. The Pearson r of a cell over its
+  genes is 0.50 for the server and 0.54 for the baseline.
+
+Each check compares the server with its control. A baseline uses no model, and it is there to read the score: the
+model is 4.8 points above its baseline on classification, and within 0.01 of its baseline on the 2 other scores.
+
+Notes:
+
+- The model reads cells that are about 20 um apart. For Visium spots, which are 100 um apart, the simulation
+  output has no relation to the measured expression: the median Pearson r of a gene is 0.00 on section 151673 of
+  the public DLPFC data. The Parkinson's example of `singlomers` uses a checkpoint that is fine-tuned on spots.
+- The script fits a logistic regression on scaled embeddings. The SGD classifier of
+  `singlomers.fit_tissue_classifier()` reads embeddings that are not scaled, and its accuracy on these data
+  changes with its seed: 0.50 to 0.69 for 5 seeds.
+- A request of 16,913 cells and 313 genes takes 29 s to 43 s.
+
 ## Settings for a checkpoint
 
 The server sets the thread count from the CPU limit of the container before `torch` loads, sets
