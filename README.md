@@ -100,6 +100,38 @@ Notes:
   changes with its seed: 0.50 to 0.69 for 5 seeds.
 - A request of 16,913 cells and 313 genes takes 29 s to 43 s.
 
+## On a Cedana Token Factory cluster
+
+The Token Factory serves the model as a `Model` with `engine: singlomers`. The spoke runs the image with the
+`cedana` runtime, mints the server once it is ready and no request is in flight, parks it when it is idle, and
+restores it on the next request. Switchyard forwards each request to the server with no change.
+`deploy/token-factory/cifm-v1-100m-data-v1-23m.yaml` has the Model and its Policy: 1 replica at most, 1 request
+at a time, and a park after 5 minutes without demand.
+
+The spoke needs these, in the namespace of the Model:
+
+| Name                     | What                                                                                        |
+|--------------------------|---------------------------------------------------------------------------------------------|
+| Chart value `spoke.singlomers.image` | The image by digest. It must hold the weights of `repo` at `revision`. A Model can set `image` instead |
+| Secret `singlomers-pull` | The pull secret of the private registry                                                     |
+| Secret `singlomers-s3`   | Optional. An AWS credentials file under the key `credentials`, for the URI form            |
+| A caller key             | 1 entry of the Secret `tokenfactory-keys` in the namespace of the spoke, such as the output of `openssl rand -hex 24` |
+
+For the URI form, put `--s3-endpoint` and `--s3-region` of a store other than AWS in the `engineArgs` of the
+Model. The arguments are part of the checkpoint name, so a change gives a new mint.
+
+```bash
+kubectl apply -f deploy/token-factory/cifm-v1-100m-data-v1-23m.yaml
+SWITCHYARD_URL=http://127.0.0.1:30400 INFERENCE_KEY=<key> \
+  scripts/mint-model.sh --park-after 1m deploy/token-factory/cifm-v1-100m-data-v1-23m.yaml tissue.h5ad
+INFERENCE_KEY=<key> uv run python scripts/demo_tasks.py \
+  --url http://127.0.0.1:30400/v1/models/cifm-v1-100m-data-v1-23m
+```
+
+`scripts/mint-model.sh` wakes the model with a request, waits for the mint and the park, wakes it again and
+compares the 2 outputs. It passes when the largest difference is at most 1e-5 of the largest cold value and the
+spoke shows the checkpoint as verified. A tissue for it comes from `golden_tissue()` in `scripts/golden_request.py`.
+
 ## Settings for a checkpoint
 
 The server sets the thread count from the CPU limit of the container before `torch` loads, sets
