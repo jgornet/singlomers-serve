@@ -1,0 +1,27 @@
+# The singlomers model cifm-v1-100m-data-v1-23m on a Cedana Token Factory cluster.
+# The spoke runs the image of its flag --singlomers-image (chart value spoke.singlomers.image);
+# that image must hold the weights of repo at revision. Set spec.image to run another image.
+apiVersion: tokenfactory.cedana.ai/v1alpha1
+kind: Model
+metadata:
+  name: cifm-v1-100m-data-v1-23m
+  namespace: cedana-inference
+spec:
+  engine: singlomers
+  repo: jamesgornet/cifm-v1-100m-data-v1-23m
+  revision: a6409b6d9aa14e534d417a51ef983d9063fa5d1d
+  gpus: 1
+---
+# The server takes 1 request at a time, and 1 GPU holds 1 model.
+apiVersion: tokenfactory.cedana.ai/v1alpha1
+kind: Policy
+metadata:
+  name: singlomers
+  namespace: cedana-inference
+spec:
+  order: 0
+  match: {models: [cifm-v1-100m-data-v1-23m]}
+  scale: {replicas: {min: 0, max: 1}, perReplica: 1}
+  wake: {queue: 8}
+  park: {after: 5m}
+  gpus: {priority: 0, budget: 1}
