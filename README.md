@@ -57,7 +57,8 @@ no cell type of it.
 ```bash
 uv run python scripts/demo_tasks.py --model /models/cifm-v1-100m-data-v1-23m
 uv run python scripts/demo_tasks.py --url http://127.0.0.1:8000
-INFERENCE_KEY=ck_... uv run python scripts/demo_tasks.py --url https://<host>/v1/models/<logical model>
+INFERENCE_KEY=<key> uv run python scripts/demo_tasks.py --token-factory cifm-v1-100m-data-v1-23m
+INFERENCE_KEY=<key> uv run python scripts/demo_tasks.py --url https://<host>/v1/models/<logical model>
 ```
 
 With `--model`, the script starts a server on a free port, and starts it again with the classifier that it fits.
@@ -68,6 +69,11 @@ of a private certificate authority, set `REQUESTS_CA_BUNDLE` to the CA file. `--
 a request, 3600 s by default. Classification needs an endpoint that was started with
 `--classifier <out>/classifier.skops`. The script writes `results.json`, `query.png` and
 `classifier.skops` to `--out`, and exits with status 1 when a check fails.
+
+With `--token-factory <model>`, the script calls the model on a Cedana Token Factory cluster through Switchyard, at
+`SWITCHYARD_URL` (default `http://127.0.0.1:30400`), with a key of `tokenfactory-keys` in `INFERENCE_KEY`. It
+checks first that Switchyard lists the model, and it sends a request again after a 503 with `Retry-After`, for a
+model that wakes. It runs embedding and simulation: a Model has no place for the file of a fitted classifier.
 
 The results of 2026-11-30 on 1 RTX 3090 Ti, with `cifm-v1-100m-data-v1-23m` and the default 2 mm by 2 mm part of
 each section (22,236 reference cells and 16,913 query cells), in 4 min 50 s:
@@ -124,8 +130,7 @@ Model. The arguments are part of the checkpoint name, so a change gives a new mi
 kubectl apply -f deploy/token-factory/cifm-v1-100m-data-v1-23m.yaml
 SWITCHYARD_URL=http://127.0.0.1:30400 INFERENCE_KEY=<key> \
   scripts/mint-model.sh --park-after 1m deploy/token-factory/cifm-v1-100m-data-v1-23m.yaml tissue.h5ad
-INFERENCE_KEY=<key> uv run python scripts/demo_tasks.py \
-  --url http://127.0.0.1:30400/v1/models/cifm-v1-100m-data-v1-23m
+INFERENCE_KEY=<key> uv run python scripts/demo_tasks.py --token-factory cifm-v1-100m-data-v1-23m
 ```
 
 `scripts/mint-model.sh` wakes the model with a request, waits for the mint and the park, wakes it again and
