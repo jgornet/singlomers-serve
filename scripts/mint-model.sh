@@ -15,6 +15,7 @@
 #   SWITCHYARD_URL    e.g. http://127.0.0.1:30400
 #   INFERENCE_KEY     a key of the Secret tokenfactory-keys
 #   SPOKE_NAMESPACE   namespace of the spoke (default cedana-token-factory)
+#   KUBE_CONTEXT      kubectl context of the cluster (default the current context)
 #   PYTHON            a Python with numpy, for the comparison (default python3)
 #   TIMEOUT           seconds to wait for each state (default 900)
 #   WORKDIR           where outputs go (default a new temporary directory)
@@ -51,6 +52,7 @@ SPOKE="/api/v1/namespaces/${SPOKE_NAMESPACE:-cedana-token-factory}/services/toke
 QUERY="gene_key=index&radius=20&min_cells_per_sample=1"
 TOLERANCE="1e-5"
 
+kubectl() { command kubectl ${KUBE_CONTEXT:+--context "$KUBE_CONTEXT"} "$@"; }
 log() { printf '%s %s\n' "$(date +%T)" "$*" >&2; }
 now_ms() { date +%s%3N; }
 
@@ -130,6 +132,13 @@ fi
 if [[ -n "$uri_prefix" ]]; then
   aws s3 cp --quiet "$tissue" "${uri_prefix%/}/tissue.h5ad"
 fi
+
+# Switchyard learns a new Model from its next poll of the spoke's routes.
+deadline=$(($(date +%s) + 60))
+until curl -sS "${SWITCHYARD_URL%/}/v1/models" | jq -e --arg id "$logical_model" 'any(.data[]; .id == $id)' >/dev/null; do
+  (($(date +%s) > deadline)) && { log "Switchyard does not list $logical_model"; exit 1; }
+  sleep 1
+done
 
 # The first request wakes the Model cold. Its time has the cold start and,
 # when the mint is due before the request reaches the server, the mint wait
