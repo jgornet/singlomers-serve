@@ -2,7 +2,8 @@
 
     python scripts/demo_tasks.py --model /models/cifm-v1-100m-data-v1-23m
     python scripts/demo_tasks.py --url http://127.0.0.1:8000
-    INFERENCE_KEY=ck_... python scripts/demo_tasks.py --url https://<host>/v1/models/<logical model>
+    INFERENCE_KEY=<key> python scripts/demo_tasks.py --token-factory cifm-v1-100m-data-v1-23m
+    INFERENCE_KEY=<key> python scripts/demo_tasks.py --url https://<host>/v1/models/<logical model>
 
 The data are the 10x Genomics Xenium FFPE human breast cancer sections of Janesick et al. 2023: 2 sections of 1
 tumour, 313 genes, the position of each cell in micrometres, and a cell type for each cell. The script downloads
@@ -29,6 +30,12 @@ script appends `/v1/tissue/<task>` to the URL. When `INFERENCE_KEY` is set, each
 `Authorization: Bearer <key>`, and the script sends the key only over HTTPS or to this machine. For a server
 certificate of a private certificate authority, set `REQUESTS_CA_BUNDLE` to the CA file. Classification needs an
 endpoint that was started with `--classifier <out>/classifier.skops`, the file of an earlier run.
+
+With --token-factory, the script calls a Model with `engine: singlomers` of a Cedana Token Factory cluster through
+its Switchyard, at `SWITCHYARD_URL` (default `http://127.0.0.1:30400`). `INFERENCE_KEY` is a key of the Secret
+`tokenfactory-keys`. The script first checks that Switchyard lists the model as a pass-through model. A parked model
+wakes on the first request. When Switchyard answers 503 with `Retry-After`, the script sends the request again. The
+default tasks are embedding and simulation: a Model has no place for the file of a fitted classifier.
 """
 
 import argparse
@@ -222,15 +229,24 @@ class Client:
 
     def post(self, task: str, adata: anndata.AnnData, **arguments) -> bytes:
         start = time.perf_counter()
-        try:
-            response = self.session.post(
-                f"{self.url}/v1/tissue/{task}",
-                params={**self.arguments, **arguments},
-                data=to_h5ad(adata),
-                timeout=self.timeout,
-            )
-        except requests.RequestException as error:
-            raise TaskFailed(None, f"{type(error).__name__}: {error}") from error
+        body = to_h5ad(adata)
+        while True:
+            try:
+                response = self.session.post(
+                    f"{self.url}/v1/tissue/{task}",
+                    params={**self.arguments, **arguments},
+                    data=body,
+                    timeout=self.timeout,
+                )
+            except requests.RequestException as error:
+                raise TaskFailed(None, f"{type(error).__name__}: {error}") from error
+            # Switchyard answers 503 with Retry-After while a model it queued for is still waking.
+            retry = response.headers.get("retry-after", "")
+            waited = time.perf_counter() - start
+            if response.status_code != 503 or not retry.isdigit() or waited + int(retry) > self.timeout[1]:
+                break
+            print(f"  {task}: 503 from the endpoint, again in {retry} s", flush=True)
+            time.sleep(int(retry))
         if not response.ok:
             raise TaskFailed(response.status_code, response.text[:300])
         body = response.content
@@ -497,12 +513,33 @@ def report(results: list[dict]) -> None:
         print(f"  check: {result['check']}")
 
 
+def token_factory_url(model: str) -> str:
+    """The Switchyard path of `model`, after a check that Switchyard forwards requests for it."""
+    switchyard = os.environ.get("SWITCHYARD_URL", "http://127.0.0.1:30400").rstrip("/")
+    if not os.environ.get("INFERENCE_KEY"):
+        raise ValueError("set INFERENCE_KEY to a key of the Secret tokenfactory-keys")
+    try:
+        listed = requests.get(f"{switchyard}/v1/models", timeout=30).json().get("data", [])
+    except (requests.RequestException, ValueError) as error:
+        raise ValueError(f"no model list from Switchyard at {switchyard}: {error}") from error
+    kinds = {entry.get("id"): entry.get("api_kind") for entry in listed}
+    if model not in kinds:
+        raise ValueError(f"Switchyard at {switchyard} does not list {model}. Apply its Model, or set SWITCHYARD_URL")
+    if kinds[model] != "http":
+        raise ValueError(f"{model} is a chat model on Switchyard, not a singlomers Model")
+    return f"{switchyard}/v1/models/{model}"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--model", help="Directory of a saved singlomers model. The script starts a server.")
     target.add_argument("--url", help="An http:// or https:// endpoint: a server, or a model on Switchyard.")
-    parser.add_argument("--tasks", default=",".join(TASKS), help="Comma-separated tasks.")
+    target.add_argument(
+        "--token-factory", metavar="MODEL",
+        help="The logical model of a singlomers Model on a Token Factory cluster, called through its Switchyard.",
+    )  # fmt: skip
+    parser.add_argument("--tasks", help="Comma-separated tasks. The default is all, or embedding and simulation.")
     parser.add_argument("--data", default="~/.cache/singlomers-serve/demo-data", help="Directory of the downloads.")
     parser.add_argument("--out", default="~/.cache/singlomers-serve/demo-out", help="Directory of the results.")
     parser.add_argument(
@@ -515,7 +552,15 @@ def main() -> int:
     parser.add_argument("--device", help="The device of the server that the script starts.")
     parser.add_argument("--timeout", type=float, default=3600.0, help="The read timeout of a request, in seconds.")
     args = parser.parse_args()
-    tasks = [task for task in args.tasks.split(",") if task]
+    if args.token_factory:
+        try:
+            args.url = token_factory_url(args.token_factory)
+        except ValueError as error:
+            parser.error(str(error))
+        if args.tasks and "classification" in args.tasks.split(","):
+            parser.error("a Token Factory Model has no fitted classifier: use the tasks embedding and simulation")
+    default = [task for task in TASKS if not (args.token_factory and task == "classification")]
+    tasks = [task for task in (args.tasks or ",".join(default)).split(",") if task]
     if unknown := sorted(set(tasks) - set(TASKS)):
         parser.error(f"unknown tasks {unknown}. The tasks are {list(TASKS)}")
     arguments = {"radius": args.radius}
