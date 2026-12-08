@@ -111,8 +111,7 @@ Notes:
 The Token Factory serves the model as a `Model` with `engine: singlomers`. The spoke runs the image with the
 `cedana` runtime, mints the server once it is ready and no request is in flight, parks it when it is idle, and
 restores it on the next request. Switchyard forwards each request to the server with no change.
-`deploy/token-factory/cifm-v1-100m-data-v1-23m.yaml` has the Model and its Policy: 1 replica at most, 1 request
-at a time, and a park after 5 minutes without demand.
+`deploy/token-factory/cifm-v1-100m-data-v1-23m.yaml` has the Model, its contract Policy (1 replica at most, 1 request at a time, and a park after 5 minutes without demand) and the `Workload` `singlomers-check`.
 
 The spoke needs these, in the namespace of the Model:
 
@@ -121,13 +120,24 @@ The spoke needs these, in the namespace of the Model:
 | Chart value `spoke.singlomers.image` | The image by digest. It must hold the weights of `repo` at `revision`. A Model can set `image` instead |
 | Secret `singlomers-pull` | The pull secret of the private registry                                                     |
 | Secret `singlomers-s3`   | Optional. An AWS credentials file under the key `credentials`, for the URI form            |
-| A caller key             | 1 entry of the Secret `tokenfactory-keys` in the namespace of the spoke, such as the output of `openssl rand -hex 24` |
+| A caller key             | Issued for the `Workload` `singlomers-check` through the spoke API (`POST /v1/workloads/cedana-inference/singlomers-check/keys`) |
+| `SPOKE_URL` and `SPOKE_TOKEN` | A port-forward to `svc/tokenfactory:8090` and a Kubernetes token with the role `tokenfactory-viewer`, for `mint-model.sh` |
 
 For the URI form, put `--s3-endpoint` and `--s3-region` of a store other than AWS in the `engineArgs` of the
 Model. The arguments are part of the checkpoint name, so a change gives a new mint.
 
 ```bash
+NS=cedana-token-factory
 kubectl apply -f deploy/token-factory/cifm-v1-100m-data-v1-23m.yaml
+kubectl -n $NS create serviceaccount singlomers-check
+kubectl create clusterrolebinding singlomers-check-viewer \
+  --clusterrole=tokenfactory-viewer --serviceaccount=$NS:singlomers-check
+kubectl -n $NS port-forward svc/tokenfactory 8090:8090 >/dev/null 2>&1 &
+export SPOKE_URL=http://127.0.0.1:8090
+export SPOKE_TOKEN="$(kubectl -n $NS create token singlomers-check --duration=2h)"
+# Issue a caller key for the Workload once (requires a tokenfactory-admin token):
+# curl -sS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
+#   "$SPOKE_URL/v1/workloads/cedana-inference/singlomers-check/keys"
 SWITCHYARD_URL=http://127.0.0.1:30400 INFERENCE_KEY=<key> \
   scripts/mint-model.sh --park-after 1m deploy/token-factory/cifm-v1-100m-data-v1-23m.yaml tissue.h5ad
 INFERENCE_KEY=<key> uv run python scripts/demo_tasks.py --token-factory cifm-v1-100m-data-v1-23m

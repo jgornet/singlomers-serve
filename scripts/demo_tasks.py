@@ -516,10 +516,15 @@ def report(results: list[dict]) -> None:
 def token_factory_url(model: str) -> str:
     """The Switchyard path of `model`, after a check that Switchyard forwards requests for it."""
     switchyard = os.environ.get("SWITCHYARD_URL", "http://127.0.0.1:30400").rstrip("/")
-    if not os.environ.get("INFERENCE_KEY"):
-        raise ValueError("set INFERENCE_KEY to a key of the Secret tokenfactory-keys")
+    key = os.environ.get("INFERENCE_KEY")
+    if not key:
+        raise ValueError("set INFERENCE_KEY to a key of the Workload")
     try:
-        listed = requests.get(f"{switchyard}/v1/models", timeout=30).json().get("data", [])
+        listed = (
+            requests.get(f"{switchyard}/v1/models", headers={"Authorization": f"Bearer {key}"}, timeout=30)
+            .json()
+            .get("data", [])
+        )
     except (requests.RequestException, ValueError) as error:
         raise ValueError(f"no model list from Switchyard at {switchyard}: {error}") from error
     kinds = {entry.get("id"): entry.get("api_kind") for entry in listed}

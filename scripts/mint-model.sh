@@ -13,8 +13,9 @@
 #
 # Environment:
 #   SWITCHYARD_URL    e.g. http://127.0.0.1:30400
-#   INFERENCE_KEY     a key of the Secret tokenfactory-keys
-#   SPOKE_NAMESPACE   namespace of the spoke (default cedana-token-factory)
+#   INFERENCE_KEY     a key of the Workload of the manifest
+#   SPOKE_URL         the spoke API, e.g. http://127.0.0.1:8090 through a port-forward
+#   SPOKE_TOKEN       a Kubernetes token with the role tokenfactory-viewer
 #   KUBE_CONTEXT      kubectl context of the cluster (default the current context)
 #   PYTHON            a Python with numpy, for the comparison (default python3)
 #   TIMEOUT           seconds to wait for each state (default 900)
@@ -45,10 +46,10 @@ done
 manifest="${1:?$usage}"
 tissue="${2:?$usage}"
 : "${SWITCHYARD_URL:?set SWITCHYARD_URL}" "${INFERENCE_KEY:?set INFERENCE_KEY}"
+: "${SPOKE_URL:?set SPOKE_URL}" "${SPOKE_TOKEN:?set SPOKE_TOKEN}"
 PYTHON="${PYTHON:-python3}"
 TIMEOUT="${TIMEOUT:-900}"
 WORKDIR="${WORKDIR:-$(mktemp -d)}"
-SPOKE="/api/v1/namespaces/${SPOKE_NAMESPACE:-cedana-token-factory}/services/tokenfactory:8090/proxy"
 QUERY="gene_key=index&radius=20&min_cells_per_sample=1"
 TOLERANCE="1e-5"
 
@@ -66,10 +67,14 @@ logical_model="$(field Model '.spec.servedName // .metadata.name')"
 policy="$(field Policy .metadata.name)"
 [[ -n "$model" && -n "$policy" ]] || { echo "the manifest needs 1 Model and 1 Policy" >&2; exit 2; }
 
-# The row of the Model in GET /v1/models of the spoke API, through the API server.
+# The row of the Model in GET /v1/models of the spoke API.
 model_view() {
-  kubectl get --raw "$SPOKE/v1/models" | jq -c --arg key "$namespace/$model" '.[] | select(.key == $key)'
+  curl -sS --fail-with-body -H "Authorization: Bearer $SPOKE_TOKEN" "${SPOKE_URL%/}/v1/models" \
+    | jq -c --arg key "$namespace/$model" '.[] | select(.key == $key)'
 }
+
+# A wrong URL or token stops the run here, with the answer of the spoke.
+curl -sS --fail-with-body -o /dev/null -H "Authorization: Bearer $SPOKE_TOKEN" "${SPOKE_URL%/}/v1/models"
 
 # Waits until the jq filter is true for the Model's row.
 wait_for() {
@@ -125,9 +130,9 @@ PY
 }
 
 if [[ -n "$park_after" ]]; then
-  old="$(kubectl -n "$namespace" get policy "$policy" -o jsonpath='{.spec.park.after}')"
-  trap 'kubectl -n "$namespace" patch policy "$policy" --type merge -p "{\"spec\":{\"park\":{\"after\":\"$old\"}}}" >/dev/null' EXIT
-  kubectl -n "$namespace" patch policy "$policy" --type merge -p "{\"spec\":{\"park\":{\"after\":\"$park_after\"}}}" >/dev/null
+  old="$(kubectl -n "$namespace" get policy "$policy" -o jsonpath='{.spec.overrides.parkAfter}')"
+  trap 'kubectl -n "$namespace" patch policy "$policy" --type merge -p "{\"spec\":{\"overrides\":{\"parkAfter\":\"$old\"}}}" >/dev/null' EXIT
+  kubectl -n "$namespace" patch policy "$policy" --type merge -p "{\"spec\":{\"overrides\":{\"parkAfter\":\"$park_after\"}}}" >/dev/null
 fi
 if [[ -n "$uri_prefix" ]]; then
   aws s3 cp --quiet "$tissue" "${uri_prefix%/}/tissue.h5ad"
@@ -135,7 +140,8 @@ fi
 
 # Switchyard learns a new Model from its next poll of the spoke's routes.
 deadline=$(($(date +%s) + 60))
-until curl -sS "${SWITCHYARD_URL%/}/v1/models" | jq -e --arg id "$logical_model" 'any(.data[]; .id == $id)' >/dev/null; do
+until curl -sS -H "Authorization: Bearer $INFERENCE_KEY" "${SWITCHYARD_URL%/}/v1/models" \
+  | jq -e --arg id "$namespace/$logical_model" --arg bare "$logical_model" 'any(.data[]; .id == $id or .id == $bare)' >/dev/null; do
   (($(date +%s) > deadline)) && { log "Switchyard does not list $logical_model"; exit 1; }
   sleep 1
 done
