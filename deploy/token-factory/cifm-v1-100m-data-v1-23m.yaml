@@ -20,8 +20,17 @@ metadata:
   namespace: cedana-inference
 spec:
   order: 0
-  match: {models: [cifm-v1-100m-data-v1-23m]}
-  scale: {replicas: {min: 0, max: 1}, perReplica: 1}
-  wake: {queue: 8}
-  park: {after: 5m}
-  gpus: {priority: 0, budget: 1}
+  scope: {aliases: [cifm-v1-100m-data-v1-23m]}
+  serve: {models: [{name: cifm-v1-100m-data-v1-23m, share: 100}]}
+  speed: wake
+  overrides: {replicas: {min: 0, max: 1}, perReplica: 1, wakeQueue: 8, parkAfter: 5m}
+  budget: {gpus: 1}
+  priority: 0
+---
+apiVersion: tokenfactory.cedana.ai/v1alpha1
+kind: Workload
+metadata:
+  name: singlomers-check
+  namespace: cedana-inference
+spec:
+  aliases: [cifm-v1-100m-data-v1-23m]
