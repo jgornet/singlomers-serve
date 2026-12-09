@@ -4,6 +4,7 @@
   import { refresh, stopPolling } from './lib/runs.svelte'
   import type { AppConfig, ModelsResponse, Run, Sample } from './lib/types'
   import { cn, formatGiB, statePillClass } from './lib/utils'
+  import Embedding from './views/Embedding.svelte'
   import NewRun from './views/NewRun.svelte'
   import Runs from './views/Runs.svelte'
   import Samples from './views/Samples.svelte'
@@ -112,9 +113,11 @@
         onRunAgain={(run) => (route = { kind: 'new-run', sampleId: run.sample_id, prefill: run })}
         onOpen={(run) => (route = { kind: 'result', run })}
       />
+    {:else if route.run.task === 'embedding'}
+      <Embedding run={route.run} onBack={() => (route = { kind: 'runs' })} />
     {:else}
       <div class="card text-sm text-muted-foreground">
-        Result view for run {route.run.id} ({route.run.task}) is added in Steps 10 and 11.
+        Simulation view for run {route.run.id} is added in Step 11.
       </div>
     {/if}
   </main>
