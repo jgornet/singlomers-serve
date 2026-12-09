@@ -15,7 +15,8 @@ from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from singlomers_web.client import EndpointClient
+from singlomers_web.client import EndpointClient, RunFailed
+from singlomers_web.derive import clusters_again, run_column
 from singlomers_web.runs import ARGUMENTS, TASK_ARGUMENTS, RunQueue, input_options, validate_arguments
 from singlomers_web.samples import (
     ARCHIVE_TYPES,
@@ -33,6 +34,7 @@ from singlomers_web.store import END_STATES, Store
 from singlomers_web.xenium import add_xenium
 
 api_router = APIRouter()
+BUSY_CLUSTERS: set[int] = set()  # the runs whose clusters are computed now
 
 
 def fail(status: int, message: str) -> JSONResponse:
@@ -291,6 +293,57 @@ async def delete_run(request: Request, run_id: int):
     shutil.rmtree(settings.data_dir / "runs" / str(run_id), ignore_errors=True)
     invalidate_used_bytes(settings.data_dir)
     return {"deleted": run_id}
+
+
+@api_router.get("/runs/{run_id}/view")
+async def get_run_view(request: Request, run_id: int):
+    store: Store = request.app.state.store
+    settings: Settings = request.app.state.settings
+    row = store.one("SELECT * FROM runs WHERE id = ? AND state = 'done'", run_id)
+    if row is None:
+        return fail(404, f"no run {run_id} in the state done")
+    view_path = settings.data_dir / "runs" / str(run_id) / "view.json"
+    if not view_path.is_file():
+        return fail(404, f"view for run {run_id} is missing")
+    return JSONResponse(json.loads(view_path.read_text()))
+
+
+@api_router.get("/runs/{run_id}/columns/{name:path}")
+async def get_run_column(request: Request, run_id: int, name: str):
+    store: Store = request.app.state.store
+    settings: Settings = request.app.state.settings
+    row = store.one("SELECT * FROM runs WHERE id = ? AND state = 'done'", run_id)
+    if row is None:
+        return fail(404, f"no run {run_id} in the state done")
+    try:
+        data = await asyncio.to_thread(run_column, settings, row, name)
+    except (KeyError, ValueError, StopIteration):
+        return fail(404, f"unknown column {name!r}")
+    return Response(content=data, media_type="application/octet-stream")
+
+
+@api_router.post("/runs/{run_id}/clusters")
+async def post_clusters(run_id: int, request: Request):
+    state = request.app.state
+    run = state.store.one("SELECT * FROM runs WHERE id = ?", run_id)
+    try:
+        resolution = float((await request.json())["resolution"])
+    except (ValueError, KeyError, TypeError):
+        return fail(400, 'the body is {"resolution": <number>}')
+    if run is None or run["task"] != "embedding" or run["state"] != "done":
+        return fail(404, f"no embedding run {run_id} in the state done")
+    if not 0.1 <= resolution <= 5:
+        return fail(400, "the resolution is a number from 0.1 to 5")
+    if run_id in BUSY_CLUSTERS:
+        return fail(409, "the clusters of this run are computed now")
+    BUSY_CLUSTERS.add(run_id)
+    try:
+        folder = state.settings.data_dir / "runs" / str(run_id)
+        return await asyncio.to_thread(clusters_again, folder, resolution)
+    except RunFailed as error:
+        return fail(400, str(error))
+    finally:
+        BUSY_CLUSTERS.discard(run_id)
 
 
 def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
