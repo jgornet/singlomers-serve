@@ -69,8 +69,15 @@ cmd_preflight() {
 cmd_cluster() {
   gcloud services enable --project "$PROJECT" \
     container.googleapis.com compute.googleapis.com artifactregistry.googleapis.com file.googleapis.com
-  if ! gcloud container clusters describe "$CLUSTER" --project "$PROJECT" --location "$ZONE" >/dev/null 2>&1; then
-    gcloud container clusters create "$CLUSTER" --project "$PROJECT" --location "$ZONE" \
+  local datapath
+  if datapath="$(gcloud container clusters describe "$CLUSTER" --project "$PROJECT" --location "$ZONE" \
+      --format='value(networkConfig.datapathProvider)' 2>/dev/null)"; then
+    [[ "$DATAPLANE_V2" != "true" || "$datapath" == "ADVANCED_DATAPATH" ]] || \
+      log "warning: $CLUSTER runs kube-proxy, not Dataplane V2; only a new cluster (gke.sh down, then cluster) gets it"
+  else
+    local dataplane=()
+    [[ "$DATAPLANE_V2" == "true" ]] && dataplane=(--enable-dataplane-v2)
+    gcloud container clusters create "$CLUSTER" --project "$PROJECT" --location "$ZONE" "${dataplane[@]}" \
       --release-channel regular --gateway-api standard \
       --num-nodes 1 --machine-type e2-standard-4 --disk-type pd-balanced --disk-size 100 \
       --image-type UBUNTU_CONTAINERD
