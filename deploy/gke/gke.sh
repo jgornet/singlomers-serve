@@ -225,9 +225,12 @@ cmd_image() {
     gcloud artifacts repositories create "$AR_REPO" --project "$PROJECT" --location "$REGION" --repository-format docker
   gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
   local dst_repo="${REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/singlomers-serve"
-  docker buildx imagetools create --tag "${dst_repo}:cifm-v1-100m-data-v1-23m" "$SRC_IMAGE"
+  # imagetools create wraps a single-platform manifest in a new index, so the tag names
+  # another digest; the source manifest is in the repository by its own digest.
+  docker buildx imagetools inspect "${dst_repo}@${IMAGE_DIGEST}" >/dev/null 2>&1 || \
+    docker buildx imagetools create --tag "${dst_repo}:cifm-v1-100m-data-v1-23m" "$SRC_IMAGE"
   local got
-  got="$(docker buildx imagetools inspect "${dst_repo}:cifm-v1-100m-data-v1-23m" --raw | sha256sum | awk '{print "sha256:"$1}')"
+  got="$(docker buildx imagetools inspect "${dst_repo}@${IMAGE_DIGEST}" --raw | sha256sum | awk '{print "sha256:"$1}')"
   [[ "$got" == "$IMAGE_DIGEST" ]] || die "copied digest $got != $IMAGE_DIGEST"
   local sa
   sa="$(gcloud iam service-accounts list --project "$PROJECT" --filter='displayName:"Compute Engine default service account"' --format='value(email)')"
