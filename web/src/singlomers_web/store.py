@@ -1,0 +1,67 @@
+"""SQLite store for samples and runs."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import threading
+from datetime import UTC, datetime
+from pathlib import Path
+
+END_STATES = ("done", "failed", "cancelled")
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS samples (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, source TEXT NOT NULL, conversion TEXT,
+  bytes INTEGER NOT NULL, cells INTEGER NOT NULL, genes INTEGER NOT NULL,
+  summary TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, sample_id TEXT NOT NULL REFERENCES samples(id),
+  model TEXT NOT NULL, task TEXT NOT NULL, arguments TEXT NOT NULL, input TEXT NOT NULL,
+  form TEXT, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, status INTEGER, error TEXT,
+  cells INTEGER, request_bytes INTEGER, output_bytes INTEGER, object_prefix TEXT,
+  wait_seconds REAL NOT NULL DEFAULT 0, request_seconds REAL, derive_seconds REAL,
+  created_at TEXT NOT NULL, finished_at TEXT);
+CREATE INDEX IF NOT EXISTS runs_by_model ON runs(model, state, id);
+"""
+
+
+class Store:
+    """The rows of the samples and the runs. The event loop and the worker threads share 1 connection."""
+
+    def __init__(self, path: Path):
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.lock = threading.Lock()
+        os.chmod(path, 0o600)
+        with self.lock:
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute("PRAGMA foreign_keys=ON")
+            self.db.executescript(SCHEMA)
+
+    def close(self) -> None:
+        with self.lock:
+            self.db.close()
+
+    def one(self, sql: str, *values) -> dict | None:
+        with self.lock:
+            row = self.db.execute(sql, values).fetchone()
+        return dict(row) if row else None
+
+    def all(self, sql: str, *values) -> list[dict]:
+        with self.lock:
+            return [dict(row) for row in self.db.execute(sql, values).fetchall()]
+
+    def run(self, sql: str, *values) -> int:
+        with self.lock:
+            return int(self.db.execute(sql, values).lastrowid or 0)
+
+    def next_run(self, model: str) -> dict | None:
+        """The oldest queued run of a model."""
+        return self.one("SELECT * FROM runs WHERE model = ? AND state = 'queued' ORDER BY id LIMIT 1", model)
+
+    def set_run(self, run_id: int, **fields) -> None:
+        """Write fields of a run. An end state also writes finished_at."""
+        if fields.get("state") in END_STATES:
+            fields["finished_at"] = datetime.now(UTC).isoformat(timespec="seconds")
+        names = ", ".join(f"{name} = ?" for name in fields)  # the names come from this package, never from a request
+        self.run(f"UPDATE runs SET {names} WHERE id = ?", *fields.values(), run_id)
