@@ -1,13 +1,20 @@
 <script lang="ts">
   import cedanaLogo from './assets/cedana-light.svg'
   import { getJson } from './lib/api'
-  import type { AppConfig, ModelsResponse, Sample } from './lib/types'
+  import { refresh, stopPolling } from './lib/runs.svelte'
+  import type { AppConfig, ModelsResponse, Run, Sample } from './lib/types'
   import { cn, formatGiB, statePillClass } from './lib/utils'
+  import NewRun from './views/NewRun.svelte'
+  import Runs from './views/Runs.svelte'
   import Samples from './views/Samples.svelte'
 
-  type View = 'samples' | 'runs'
+  type Route =
+    | { kind: 'samples' }
+    | { kind: 'runs' }
+    | { kind: 'new-run'; sampleId: string | null; prefill: Run | null }
+    | { kind: 'result'; run: Run }
 
-  let view = $state<View>('samples')
+  let route = $state<Route>({ kind: 'samples' })
   let config = $state<AppConfig | null>(null)
   let modelsResp = $state<ModelsResponse>({ models: [], list_error: null, spoke_error: null })
 
@@ -21,7 +28,9 @@
   }
 
   $effect(() => {
-    loadHeader()
+    void loadHeader()
+    void refresh(true)
+    return () => stopPolling()
   })
 
   const primaryModel = $derived(modelsResp.models.find((m) => m.callable) ?? modelsResp.models[0] ?? null)
@@ -39,9 +48,9 @@
           type="button"
           class={cn(
             'rounded-md px-3 py-1.5 text-sm font-medium',
-            view === 'samples' ? 'bg-muted text-foreground' : 'text-muted-foreground hover:text-foreground',
+            route.kind === 'samples' ? 'bg-muted text-foreground' : 'text-muted-foreground hover:text-foreground',
           )}
-          onclick={() => (view = 'samples')}
+          onclick={() => (route = { kind: 'samples' })}
         >
           Samples
         </button>
@@ -49,9 +58,9 @@
           type="button"
           class={cn(
             'rounded-md px-3 py-1.5 text-sm font-medium',
-            view === 'runs' ? 'bg-muted text-foreground' : 'text-muted-foreground hover:text-foreground',
+            route.kind !== 'samples' ? 'bg-muted text-foreground' : 'text-muted-foreground hover:text-foreground',
           )}
-          onclick={() => (view = 'runs')}
+          onclick={() => (route = { kind: 'runs' })}
         >
           Runs
         </button>
@@ -73,16 +82,50 @@
   </header>
 
   <main class="mx-auto w-full max-w-7xl flex-1 p-5">
-    {#if view === 'samples'}
-      <Samples onChanged={loadHeader} onNewRun={() => (view = 'runs')} />
+    {#if modelsResp.spoke_error}
+      <div class="mb-4 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+        Spoke state unavailable: {modelsResp.spoke_error}
+      </div>
+    {/if}
+
+    {#if route.kind === 'samples'}
+      <Samples
+        onChanged={loadHeader}
+        onNewRun={(sample: Sample) => (route = { kind: 'new-run', sampleId: sample.id, prefill: null })}
+      />
+    {:else if route.kind === 'new-run'}
+      <NewRun
+        {config}
+        models={modelsResp.models}
+        initialSampleId={route.sampleId}
+        prefillRun={route.prefill}
+        onStarted={() => {
+          void loadHeader()
+          route = { kind: 'runs' }
+        }}
+        onCancel={() => (route = { kind: 'runs' })}
+      />
+    {:else if route.kind === 'runs'}
+      <Runs
+        onChanged={loadHeader}
+        onNewRun={() => (route = { kind: 'new-run', sampleId: null, prefill: null })}
+        onRunAgain={(run) => (route = { kind: 'new-run', sampleId: run.sample_id, prefill: run })}
+        onOpen={(run) => (route = { kind: 'result', run })}
+      />
     {:else}
-      <div class="card text-sm text-muted-foreground">Runs view is added in Step 9.</div>
+      <div class="card text-sm text-muted-foreground">
+        Result view for run {route.run.id} ({route.run.task}) is added in Steps 10 and 11.
+      </div>
     {/if}
   </main>
 
   <footer class="border-t border-border bg-muted/40 px-5 py-2.5 text-xs text-muted-foreground">
     <div class="mx-auto max-w-7xl">
-      A sample with an error cannot start a run. A warning has an action in the run form.
+      {#if route.kind === 'runs'}
+        The page reads the runs each 2 s while a run is queued, running, waiting or deriving.
+      {:else}
+        A sample with an error cannot start a run. A warning has an action in the run form.
+      {/if}
     </div>
   </footer>
 </div>
