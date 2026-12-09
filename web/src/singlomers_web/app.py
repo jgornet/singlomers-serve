@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import shutil
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -14,6 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from singlomers_web.client import EndpointClient
+from singlomers_web.runs import ARGUMENTS, TASK_ARGUMENTS, RunQueue, input_options, validate_arguments
 from singlomers_web.samples import (
     ARCHIVE_TYPES,
     BadSample,
@@ -25,8 +28,8 @@ from singlomers_web.samples import (
     sample_column,
     used_bytes,
 )
-from singlomers_web.settings import Settings
-from singlomers_web.store import Store
+from singlomers_web.settings import BODY_LIMIT, Settings
+from singlomers_web.store import END_STATES, Store
 from singlomers_web.xenium import add_xenium
 
 api_router = APIRouter()
@@ -35,6 +38,34 @@ api_router = APIRouter()
 def fail(status: int, message: str) -> JSONResponse:
     """An error in the form of the server: {"error": "<message>"}."""
     return JSONResponse({"error": message}, status_code=status)
+
+
+def format_run(row: dict, sample_name: str | None = None) -> dict:
+    out = dict(row)
+    out["arguments"] = json.loads(row["arguments"])
+    out["input"] = json.loads(row["input"])
+    if sample_name is not None:
+        out["sample_name"] = sample_name
+    return out
+
+
+@api_router.get("/config")
+async def get_config(request: Request):
+    settings: Settings = request.app.state.settings
+    used = await asyncio.to_thread(used_bytes, settings.data_dir)
+    return {
+        "body_limit": BODY_LIMIT,
+        "max_upload_bytes": settings.max_upload_bytes,
+        "max_uri_bytes": settings.max_uri_bytes,
+        "max_data_bytes": settings.max_data_bytes,
+        "used_bytes": used,
+        "uri": bool(settings.s3_bucket),
+        "tasks": list(TASK_ARGUMENTS.keys()),
+        "arguments": {name: kind.__name__ for name, kind in ARGUMENTS.items()},
+        "task_arguments": {
+            task: {name: kind.__name__ for name, kind in args.items()} for task, args in TASK_ARGUMENTS.items()
+        },
+    }
 
 
 @api_router.get("/models")
@@ -154,6 +185,114 @@ async def delete_sample(request: Request, sample_id: str):
     return {"deleted": sample_id}
 
 
+@api_router.post("/runs")
+async def post_run(request: Request):
+    state = request.app.state
+    try:
+        payload = await request.json()
+        sample_id, model, task = payload["sample_id"], payload["model"], payload["task"]
+        given, options = payload.get("arguments", {}), payload["input"]
+        if task not in TASK_ARGUMENTS or not isinstance(given, dict) or not isinstance(options, dict):
+            raise ValueError("the task is embedding or simulation, and arguments and input are objects")
+        arguments = validate_arguments(task, given)
+    except (ValueError, KeyError, TypeError) as error:
+        return fail(400, f"bad run: {error}")
+    sample = state.store.one("SELECT * FROM samples WHERE id = ?", sample_id)
+    if sample is None:
+        return fail(404, f"no sample {sample_id}")
+    summary = json.loads(sample["summary"])
+    if any(check["level"] == "error" for check in summary["checks"]):
+        return fail(400, "the sample has a check with an error, so it cannot start a run")
+    if state.client.list_error == "the model list was not read yet":
+        await state.client.models()
+    listed = {entry["name"]: entry for entry in state.client.listed}
+    if model not in listed or not listed[model]["callable"]:
+        return fail(400, f"the model list has no model {model!r} that the application can call")
+    try:
+        chosen = input_options(summary, options)
+    except ValueError as error:
+        return fail(400, f"bad input: {error}")
+    if await asyncio.to_thread(used_bytes, state.settings.data_dir) >= state.settings.max_data_bytes:
+        return fail(507, f"the data directory is at its limit of {state.settings.max_data_bytes} bytes")
+    arguments["gene_key"] = "index"  # the gene IDs are in the index of the body
+    if chosen["sample_key"]:
+        arguments["sample_key"] = chosen["sample_key"]
+    now = datetime.now(UTC).isoformat(timespec="seconds")
+    run_id = state.store.run(
+        "INSERT INTO runs (sample_id, model, task, arguments, input, state, created_at) "
+        "VALUES (?, ?, ?, ?, ?, 'queued', ?)",
+        sample_id,
+        model,
+        task,
+        json.dumps(arguments),
+        json.dumps(chosen),
+        now,
+    )
+    state.queue.submit(model)
+    row = state.store.one("SELECT * FROM runs WHERE id = ?", run_id)
+    assert row is not None
+    return JSONResponse(format_run(row, sample["name"]), status_code=201)
+
+
+@api_router.get("/runs")
+async def list_runs(request: Request, sample: str | None = None, active: int = 0):
+    store: Store = request.app.state.store
+    clauses: list[str] = []
+    params: list[object] = []
+    if sample:
+        clauses.append("r.sample_id = ?")
+        params.append(sample)
+    if active:
+        clauses.append("r.state NOT IN ('done', 'failed', 'cancelled')")
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = store.all(
+        f"SELECT r.*, s.name AS sample_name FROM runs r "
+        f"JOIN samples s ON s.id = r.sample_id {where} ORDER BY r.id DESC",
+        *params,
+    )
+    return [format_run({k: v for k, v in row.items() if k != "sample_name"}, row["sample_name"]) for row in rows]
+
+
+@api_router.get("/runs/{run_id}")
+async def get_run(request: Request, run_id: int):
+    store: Store = request.app.state.store
+    row = store.one(
+        "SELECT r.*, s.name AS sample_name FROM runs r JOIN samples s ON s.id = r.sample_id WHERE r.id = ?",
+        run_id,
+    )
+    if row is None:
+        return fail(404, f"unknown run {run_id}")
+    return format_run({k: v for k, v in row.items() if k != "sample_name"}, row["sample_name"])
+
+
+@api_router.post("/runs/{run_id}/cancel")
+async def cancel_run(request: Request, run_id: int):
+    store: Store = request.app.state.store
+    row = store.one("SELECT * FROM runs WHERE id = ?", run_id)
+    if row is None:
+        return fail(404, f"unknown run {run_id}")
+    if not request.app.state.queue.cancel(run_id):
+        return fail(409, f"run {run_id} is {row['state']} and cannot be cancelled")
+    updated = store.one("SELECT * FROM runs WHERE id = ?", run_id)
+    assert updated is not None
+    return format_run(updated)
+
+
+@api_router.delete("/runs/{run_id}")
+async def delete_run(request: Request, run_id: int):
+    store: Store = request.app.state.store
+    settings: Settings = request.app.state.settings
+    row = store.one("SELECT * FROM runs WHERE id = ?", run_id)
+    if row is None:
+        return fail(404, f"unknown run {run_id}")
+    if row["state"] not in END_STATES:
+        return fail(409, f"run {run_id} is {row['state']}; cancel it before deleting")
+    store.run("DELETE FROM runs WHERE id = ?", run_id)
+    shutil.rmtree(settings.data_dir / "runs" / str(run_id), ignore_errors=True)
+    invalidate_used_bytes(settings.data_dir)
+    return {"deleted": run_id}
+
+
 def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -167,6 +306,8 @@ def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = 
         app.state.store = Store(data / "web.db")
         app.state.http = httpx.AsyncClient(transport=transport, follow_redirects=False)
         app.state.client = EndpointClient(settings, app.state.http)
+        app.state.queue = RunQueue(settings, app.state.store, app.state.client)
+        await app.state.queue.recover()
         refresh = asyncio.create_task(app.state.client.refresh_forever())
         try:
             yield
@@ -174,6 +315,7 @@ def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = 
             refresh.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await refresh
+            await app.state.queue.stop()
             await app.state.http.aclose()
             app.state.store.close()
 
