@@ -1,0 +1,24 @@
+# Argo CD Application for singlomers-web on dispatcher.k8s.
+#   kubectl apply -f deploy/argocd/singlomers-web.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: singlomers-web
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: git@github.com:jgornet/singlomers-serve.git
+    targetRevision: main
+    path: deploy/helm/singlomers-web
+    helm:
+      releaseName: singlomers-web
+      valueFiles:
+        - ../../cluster/singlomers-web.yaml
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: singlomers-web
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true

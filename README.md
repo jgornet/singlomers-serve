@@ -163,3 +163,18 @@ uv run ruff check src tests && uv run ruff format --check src tests
 
 `singlomers` is a private git dependency at a pinned commit. `uv sync` needs SSH access to
 `jgornet/singlomers`.
+
+## The web application
+
+`web/` holds `singlomers-web`, a standalone FastAPI backend and Svelte 5 + Tailwind CSS UI (using the visual asset library of `cedana-bench/cedana-bench-viz`) with no dependency on `torch` or `singlomers`. The design is in `designs/web-app.org`.
+
+```bash
+cd web && uv sync
+(cd web/ui && npm ci && npm run build)
+# Against the GKE singlomer Token Factory Gateway:
+INFERENCE_KEY=<key> uv run --project web singlomers-web --switchyard-url "https://$GATEWAY_HOST"
+# Against a local singlomers-serve with no key:
+uv run --project web singlomers-web --endpoint local=http://127.0.0.1:8000
+```
+
+See `deploy/cluster/README.md` for deploying `singlomers-web` to `dispatcher.k8s` with Argo CD and registering `deploy/token-factory/singlomers-web.yaml` on the GKE Token Factory cluster.

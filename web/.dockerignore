@@ -1,0 +1,13 @@
+.git
+.env
+.venv
+web/.venv
+web/ui/node_modules
+web/e2e/node_modules
+web/e2e/test-results
+web/src/singlomers_web/static
+designs
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache

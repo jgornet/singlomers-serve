@@ -1,0 +1,9 @@
+apiVersion: tokenfactory.cedana.ai/v1alpha1
+kind: Workload
+metadata:
+  name: singlomers-web
+  namespace: cedana-inference
+spec:
+  dataClass: restricted
+  aliases:
+    - cifm-v1-100m-data-v1-23m
