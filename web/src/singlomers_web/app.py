@@ -26,6 +26,7 @@ from singlomers_web.samples import (
 )
 from singlomers_web.settings import Settings
 from singlomers_web.store import Store
+from singlomers_web.xenium import add_xenium
 
 api_router = APIRouter()
 
@@ -54,7 +55,7 @@ async def put_sample(request: Request, name: str, min_counts: int = 20):
         if kind == "application/x-hdf5":
             row = await asyncio.to_thread(add_h5ad, settings, store, path, sha, name)
         else:
-            return fail(415, "Xenium archive conversion is not enabled yet")
+            row = await asyncio.to_thread(add_xenium, settings, store, path, sha, name, min_counts)
     except BadSample as error:
         return fail(400, str(error))
     except TooLarge as error:
