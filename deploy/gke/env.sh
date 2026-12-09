@@ -12,6 +12,17 @@ export CLUSTER="${CLUSTER:-singlomers-tf}"
 export GPU_POOL="${GPU_POOL:-a2-ultra-pool}"
 export MACHINE_TYPE="${MACHINE_TYPE:-a2-ultragpu-1g}"
 export ACCELERATOR="${ACCELERATOR:-nvidia-a100-80gb}"
+# The regional quota of the GPU and the list price per hour of the whole deploy with the GPU node up.
+# A project with no A100 80 GB quota can use MACHINE_TYPE=a2-highgpu-1g ACCELERATOR=nvidia-tesla-a100.
+case "$ACCELERATOR" in
+  nvidia-a100-80gb) _quota=NVIDIA_A100_80GB_GPUS _usd_hour=5.55 ;;
+  nvidia-tesla-a100) _quota=NVIDIA_A100_GPUS _usd_hour=4.17 ;;
+  nvidia-l4) _quota=NVIDIA_L4_GPUS _usd_hour=1.35 ;;
+  *) _quota="" _usd_hour="?" ;;
+esac
+export GPU_QUOTA_METRIC="${GPU_QUOTA_METRIC:-$_quota}"
+export USD_PER_HOUR="${USD_PER_HOUR:-$_usd_hour}"
+unset _quota _usd_hour
 
 export FILESTORE="${FILESTORE:-singlomers-csx}"
 export FILESTORE_SHARE="${FILESTORE_SHARE:-cedana_csx}"

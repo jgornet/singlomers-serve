@@ -56,12 +56,13 @@ cmd_preflight() {
   [[ -d "$CHARTS/cedana-token-factory" && -d "$CHARTS/cedana-helm" ]] || die "missing charts at $CHARTS"
   [[ -n "$(gcloud auth list --filter=status:ACTIVE --format='value(account)')" ]] || die "no active gcloud account"
   gcloud projects describe "$PROJECT" >/dev/null
-  local q_a100
-  q_a100="$(gcloud compute regions describe "$REGION" --project "$PROJECT" --format=json \
-    | jq -r '.quotas[] | select(.metric=="NVIDIA_A100_80GB_GPUS") | (.limit - .usage)')"
-  [[ -n "$q_a100" && "${q_a100%.*}" -ge 1 ]] || die "NVIDIA_A100_80GB_GPUS available in $REGION is ${q_a100:-0} (need >= 1)"
+  [[ -n "$GPU_QUOTA_METRIC" ]] || die "set GPU_QUOTA_METRIC for ACCELERATOR=$ACCELERATOR"
+  local q_gpu
+  q_gpu="$(gcloud compute regions describe "$REGION" --project "$PROJECT" --format=json \
+    | jq -r --arg m "$GPU_QUOTA_METRIC" '.quotas[] | select(.metric==$m) | (.limit - .usage)')"
+  [[ -n "$q_gpu" && "${q_gpu%.*}" -ge 1 ]] || die "$GPU_QUOTA_METRIC available in $REGION is ${q_gpu:-0} (need >= 1)"
   [[ -n "$SPOKE_TAG" && -n "$SWITCHYARD_TAG" ]] || log "warning: SPOKE_TAG and SWITCHYARD_TAG are needed by gke.sh cedana"
-  log "Cost estimate ($REGION): ~5.55 USD/h (~133 USD/day) with 1 $MACHINE_TYPE; ~10-11 USD/day after park."
+  log "Cost estimate ($REGION): ~${USD_PER_HOUR} USD/h with 1 $MACHINE_TYPE ($ACCELERATOR); ~10-11 USD/day after park."
 }
 
 cmd_cluster() {
@@ -181,6 +182,7 @@ cmd_cedana() {
     --set clusterId="$cid" --set agentToken="$CEDANA_AUTH_TOKEN" --set url="$CEDANA_URL" \
     --set spoke.image.tag="$SPOKE_TAG" --set switchyard.image.tag="$SWITCHYARD_TAG" \
     --set spoke.singlomers.image="$AR_IMAGE" --set "enginePrepull.images={$AR_IMAGE}" \
+    --set "enginePrepull.nodeSelector.cloud\.google\.com/gke-accelerator=$ACCELERATOR" \
     --set switchyard.publicURL="https://$GATEWAY_HOST" \
     "${hub_args[@]}"
   kubectl -n cedana-token-factory rollout status deploy/tokenfactory --timeout=300s
