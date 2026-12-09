@@ -12,6 +12,7 @@ export CLUSTER="${CLUSTER:-singlomers-tf}"
 export GPU_POOL="${GPU_POOL:-a2-ultra-pool}"
 # The zone of the GPU node: another zone of REGION when ZONE has no GPU capacity
 # (ZONE_RESOURCE_POOL_EXHAUSTED). Filestore in ZONE is reachable from every zone of the region.
+# auto: gke.sh cluster runs gke.sh probe and uses the first zone with capacity.
 export GPU_ZONE="${GPU_ZONE:-$ZONE}"
 # true: the GPU node is a Spot VM (about 35% of the on-demand price; Google can reclaim it).
 export GPU_SPOT="${GPU_SPOT:-false}"

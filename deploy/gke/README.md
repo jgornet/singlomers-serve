@@ -24,6 +24,8 @@ While the GPU node runs, the deploy costs about 5.55 USD per hour (about
 | `values-cedana-gke.yaml`        | `cedana-helm` values: v0.9.414 pins and the `nvidia.com/gpu` toleration    |
 | `gateway.yaml`                  | Public HTTPS Gateway, route, 300 s backend timeout, `/health` check         |
 | `singlomers-gke.yaml`           | The `Model`, its contract `Policy` and the `Workload` `singlomers-check`    |
+| `dynamo-dgd-crd.yaml`           | Stand-in `DynamoGraphDeployment` CRD: the spoke watches DGDs with Dynamo off |
+| `caltech.env`                   | The variables of the deploy on `caltech-thomson-cifm-retrain`              |
 
 ## Before you start
 
@@ -56,11 +58,26 @@ export TISSUE=<golden .h5ad>      # for gke.sh verify
 # S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY, the Wasabi key.
 ```
 
+### On caltech-thomson-cifm-retrain
+
+The project has no A100 80 GB quota, and on-demand A100 40 GB is often out of stock, so
+`caltech.env` uses a Spot `a2-highgpu-1g` (A100 40 GB) in the first zone of `us-central1` with
+capacity (`GPU_ZONE=auto`):
+
+```sh
+set -a; . deploy/gke/caltech.env; . ./.env; set +a
+deploy/gke/gke.sh probe   # optional: prints the zone that gke.sh cluster would use
+```
+
+`gke.sh probe` makes a throwaway VM in each zone, `ZONE` first, and deletes it at once. A zone
+with capacity can be out of stock a minute later, when `gke.sh cluster` makes the pool. Google can
+reclaim a Spot node; the checkpoint stays on Filestore.
+
 ## Order
 
 ```sh
 deploy/gke/gke.sh preflight     # no cost
-deploy/gke/gke.sh cluster       # billed from here
+deploy/gke/gke.sh cluster       # billed from here; GPU_ZONE=auto runs gke.sh probe first
 deploy/gke/gke.sh filestore
 deploy/gke/gke.sh gpu
 deploy/gke/gke.sh check
@@ -83,6 +100,10 @@ the ServiceAccount `singlomers-check` and a temporary key of the `Workload`
 `singlomers-check`, and runs `scripts/mint-model.sh --park-after 1m` against
 `https://$GATEWAY_HOST`. It revokes the key at the end, also when the run
 fails. The last line of output is the JSON result of `mint-model.sh`.
+
+After the GPU pool grows from 0, `cedana.ai/ready` can come before the GPU driver. When
+`gke.sh check` shows row 4 as `INFO` after `gke.sh cedana`, delete the GPU node's `cedana-helper`
+pod and run `gke.sh check` again.
 
 `gke.sh check` prints `PASS` or `FAIL` for the node contract rows that a
 shell on the GPU node can see. Before `gke.sh cedana`, row 4 shows `INFO`:

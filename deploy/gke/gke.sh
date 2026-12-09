@@ -6,7 +6,8 @@
 #   deploy/gke/gke.sh <subcommand> [args]
 #
 # Run the subcommands in this order (see deploy/gke/README.md):
-#   preflight  tools, login, project, A100 80 GB quota, charts, cost estimate
+#   preflight  tools, login, project, GPU quota, charts, cost estimate
+#   probe      prints the first zone of REGION with GPU capacity (cluster runs it for GPU_ZONE=auto)
 #   cluster    APIs, GKE cluster, system pool, maintenance exclusion, GPU pool
 #   filestore  1 TiB BASIC_HDD Filestore instance; prints IP:/share
 #   gpu        node-prep, GPU Operator; waits for 1 allocatable GPU
@@ -87,6 +88,9 @@ cmd_cluster() {
   if ! gcloud container node-pools describe "$GPU_POOL" --project "$PROJECT" --cluster "$CLUSTER" --location "$ZONE" >/dev/null 2>&1; then
     local spot=()
     [[ "$GPU_SPOT" == "true" ]] && spot=(--spot)
+    if [[ "$GPU_ZONE" == "auto" ]]; then
+      GPU_ZONE="$(cmd_probe)" || exit 1
+    fi
     gcloud container node-pools create "$GPU_POOL" --project "$PROJECT" --cluster "$CLUSTER" --location "$ZONE" "${spot[@]}" \
       --machine-type "$MACHINE_TYPE" --node-locations "$GPU_ZONE" \
       --accelerator "type=${ACCELERATOR},count=1,gpu-driver-version=disabled" \
@@ -94,6 +98,35 @@ cmd_cluster() {
       --node-labels gke-no-default-nvidia-gpu-device-plugin=true \
       --disk-type pd-ssd --disk-size 200 --num-nodes 1
   fi
+}
+
+# Prints the first zone of REGION that has capacity for 1 MACHINE_TYPE now (Spot when GPU_SPOT=true).
+# It makes a throwaway VM in each zone that offers ACCELERATOR, ZONE first, and deletes it at once:
+# about 1 minute of the VM when a zone has capacity, nothing when it is out of stock.
+# A zone with capacity now can be out of stock when the pool is made a minute later.
+cmd_probe() {
+  local name="${CLUSTER}-gpu-probe" model=() zones zone out
+  [[ "$GPU_SPOT" == "true" ]] && model=(--provisioning-model SPOT --instance-termination-action DELETE)
+  zones="$(gcloud compute accelerator-types list --project "$PROJECT" --filter="name=$ACCELERATOR" \
+    --format='value(zone)' | grep "^${REGION}-" | sort | awk -v z="$ZONE" '$0 == z {print; next} {rest = rest $0 "\n"} END {printf "%s", rest}')"
+  [[ -n "$zones" ]] || die "no zone of $REGION offers $ACCELERATOR"
+  for zone in $zones; do
+    if out="$(gcloud compute instances create "$name" --project "$PROJECT" --zone "$zone" \
+        --machine-type "$MACHINE_TYPE" "${model[@]}" --maintenance-policy TERMINATE \
+        --image-family ubuntu-2404-lts-amd64 --image-project ubuntu-os-cloud \
+        --boot-disk-size 20GB --no-address --quiet 2>&1)"; then
+      gcloud compute instances delete "$name" --project "$PROJECT" --zone "$zone" --quiet >/dev/null 2>&1 \
+        || log "warning: delete the probe VM $name in $zone by hand"
+      log "probe: $MACHINE_TYPE (spot=$GPU_SPOT) has capacity in $zone"
+      printf '%s\n' "$zone"
+      return 0
+    fi
+    case "$out" in
+      *STOCKOUT*|*ZONE_RESOURCE_POOL_EXHAUSTED*|*"does not have enough resources"*) log "probe: $zone is out of stock" ;;
+      *) die "probe in $zone: $(tail -n 3 <<<"$out")" ;;
+    esac
+  done
+  die "no zone of $REGION has capacity for $MACHINE_TYPE (spot=$GPU_SPOT)"
 }
 
 cmd_filestore() {
