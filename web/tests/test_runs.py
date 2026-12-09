@@ -145,7 +145,7 @@ async def test_cancel_claim_race_recover_and_stop(tmp_path: Path) -> None:
                 if (await api.get(f"/api/runs/{wid}")).json()["state"] == "waiting":
                     break
                 await asyncio.sleep(0.05)
-            cancel_resp = await api.post(f"/api/runs/{wid}/cancel")
+            cancel_resp = await api.post(f"/api/runs/{wid}/cancel", headers={"X-Singlomers-Web": "1"})
             assert cancel_resp.status_code == 200
             for _ in range(50):
                 if (await api.get(f"/api/runs/{wid}")).json()["state"] == "cancelled":

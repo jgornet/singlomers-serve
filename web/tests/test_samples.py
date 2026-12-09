@@ -93,9 +93,9 @@ async def test_upload_columns_and_delete_api(tmp_path: Path) -> None:
                 "VALUES (?, 'm1', 'embedding', '{}', '{}', 'running', '2026-12-09T00:00:00+00:00')",
                 sid,
             )
-            blocked = await client.delete(f"/api/samples/{sid}")
+            blocked = await client.delete(f"/api/samples/{sid}", headers={"X-Singlomers-Web": "1"})
             assert blocked.status_code == 409
             app.state.store.run("UPDATE runs SET state = 'done' WHERE sample_id = ?", sid)
-            deleted = await client.delete(f"/api/samples/{sid}")
+            deleted = await client.delete(f"/api/samples/{sid}", headers={"X-Singlomers-Web": "1"})
             assert deleted.status_code == 200
             assert not (data / "samples" / sid).exists()
