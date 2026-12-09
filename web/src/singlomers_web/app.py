@@ -13,6 +13,7 @@ from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from singlomers_web.client import EndpointClient
 from singlomers_web.samples import (
     ARCHIVE_TYPES,
     BadSample,
@@ -34,6 +35,26 @@ api_router = APIRouter()
 def fail(status: int, message: str) -> JSONResponse:
     """An error in the form of the server: {"error": "<message>"}."""
     return JSONResponse({"error": message}, status_code=status)
+
+
+@api_router.get("/models")
+async def list_models(request: Request):
+    client: EndpointClient = request.app.state.client
+    if client.list_error == "the model list was not read yet":
+        await client.models()
+    states = await client.states()
+    models = []
+    for item in client.listed:
+        merged = dict(item)
+        state = states.get(item["name"])
+        if state:
+            merged.update(state)
+        models.append(merged)
+    return {
+        "models": models,
+        "list_error": client.list_error,
+        "spoke_error": client.spoke_error,
+    }
 
 
 @api_router.put("/samples")
@@ -145,9 +166,14 @@ def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = 
         app.state.settings = settings
         app.state.store = Store(data / "web.db")
         app.state.http = httpx.AsyncClient(transport=transport, follow_redirects=False)
+        app.state.client = EndpointClient(settings, app.state.http)
+        refresh = asyncio.create_task(app.state.client.refresh_forever())
         try:
             yield
         finally:
+            refresh.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await refresh
             await app.state.http.aclose()
             app.state.store.close()
 
