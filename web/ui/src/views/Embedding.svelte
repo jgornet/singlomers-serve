@@ -120,7 +120,6 @@
       posUmap = fit(u1 as Float32Array, u2 as Float32Array)
       posPca = fit(p1 as Float32Array, p2 as Float32Array)
       clusterCodes = cl as Uint16Array
-      await redraw()
     } catch (cause) {
       error = cause instanceof Error ? cause.message : String(cause)
     }
@@ -190,6 +189,10 @@
   })
 
   $effect(() => {
+    void posTissue
+    void posUmap
+    void posPca
+    void clusterCodes
     void colourMode
     void layoutMode
     void selectedObs
@@ -296,7 +299,7 @@
 
       <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
         <div class="relative h-[440px] overflow-hidden rounded-lg border border-border bg-muted/40">
-          <span class="absolute left-2 top-2 z-10 rounded border border-border bg-white/90 px-2 py-0.5 text-xs font-semibold">
+          <span class="pointer-events-none absolute left-2 top-2 z-10 rounded border border-border bg-white/90 px-2 py-0.5 text-xs font-semibold">
             Tissue
           </span>
           <button
@@ -310,7 +313,7 @@
         </div>
 
         <div class="relative h-[440px] overflow-hidden rounded-lg border border-border bg-muted/40">
-          <span class="absolute left-2 top-2 z-10 rounded border border-border bg-white/90 px-2 py-0.5 text-xs font-semibold">
+          <span class="pointer-events-none absolute left-2 top-2 z-10 rounded border border-border bg-white/90 px-2 py-0.5 text-xs font-semibold">
             Embedding, {layoutMode.toUpperCase()}
           </span>
           <button

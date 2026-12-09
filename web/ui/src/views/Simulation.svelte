@@ -295,19 +295,19 @@
 
       <div class="grid grid-cols-1 gap-3 md:grid-cols-3">
         <div class="relative h-64 overflow-hidden rounded-lg border border-border bg-muted/40">
-          <span class="absolute left-2 top-2 z-10 rounded border border-border bg-white/90 px-2 py-0.5 text-xs font-semibold">
+          <span class="pointer-events-none absolute left-2 top-2 z-10 rounded border border-border bg-white/90 px-2 py-0.5 text-xs font-semibold">
             Measured
           </span>
           <canvas bind:this={measuredCanvas} class="h-full w-full" data-testid="map-measured"></canvas>
         </div>
         <div class="relative h-64 overflow-hidden rounded-lg border border-border bg-muted/40">
-          <span class="absolute left-2 top-2 z-10 rounded border border-border bg-white/90 px-2 py-0.5 text-xs font-semibold">
+          <span class="pointer-events-none absolute left-2 top-2 z-10 rounded border border-border bg-white/90 px-2 py-0.5 text-xs font-semibold">
             Simulated
           </span>
           <canvas bind:this={simulatedCanvas} class="h-full w-full" data-testid="map-simulated"></canvas>
         </div>
         <div class="relative h-64 overflow-hidden rounded-lg border border-border bg-muted/40">
-          <span class="absolute left-2 top-2 z-10 rounded border border-border bg-white/90 px-2 py-0.5 text-xs font-semibold">
+          <span class="pointer-events-none absolute left-2 top-2 z-10 rounded border border-border bg-white/90 px-2 py-0.5 text-xs font-semibold">
             Simulated less measured
           </span>
           <canvas bind:this={diffCanvas} class="h-full w-full" data-testid="map-diff"></canvas>
