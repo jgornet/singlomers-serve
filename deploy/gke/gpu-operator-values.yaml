@@ -1,0 +1,14 @@
+# Values of nvidia/gpu-operator v26.7.3 on GKE. The node pool is made with
+# gpu-driver-version=disabled and without the GKE device plugin, so the Operator
+# installs the driver container (/run/nvidia/driver), the toolkit, the device
+# plugin, GPU Feature Discovery and the DCGM exporter.
+driver:
+  enabled: true
+toolkit:
+  env:
+    # NVIDIA's workaround for the containerd configuration of GKE 1.33 and later.
+    - name: RUNTIME_CONFIG_SOURCE
+      value: file
+# cedana-token-factory scrapes this exporter; it does not install its own.
+dcgmExporter:
+  enabled: true

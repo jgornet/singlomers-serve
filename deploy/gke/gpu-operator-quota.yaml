@@ -1,0 +1,18 @@
+# GKE admits pods of the system-node-critical and system-cluster-critical
+# priority classes outside kube-system only with a ResourceQuota that names them.
+# gke.sh gpu applies this before the NVIDIA GPU Operator.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: gpu-operator-quota
+  namespace: gpu-operator
+spec:
+  hard:
+    pods: "100"
+  scopeSelector:
+    matchExpressions:
+      - operator: In
+        scopeName: PriorityClass
+        values:
+          - system-node-critical
+          - system-cluster-critical

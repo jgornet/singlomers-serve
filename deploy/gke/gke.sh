@@ -102,6 +102,60 @@ cmd_filestore() {
   filestore_ip
 }
 
+cmd_gpu() {
+  local fs_ip
+  fs_ip="$(filestore_ip)"
+  kubectl create namespace gpu-operator --dry-run=client -o yaml | kubectl apply -f -
+  kubectl apply -f "$DIR/gpu-operator-quota.yaml"
+  sed -e "s|__FILESTORE_EXPORT__|${fs_ip}:/${FILESTORE_SHARE}|g" \
+      -e "s|__CSX_MOUNT_PATH__|$CSX_MOUNT_PATH|g" "$DIR/node-prep.yaml" | kubectl apply -f -
+  kubectl -n kube-system rollout status ds/singlomers-node-prep --timeout=300s
+  helm repo add nvidia https://helm.ngc.nvidia.com/nvidia --force-update
+  helm upgrade -i gpu-operator nvidia/gpu-operator -n gpu-operator --version v26.7.3 --wait \
+    --timeout 15m -f "$DIR/gpu-operator-values.yaml"
+  local deadline=$(($(date +%s) + 900))
+  until [[ "$(gpu_node_json | jq -r '.status.allocatable["nvidia.com/gpu"] // "0"')" == "1" ]]; do
+    (( $(date +%s) <= deadline )) || die "timed out waiting for 1 allocatable GPU"
+    sleep 5
+  done
+  log "1 allocatable nvidia.com/gpu on the GPU node"
+}
+
+# Checks the node contract rows that a shell on the GPU node can see (rows 1-4, 8-11).
+# Rows 5-7 need a GPU pod and a restore: work plan steps 8, 11 and 13 check them.
+cmd_check() {
+  local node pod fail=0
+  node="$(gpu_node_json | jq -r '.metadata.name // empty')"
+  [[ -n "$node" ]] || die "no GPU node with cloud.google.com/gke-accelerator=$ACCELERATOR"
+  if gpu_node_json | jq -e '.spec.taints[]? | select(.key=="nvidia.com/gpu" and .effect=="NoSchedule")' >/dev/null; then
+    echo "PASS row11 taint nvidia.com/gpu:NoSchedule on $node"
+  else
+    echo "FAIL row11 no nvidia.com/gpu:NoSchedule taint on $node"; fail=1
+  fi
+  pod="$(kubectl -n kube-system get pod -l app=singlomers-node-prep --field-selector "spec.nodeName=$node" \
+    -o jsonpath='{.items[0].metadata.name}')"
+  [[ -n "$pod" ]] || die "no singlomers-node-prep pod on $node (run gke.sh gpu)"
+  # shellcheck disable=SC2016 # expanded on the node, not here
+  kubectl -n kube-system exec "$pod" -- nsenter -t 1 -m -u -i -n -- env CSX="$CSX_MOUNT_PATH" bash -c '
+    fail=0
+    row() { if eval "$2" >/dev/null 2>&1; then echo "PASS $1"; else echo "FAIL $1"; fail=1; fi; }
+    . /etc/os-release
+    row "row1 OS=$ID $VERSION_ID, writable /" "[[ \$ID == ubuntu ]] && touch /var/lib/.singlomers-rw && rm /var/lib/.singlomers-rw"
+    row "row2 /etc/containerd/config.toml and containerd" "test -f /etc/containerd/config.toml && systemctl is-active --quiet containerd"
+    row "row3 kubelet.service" "systemctl is-active --quiet kubelet"
+    row "row8 /run/nvidia/driver libraries" "test -d /run/nvidia/driver/usr/lib/x86_64-linux-gnu"
+    row "row9 /sbin/mount.nfs" "test -x /sbin/mount.nfs"
+    row "row10 Filestore mounted at $CSX" "mountpoint -q \"\$CSX\""
+    if /sbin/ldconfig -p | grep -q libcuda.so.1 && /sbin/ldconfig -p | grep -q libnvidia-ml.so.1; then
+      echo "PASS row4 ldconfig libcuda.so.1 and libnvidia-ml.so.1"
+    else
+      echo "INFO row4 libcuda.so.1 not yet in host ldconfig (expected before cedana-helper runs)"
+    fi
+    exit "$fail"
+  ' || fail=1
+  return "$fail"
+}
+
 cmd_park() {
   gcloud container clusters resize "$CLUSTER" --project "$PROJECT" --location "$ZONE" \
     --node-pool "$GPU_POOL" --num-nodes 0 --quiet
