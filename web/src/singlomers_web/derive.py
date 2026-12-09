@@ -9,6 +9,7 @@ from pathlib import Path
 import anndata
 import h5py
 import numpy as np
+import pandas as pd
 import scipy.sparse
 from scipy.spatial import cKDTree
 
@@ -333,3 +334,36 @@ def run_column(settings: Settings, run: dict, name: str) -> bytes:
     if not col_file.is_file():
         raise KeyError(name)
     return col_file.read_bytes()
+
+
+def annotated(settings: Settings, run: dict, sample: dict, target: Path) -> None:
+    """Write the uploaded sample with the result of a run in it."""
+    folder = settings.data_dir / "runs" / str(run["id"])
+    adata = anndata.read_h5ad(settings.data_dir / "samples" / sample["id"] / "sample.h5ad")
+    view = json.loads((folder / "view.json").read_text())
+    record = {
+        "model": run["model"],
+        "task": run["task"],
+        "arguments": run["arguments"],
+        "input": run["input"],
+        "request_seconds": run["request_seconds"],
+        "derive_seconds": run["derive_seconds"],
+    }
+    if run["task"] == "embedding":
+        adata.obsm["X_singlomers"] = np.load(folder / "output.npy")
+        adata.obsm["X_singlomers_pca"] = np.load(folder / "pca.npy")
+        adata.obsm["X_singlomers_umap"] = np.load(folder / "umap.npy")
+        adata.obsp["singlomers_connectivities"] = scipy.sparse.load_npz(folder / "graph.npz")
+        labels = np.fromfile(folder / "columns" / "cluster.bin", dtype="<u2")
+        cluster_col = next(c for c in view["columns"] if c["name"] == "cluster")
+        adata.obs["singlomers_leiden"] = pd.Categorical(labels.astype(str), categories=cluster_col["categories"])
+        record["resolution"] = view["clusters"]["resolution"]
+    else:
+        # The genes of the request are the genes of the sample in its order, so the layer has the shape of X.
+        adata.layers["singlomers_simulation"] = scipy.sparse.csr_matrix(anndata.read_h5ad(folder / "output.h5ad").X)
+        gene_r = np.load(folder / "gene_r.npy")
+        adata.var["singlomers_gene_r"], adata.var["singlomers_baseline_gene_r"] = gene_r[0], gene_r[1]
+        adata.obs["singlomers_cell_r"] = np.fromfile(folder / "columns" / "cell_r.bin", dtype="<f4")
+    adata.uns["singlomers_run"] = {key: ("" if value is None else value) for key, value in record.items()}
+    adata.write_h5ad(target)
+    os.chmod(target, 0o600)

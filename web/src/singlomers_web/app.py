@@ -4,19 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import csv
+import io
 import json
 import os
+import re
+import secrets
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 
+import anndata
+import h5py
 import httpx
+import numpy as np
 from fastapi import APIRouter, FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 
 from singlomers_web.client import EndpointClient, RunFailed
-from singlomers_web.derive import clusters_again, run_column
+from singlomers_web.derive import annotated, clusters_again, run_column
 from singlomers_web.runs import ARGUMENTS, TASK_ARGUMENTS, RunQueue, input_options, validate_arguments
 from singlomers_web.samples import (
     ARCHIVE_TYPES,
@@ -35,11 +43,47 @@ from singlomers_web.xenium import add_xenium
 
 api_router = APIRouter()
 BUSY_CLUSTERS: set[int] = set()  # the runs whose clusters are computed now
+STATE_TYPES = ("application/json", "application/x-hdf5", "application/zip", "application/x-tar", "application/gzip")
 
 
 def fail(status: int, message: str) -> JSONResponse:
     """An error in the form of the server: {"error": "<message>"}."""
     return JSONResponse({"error": message}, status_code=status)
+
+
+def download_name(sample_name: str, task: str, run_id: int, suffix: str) -> str:
+    """A file name from the sample name: only letters, digits, `.`, `-` and `_` stay."""
+    stem = re.sub(r"[^A-Za-z0-9._-]", "_", Path(sample_name).stem)[:80] or "sample"
+    return f"{stem}-{task}-{run_id}.{suffix}"
+
+
+class AccessGuard:
+    """ASGI middleware. It adds no CORS header, so a page of another origin cannot read an answer (rule 1)."""
+
+    def __init__(self, app, allowed_hosts: tuple[str, ...]):
+        self.app = app
+        self.allowed = {host.lower() for host in allowed_hosts}
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        headers = {name.decode("latin-1").lower(): value.decode("latin-1") for name, value in scope["headers"]}
+        host = headers.get("host", "").lower()
+        name = host.rsplit(":", 1)[0] if not host.endswith("]") else host  # "[::1]:8080" and "[::1]"
+        if name not in self.allowed and host not in self.allowed:
+            return await fail(421, "the Host header is not a host of this application")(scope, receive, send)  # rule 3
+        if scope["method"] == "OPTIONS":
+            return await fail(403, "the application answers no preflight")(scope, receive, send)
+        if scope["method"] not in ("GET", "HEAD"):
+            kind = headers.get("content-type", "").split(";")[0].strip().lower()
+            # Rule 2: a browser sends these types, or this header, to another origin only after a preflight.
+            if kind not in STATE_TYPES and headers.get("x-singlomers-web") != "1":
+                return await fail(
+                    403,
+                    "a request that changes state needs a JSON, h5ad or archive body, "
+                    "or the header X-Singlomers-Web: 1",
+                )(scope, receive, send)
+        return await self.app(scope, receive, send)
 
 
 def format_run(row: dict, sample_name: str | None = None) -> dict:
@@ -346,6 +390,110 @@ async def post_clusters(run_id: int, request: Request):
         BUSY_CLUSTERS.discard(run_id)
 
 
+@api_router.get("/runs/{run_id}/output")
+async def get_run_output(run_id: int, request: Request):
+    state = request.app.state
+    run = state.store.one("SELECT * FROM runs WHERE id = ? AND state = 'done'", run_id)
+    if run is None:
+        return fail(404, f"no run {run_id} in the state done")
+    sample = state.store.one("SELECT * FROM samples WHERE id = ?", run["sample_id"])
+    assert sample is not None
+    ext = "npy" if run["task"] == "embedding" else "h5ad"
+    media = "application/x-npy" if ext == "npy" else "application/x-hdf5"
+    target = state.settings.data_dir / "runs" / str(run_id) / f"output.{ext}"
+    if not target.is_file():
+        return fail(404, f"output file for run {run_id} is missing")
+    return FileResponse(target, media_type=media, filename=download_name(sample["name"], run["task"], run_id, ext))
+
+
+@api_router.get("/runs/{run_id}/download")
+async def get_download(run_id: int, request: Request):
+    state = request.app.state
+    run = state.store.one("SELECT * FROM runs WHERE id = ? AND state = 'done'", run_id)
+    if run is None:
+        return fail(404, f"no run {run_id} in the state done")
+    sample = state.store.one("SELECT * FROM samples WHERE id = ?", run["sample_id"])
+    assert sample is not None
+    target = state.settings.data_dir / "tmp" / f"download-{secrets.token_hex(8)}.h5ad"
+    try:
+        await asyncio.to_thread(annotated, state.settings, run, sample, target)
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
+    name = download_name(sample["name"], run["task"], run_id, "h5ad")
+    # The background task deletes the file after the last byte went.
+    return FileResponse(
+        target,
+        media_type="application/x-hdf5",
+        filename=name,
+        background=BackgroundTask(target.unlink, missing_ok=True),
+    )
+
+
+def _iter_table_csv(settings: Settings, run: dict, sample: dict):
+    folder = settings.data_dir / "runs" / str(run["id"])
+    view = json.loads((folder / "view.json").read_text())
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    if run["task"] == "embedding":
+        with h5py.File(settings.data_dir / "samples" / sample["id"] / "sample.h5ad", "r") as h5:
+            cell_ids = [str(v) for v in anndata.io.read_elem(h5["obs"]).index]
+            coords_key = json.loads(run["input"])["coordinates_key"]
+            xy = np.asarray(h5["obsm"][coords_key][:, :2], dtype="<f4")
+        umap1 = np.fromfile(folder / "columns" / "umap_1.bin", dtype="<f4")
+        umap2 = np.fromfile(folder / "columns" / "umap_2.bin", dtype="<f4")
+        pca1 = np.fromfile(folder / "columns" / "pca_1.bin", dtype="<f4")
+        pca2 = np.fromfile(folder / "columns" / "pca_2.bin", dtype="<f4")
+        cluster = np.fromfile(folder / "columns" / "cluster.bin", dtype="<u2")
+        writer.writerow(["cell_id", "x", "y", "cluster", "umap_1", "umap_2", "pca_1", "pca_2"])
+        yield buf.getvalue()
+        buf.seek(0)
+        buf.truncate(0)
+        for i, cid in enumerate(cell_ids):
+            writer.writerow(
+                [cid, f"{xy[i, 0]:.4f}", f"{xy[i, 1]:.4f}", int(cluster[i]), umap1[i], umap2[i], pca1[i], pca2[i]]
+            )
+            if (i + 1) % 2000 == 0:
+                yield buf.getvalue()
+                buf.seek(0)
+                buf.truncate(0)
+        if buf.tell():
+            yield buf.getvalue()
+    else:
+        writer.writerow(["gene_id", "symbol", "r_model", "r_baseline", "mean"])
+        genes = view["genes"]
+        model_r = view["gene_r"]["model"]
+        base_r = view["gene_r"]["baseline"]
+        means = view["gene_r"].get("mean", [None] * len(genes))
+        for g, mr, br, mn in zip(genes, model_r, base_r, means, strict=True):
+            writer.writerow(
+                [
+                    g["id"],
+                    g.get("symbol") or "",
+                    "" if mr is None else mr,
+                    "" if br is None else br,
+                    "" if mn is None else mn,
+                ]
+            )
+        yield buf.getvalue()
+
+
+@api_router.get("/runs/{run_id}/table.csv")
+async def get_table_csv(run_id: int, request: Request):
+    state = request.app.state
+    run = state.store.one("SELECT * FROM runs WHERE id = ? AND state = 'done'", run_id)
+    if run is None:
+        return fail(404, f"no run {run_id} in the state done")
+    sample = state.store.one("SELECT * FROM samples WHERE id = ?", run["sample_id"])
+    assert sample is not None
+    filename = download_name(sample["name"], run["task"], run_id, "csv")
+    return StreamingResponse(
+        _iter_table_csv(state.settings, run, sample),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -373,6 +521,7 @@ def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = 
             app.state.store.close()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(AccessGuard, allowed_hosts=settings.allowed_hosts)
 
     @app.get("/live")
     async def live() -> dict[str, str]:
