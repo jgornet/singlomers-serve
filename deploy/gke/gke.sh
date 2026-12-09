@@ -156,6 +156,68 @@ cmd_check() {
   return "$fail"
 }
 
+# Installs cedana-token-factory, then cedana-helm, and waits for the GPU node to be ready.
+# CEDANA_URL and CEDANA_AUTH_TOKEN come from the caller (singlomers-serve/.env).
+cmd_cedana() {
+  : "${CEDANA_URL:?set CEDANA_URL}" "${CEDANA_AUTH_TOKEN:?set CEDANA_AUTH_TOKEN}"
+  [[ -n "$SPOKE_TAG" ]] || die "set SPOKE_TAG to the cedana-token-factory-test commit tag"
+  [[ -n "$SWITCHYARD_TAG" ]] || die "set SWITCHYARD_TAG to the cedana-switchyard-test commit tag"
+  local cid hub_args=()
+  cid="$(helm -n cedana-token-factory get values cedana-token-factory -o json 2>/dev/null | jq -r '.clusterId // empty' || true)"
+  if [[ "$HUB_REPORTING" == "true" ]]; then
+    [[ -n "$cid" ]] || cid="$(curl -fsS -X POST "${CEDANA_URL%/}/cluster" \
+      -H "Authorization: Bearer $CEDANA_AUTH_TOKEN" -H "Content-Type: application/json" \
+      -d "{\"cluster_name\":\"$CLUSTER\"}" | tr -d '"')"
+    hub_args=(--set hub.url="$CEDANA_URL" --set hub.tokenSecret=tokenfactory-agent)
+  else
+    [[ -n "$cid" ]] || cid="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+    hub_args=(--set hub.url="" --set hub.tokenSecret="")
+  fi
+  [[ -n "$cid" ]] || die "no cluster id"
+  log "cluster id: $cid (HUB_REPORTING=$HUB_REPORTING)"
+  kubectl create namespace cedana-inference --dry-run=client -o yaml | kubectl apply -f -
+  helm upgrade -i cedana-token-factory "$CHARTS/cedana-token-factory" \
+    -n cedana-token-factory --create-namespace -f "$DIR/values-token-factory-gke.yaml" \
+    --set clusterId="$cid" --set agentToken="$CEDANA_AUTH_TOKEN" --set url="$CEDANA_URL" \
+    --set spoke.image.tag="$SPOKE_TAG" --set switchyard.image.tag="$SWITCHYARD_TAG" \
+    --set spoke.singlomers.image="$AR_IMAGE" --set "enginePrepull.images={$AR_IMAGE}" \
+    --set switchyard.publicURL="https://$GATEWAY_HOST" \
+    "${hub_args[@]}"
+  kubectl -n cedana-token-factory rollout status deploy/tokenfactory --timeout=300s
+  kubectl -n cedana-token-factory rollout status deploy/switchyard --timeout=300s
+  helm upgrade -i cedana "$CHARTS/cedana-helm" -n cedana-system --create-namespace \
+    -f "$CHARTS/cedana-helm/values-token-factory.yaml" \
+    -f "$DIR/values-cedana-gke.yaml" \
+    --set config.clusterId="$cid" --set config.authToken="$CEDANA_AUTH_TOKEN" --set config.url="$CEDANA_URL" \
+    --set csx.nfsPath="$CSX_MOUNT_PATH"
+  local deadline=$(($(date +%s) + 600))
+  until [[ "$(gpu_node_json | jq -r '.metadata.labels["cedana.ai/ready"] // ""')" == "true" ]] && \
+        ! gpu_node_json | jq -e '.spec.taints[]? | select(.key=="cedana.ai/not-ready")' >/dev/null; do
+    (( $(date +%s) <= deadline )) || die "timed out waiting for cedana.ai/ready=true on GPU node"
+    sleep 5
+  done
+  log "GPU node is cedana.ai/ready=true"
+}
+
+cmd_gateway() {
+  gcloud compute addresses describe "$GATEWAY_IP_NAME" --global --project "$PROJECT" >/dev/null 2>&1 || \
+    gcloud compute addresses create "$GATEWAY_IP_NAME" --global --project "$PROJECT"
+  local ip
+  ip="$(gcloud compute addresses describe "$GATEWAY_IP_NAME" --global --project "$PROJECT" --format='value(address)')"
+  log "Gateway static IP: $ip  (set the DNS A record $GATEWAY_HOST -> $ip)"
+  gcloud compute ssl-certificates describe "$GATEWAY_CERT_NAME" --global --project "$PROJECT" >/dev/null 2>&1 || \
+    gcloud compute ssl-certificates create "$GATEWAY_CERT_NAME" --domains="$GATEWAY_HOST" --global --project "$PROJECT"
+  sed -e "s|__GATEWAY_HOST__|$GATEWAY_HOST|g" -e "s|__GATEWAY_IP_NAME__|$GATEWAY_IP_NAME|g" \
+      -e "s|__GATEWAY_CERT_NAME__|$GATEWAY_CERT_NAME|g" "$DIR/gateway.yaml" | kubectl apply -f -
+  local deadline=$(($(date +%s) + 1800))
+  until [[ "$(gcloud compute ssl-certificates describe "$GATEWAY_CERT_NAME" --global --project "$PROJECT" --format='value(managed.status)')" == "ACTIVE" ]] && \
+        curl -fsS "https://${GATEWAY_HOST}/health" >/dev/null 2>&1; do
+    (( $(date +%s) <= deadline )) || die "timed out waiting for ACTIVE cert and https://${GATEWAY_HOST}/health"
+    sleep 15
+  done
+  log "https://${GATEWAY_HOST}/health answers 200"
+}
+
 cmd_park() {
   gcloud container clusters resize "$CLUSTER" --project "$PROJECT" --location "$ZONE" \
     --node-pool "$GPU_POOL" --num-nodes 0 --quiet

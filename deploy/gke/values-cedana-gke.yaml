@@ -1,0 +1,23 @@
+# Release v0.9.414 pins (cedana/cedana-plugins bundles native runc, containerd and storage/csx)
+# and GPU taints on top of cedana-helm/values-token-factory.yaml.
+config:
+  pluginsBuilds: release
+  pluginsCriuVersion: v4.3-cedana.01
+  pluginsContainerdRuntimeVersion: v0.8.11
+  pluginsGpuVersion: v0.8.14
+  pluginsStreamerVersion: v0.1.6
+  pluginsImage: {repository: cedana/cedana-plugins, tag: v0.9.414}
+daemonHelper:
+  image: {repository: cedana/cedana-helper, tag: v0.9.414}
+  tolerations:
+    - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+# The main-branch watcher exits without RabbitMQ; v0.7.9 does not.
+controllerManager:
+  manager:
+    image: {repository: cedana/cedana-controller, tag: v0.7.9}
+dynamoWatcher:
+  image: {repository: cedana/cedana-dynamo-watcher, tag: v0.7.9}
+csx:
+  image: {repository: cedana/cedana-csx, tag: v0.2.5}
+  tolerations:
+    - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
