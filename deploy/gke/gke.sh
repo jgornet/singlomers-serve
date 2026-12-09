@@ -179,6 +179,8 @@ cmd_cedana() {
   [[ -n "$cid" ]] || die "no cluster id"
   log "cluster id: $cid (HUB_REPORTING=$HUB_REPORTING)"
   kubectl create namespace cedana-inference --dry-run=client -o yaml | kubectl apply -f -
+  # Without Dynamo the spoke still watches DynamoGraphDeployment and exits when the CRD is absent.
+  kubectl get crd dynamographdeployments.nvidia.com >/dev/null 2>&1 || kubectl apply -f "$DIR/dynamo-dgd-crd.yaml"
   helm upgrade -i cedana-token-factory "$CHARTS/cedana-token-factory" \
     -n cedana-token-factory --create-namespace -f "$DIR/values-token-factory-gke.yaml" \
     --set clusterId="$cid" --set agentToken="$CEDANA_AUTH_TOKEN" --set url="$CEDANA_URL" \
