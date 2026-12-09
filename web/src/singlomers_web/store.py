@@ -65,3 +65,22 @@ class Store:
             fields["finished_at"] = datetime.now(UTC).isoformat(timespec="seconds")
         names = ", ".join(f"{name} = ?" for name in fields)  # the names come from this package, never from a request
         self.run(f"UPDATE runs SET {names} WHERE id = ?", *fields.values(), run_id)
+
+    def claim(self, run_id: int, attempts: int) -> bool:
+        """Atomically move 1 queued run to running. False when a cancel won first."""
+        with self.lock:
+            cur = self.db.execute(
+                "UPDATE runs SET state = 'running', attempts = ? WHERE id = ? AND state = 'queued'",
+                (attempts, run_id),
+            )
+            return cur.rowcount == 1
+
+    def cancel_queued(self, run_id: int) -> bool:
+        """Atomically move 1 queued run to cancelled."""
+        finished = datetime.now(UTC).isoformat(timespec="seconds")
+        with self.lock:
+            cur = self.db.execute(
+                "UPDATE runs SET state = 'cancelled', finished_at = ? WHERE id = ? AND state = 'queued'",
+                (finished, run_id),
+            )
+            return cur.rowcount == 1

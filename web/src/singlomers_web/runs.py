@@ -1,25 +1,138 @@
-"""Run queue and body/URI transport dispatch."""
+"""Run queue, argument validation, body/URI dispatch, cancel, and crash recovery."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import math
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 from singlomers_web.client import CallResult, EndpointClient, RunFailed
 from singlomers_web.objects import ObjectStore
+from singlomers_web.samples import BadSample, request_body
 from singlomers_web.settings import BODY_LIMIT, Settings
 from singlomers_web.store import Store
 
+ARGUMENTS: dict[str, type] = {
+    "radius": float,
+    "knn": int,
+    "knn_radius": int,
+    "min_cells_per_sample": int,
+    "num_hops": int,
+    "cells_per_batch": int,
+}
+TASK_ARGUMENTS: dict[str, dict[str, type]] = {
+    "embedding": {"with_centre_cells": bool},
+    "simulation": {},
+}
+
+DeriveFn = Callable[[Settings, Store, int, Path], None]
+
+
+def validate_arguments(task: str, given: dict) -> dict[str, str]:
+    """The query string of a request from the arguments of the form. ValueError for a wrong name or type."""
+    types = {**ARGUMENTS, **TASK_ARGUMENTS[task]}
+    unknown = sorted(set(given) - set(types))
+    if unknown:
+        raise ValueError(f"unknown arguments {unknown}. The arguments are {sorted(types)}")
+    out: dict[str, str] = {}
+    for name, value in given.items():
+        if value is None or value == "":
+            continue  # an empty field: the server uses the default of the pipeline
+        kind = types[name]
+        if kind is bool and isinstance(value, bool):
+            out[name] = "true" if value else "false"
+        elif kind is int and isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            out[name] = str(value)
+        elif (
+            kind is float
+            and isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            and value > 0
+        ):
+            out[name] = repr(float(value))
+        else:
+            raise ValueError(f"bad argument {name}: {value!r} is not a {kind.__name__} that the pipeline takes")
+    return out
+
+
+def input_options(summary: dict, options: dict) -> dict:
+    """Validate and normalize coordinates_key, gene_key, sample_key, and normalize against sample summary."""
+    coords = summary.get("coordinates") or []
+    coordinates_key = options.get("coordinates_key") or (coords[0] if coords else None)
+    if coordinates_key not in coords:
+        raise ValueError(f"unknown coordinates_key {coordinates_key!r}; valid: {coords}")
+
+    var_names = [entry["name"] for entry in summary.get("var") or []]
+    gene_key = options.get("gene_key") or summary.get("gene_key") or "index"
+    if gene_key not in var_names:
+        raise ValueError(f"unknown gene_key {gene_key!r}; valid: {var_names}")
+
+    sample_key = options.get("sample_key") or None
+    if sample_key is not None:
+        obs_names = {entry["name"] for entry in summary.get("obs") or []}
+        if sample_key not in obs_names:
+            raise ValueError(f"unknown sample_key {sample_key!r}")
+
+    has_raw_warning = any(c.get("action") == "normalize" for c in summary.get("checks") or [])
+    normalize_flag = options.get("normalize")
+    if normalize_flag is None:
+        normalize_flag = has_raw_warning
+    if not isinstance(normalize_flag, bool):
+        raise ValueError("normalize must be a boolean")
+
+    return {
+        "coordinates_key": coordinates_key,
+        "gene_key": gene_key,
+        "sample_key": sample_key,
+        "normalize": normalize_flag,
+    }
+
+
+def write_body(settings: Settings, store: Store, run: dict, out: Path) -> int:
+    """Write the stripped h5ad request body for `run` to `out`."""
+    sample = store.one("SELECT id FROM samples WHERE id = ?", run["sample_id"])
+    if sample is None:
+        raise RunFailed(None, f"sample {run['sample_id']!r} is gone")
+    opts = json.loads(run["input"])
+    sample_file = settings.data_dir / "samples" / sample["id"] / "sample.h5ad"
+    try:
+        return request_body(
+            sample_file,
+            out,
+            opts["coordinates_key"],
+            opts["gene_key"],
+            opts.get("sample_key"),
+            bool(opts.get("normalize", False)),
+        )
+    except BadSample as error:
+        raise RunFailed(None, str(error)) from error
+
 
 class RunQueue:
-    """Manages per-model execution, body vs URI selection, and S3 object lifecycle."""
+    """Per-model worker queue with atomic claiming, cancel, URI cleanup, and startup recovery."""
 
-    def __init__(self, settings: Settings, store: Store, client: EndpointClient, objects: ObjectStore | None = None):
+    def __init__(
+        self,
+        settings: Settings,
+        store: Store,
+        client: EndpointClient,
+        objects: ObjectStore | None = None,
+        derive_fn: DeriveFn | None = None,
+    ):
         self.settings = settings
         self.store = store
         self.client = client
         self.objects = objects if objects is not None else (ObjectStore(settings) if settings.s3_bucket else None)
+        self.derive_fn = derive_fn
+        self.wake: dict[str, asyncio.Event] = {}
+        self.workers: dict[str, asyncio.Task] = {}
+        self.current: dict[int, asyncio.Task] = {}  # the task of each run that is not in an end state
+        self.stopping = False
 
     def form(self, size: int) -> str:
         """The form of a run from the size of its body. RunFailed for a body that no form takes."""
@@ -74,3 +187,127 @@ class RunQueue:
             # shield: a cancel of the run must not stop the delete.
             await asyncio.shield(asyncio.to_thread(self.objects.delete, prefix))
             self.store.set_run(run["id"], object_prefix=None)
+
+    def submit(self, model: str) -> None:
+        if model not in self.workers or self.workers[model].done():
+            self.wake[model] = asyncio.Event()
+            self.workers[model] = asyncio.create_task(self.worker(model))
+        self.wake[model].set()
+
+    async def worker(self, model: str) -> None:
+        while True:
+            self.wake[model].clear()
+            run = self.store.next_run(model)
+            if run is None:
+                await self.wake[model].wait()
+                continue
+            task = self.current[run["id"]] = asyncio.create_task(self.run_one(run))
+            await asyncio.wait({task})  # a cancel of the run does not stop the worker
+            self.current.pop(run["id"], None)
+
+    async def run_one(self, run: dict) -> None:
+        rid = run["id"]
+        folder = self.settings.data_dir / "runs" / str(rid)
+        body = folder / "request.h5ad"
+        out = folder / ("output.npy" if run["task"] == "embedding" else "output.h5ad")
+        waited = 0.0
+
+        async def on_wait(seconds: float) -> None:
+            nonlocal waited
+            self.store.set_run(rid, state="waiting")
+            await asyncio.sleep(seconds)
+            waited += seconds
+            self.store.set_run(rid, state="running", wait_seconds=waited)
+
+        # The claim is 1 statement: a cancel that came after next_run() wins, and the run does not start.
+        if not self.store.claim(rid, run["attempts"] + 1):
+            return
+        try:
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            deadline = time.monotonic() + self.settings.request_timeout
+            size = await asyncio.to_thread(write_body, self.settings, self.store, run, body)
+            form = self.form(size)
+            self.store.set_run(rid, form=form, request_bytes=size)
+            sent = time.monotonic()
+            result = await self.send(run, form, body, out, deadline, on_wait)
+            self.store.set_run(
+                rid,
+                state="deriving",
+                status=200,
+                cells=result.cells,
+                output_bytes=result.output_bytes,
+                request_seconds=max(0.0, time.monotonic() - sent - waited),
+            )
+            if self.derive_fn is not None:
+                started = time.monotonic()
+                await asyncio.to_thread(self.derive_fn, self.settings, self.store, rid, body)
+                self.store.set_run(rid, state="done", derive_seconds=time.monotonic() - started)
+        except RunFailed as error:
+            self.store.set_run(rid, state="failed", status=error.status, error=str(error)[:500])
+        except asyncio.CancelledError:
+            if not self.stopping:  # a stop of the backend leaves the state for recover()
+                self.store.set_run(rid, state="cancelled")
+            raise
+        except Exception as error:  # a fault of this package: the run must not stay active
+            logging.getLogger(__name__).exception("run %s failed", rid)
+            self.store.set_run(rid, state="failed", error=f"{type(error).__name__}: {error}"[:500])
+        finally:
+            if not self.stopping and self.derive_fn is not None:
+                body.unlink(missing_ok=True)
+
+    async def recover(self) -> None:
+        """Read the runs that a stopped backend left active. Called 1 time, before the first request."""
+        active = self.store.all("SELECT * FROM runs WHERE state NOT IN ('done', 'failed', 'cancelled') ORDER BY id")
+        for run in active:
+            if run["object_prefix"] and self.objects is not None:
+                await asyncio.to_thread(self.objects.delete, run["object_prefix"])
+                self.store.set_run(run["id"], object_prefix=None)
+            if run["state"] == "deriving":
+                if self.derive_fn is not None:
+                    self.current[run["id"]] = asyncio.create_task(self.derive_again(run))
+                continue
+            if run["state"] in ("running", "waiting"):
+                if run["attempts"] >= 2:
+                    self.store.set_run(run["id"], state="failed", error="the backend stopped 2 times during this run")
+                    continue
+                self.store.set_run(run["id"], state="queued")
+            self.submit(run["model"])
+
+    async def derive_again(self, run: dict) -> None:
+        """The derive step of a run whose output is on the disk. The body is written again when it is gone."""
+        assert self.derive_fn is not None
+        rid = run["id"]
+        body = self.settings.data_dir / "runs" / str(rid) / "request.h5ad"
+        try:
+            if not body.exists():
+                await asyncio.to_thread(write_body, self.settings, self.store, run, body)
+            started = time.monotonic()
+            await asyncio.to_thread(self.derive_fn, self.settings, self.store, rid, body)
+            self.store.set_run(rid, state="done", derive_seconds=time.monotonic() - started)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self.store.set_run(rid, state="failed", error=f"{type(error).__name__}: {error}"[:500])
+        finally:
+            self.current.pop(rid, None)
+            if not self.stopping:
+                body.unlink(missing_ok=True)
+
+    def cancel(self, run_id: int) -> bool:
+        """Cancel a run that is queued, running or waiting. False for each other state."""
+        run = self.store.one("SELECT state FROM runs WHERE id = ?", run_id)
+        if run is None or run["state"] not in ("queued", "running", "waiting"):
+            return False
+        if self.store.cancel_queued(run_id):  # 1 statement: UPDATE ... WHERE id = ? AND state = 'queued'
+            return True
+        task = self.current.get(run_id)
+        if task is not None:
+            task.cancel()  # run_one writes `cancelled` and closes the connection
+        return task is not None
+
+    async def stop(self) -> None:
+        self.stopping = True
+        tasks = [*self.workers.values(), *self.current.values()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
