@@ -11,6 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from singlomers_web.client import CallResult, EndpointClient, RunFailed
+from singlomers_web.derive import derive as default_derive
 from singlomers_web.objects import ObjectStore
 from singlomers_web.samples import BadSample, request_body
 from singlomers_web.settings import BODY_LIMIT, Settings
@@ -128,7 +129,7 @@ class RunQueue:
         self.store = store
         self.client = client
         self.objects = objects if objects is not None else (ObjectStore(settings) if settings.s3_bucket else None)
-        self.derive_fn = derive_fn
+        self.derive_fn = default_derive if derive_fn is None else derive_fn
         self.wake: dict[str, asyncio.Event] = {}
         self.workers: dict[str, asyncio.Task] = {}
         self.current: dict[int, asyncio.Task] = {}  # the task of each run that is not in an end state

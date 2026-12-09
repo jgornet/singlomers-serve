@@ -70,7 +70,7 @@ async def test_run_lifecycle_queued_to_deriving_and_validation(tmp_path: Path) -
             )
             assert r_ns.status_code == 400
 
-            # Valid run reaches deriving (derive_fn is None in Step 5)
+            # Valid run reaches done
             created = await api.post(
                 "/api/runs",
                 json={
@@ -84,12 +84,12 @@ async def test_run_lifecycle_queued_to_deriving_and_validation(tmp_path: Path) -
             assert created.status_code == 201
             rid = created.json()["id"]
 
-            for _ in range(50):
+            for _ in range(120):
                 cur = (await api.get(f"/api/runs/{rid}")).json()
-                if cur["state"] == "deriving":
+                if cur["state"] == "done":
                     break
                 await asyncio.sleep(0.05)
-            assert cur["state"] == "deriving"
+            assert cur["state"] == "done"
             assert cur["cells"] == 24
             assert cur["form"] == "body"
 
@@ -195,10 +195,10 @@ async def test_cancel_claim_race_recover_and_stop(tmp_path: Path) -> None:
             assert failed["state"] == "failed"
             assert "stopped 2 times" in failed["error"]
 
-            for _ in range(50):
+            for _ in range(120):
                 recovered = (await api.get(f"/api/runs/{stop_id}")).json()
-                if recovered["state"] == "deriving":
+                if recovered["state"] == "done":
                     break
                 await asyncio.sleep(0.05)
-            assert recovered["state"] == "deriving"
+            assert recovered["state"] == "done"
             assert recovered["attempts"] == 2
