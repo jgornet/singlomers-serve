@@ -8,6 +8,7 @@
   import NewRun from './views/NewRun.svelte'
   import Runs from './views/Runs.svelte'
   import Samples from './views/Samples.svelte'
+  import Simulation from './views/Simulation.svelte'
 
   type Route =
     | { kind: 'samples' }
@@ -116,9 +117,7 @@
     {:else if route.run.task === 'embedding'}
       <Embedding run={route.run} onBack={() => (route = { kind: 'runs' })} />
     {:else}
-      <div class="card text-sm text-muted-foreground">
-        Simulation view for run {route.run.id} is added in Step 11.
-      </div>
+      <Simulation run={route.run} onBack={() => (route = { kind: 'runs' })} />
     {/if}
   </main>
 
