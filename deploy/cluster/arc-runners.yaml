@@ -1,0 +1,95 @@
+# Values of the ARC runner scale set singlomers-linux (designs/web-app.org, Deploy).
+# A job asks for it with runs-on: singlomers-linux.
+#
+#   helm upgrade --install singlomers-linux -n arc-runners --create-namespace \
+#     oci://ghcr.io/actions/actions-runner-controller-charts/gha-runner-scale-set \
+#     --version 0.15.0 -f deploy/cluster/arc-runners.yaml
+#
+# The Secret arc-github-app in arc-runners holds the GitHub App credentials.
+# Ensure the GitHub App installation grants access to jgornet/singlomers-serve.
+
+githubConfigUrl: https://github.com/jgornet/singlomers-serve
+githubConfigSecret: arc-github-app
+
+controllerServiceAccount:
+  namespace: arc-systems
+  name: arc-gha-rs-controller
+
+minRunners: 0
+maxRunners: 6
+
+template:
+  metadata:
+    annotations:
+      cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+  spec:
+    nodeSelector:
+      dispatcher/pool: runners
+    tolerations:
+      - key: dedicated
+        operator: Equal
+        value: runners
+        effect: NoSchedule
+    initContainers:
+      - name: init-dind-externals
+        image: ghcr.io/actions/actions-runner:2.338.0
+        command: ["cp", "-r", "/home/runner/externals/.", "/home/runner/tmpDir/"]
+        volumeMounts:
+          - name: dind-externals
+            mountPath: /home/runner/tmpDir
+    - name: dind
+      image: docker:29.9.1-dind
+      restartPolicy: Always
+      args:
+        - dockerd
+        - --host=unix:///var/run/docker.sock
+        - --group=$(DOCKER_GROUP_GID)
+        - --registry-mirror=http://dockerhub-mirror.arc-runners.svc:5000
+        - --mtu=1430
+        - --default-network-opt=bridge=com.docker.network.driver.mtu=1430
+      env:
+        - name: DOCKER_GROUP_GID
+          value: "123"
+      securityContext:
+        privileged: true
+      startupProbe:
+        exec:
+          command: ["docker", "info"]
+        failureThreshold: 24
+        periodSeconds: 5
+      resources:
+        requests: {cpu: 1500m, memory: 3Gi}
+      volumeMounts:
+        - name: work
+          mountPath: /home/runner/_work
+        - name: dind-sock
+          mountPath: /var/run
+        - name: dind-externals
+          mountPath: /home/runner/externals
+        - name: docker-data
+          mountPath: /var/lib/docker
+    containers:
+      - name: runner
+        image: ghcr.io/actions/actions-runner:2.338.0
+        command: ["/home/runner/run.sh"]
+        env:
+          - name: DOCKER_HOST
+            value: unix:///var/run/docker.sock
+          - name: RUNNER_WAIT_FOR_DOCKER_IN_SECONDS
+            value: "120"
+        resources:
+          requests: {cpu: 100m, memory: 256Mi}
+        volumeMounts:
+          - name: work
+            mountPath: /home/runner/_work
+          - name: dind-sock
+            mountPath: /var/run
+    volumes:
+      - name: work
+        emptyDir: {}
+      - name: dind-sock
+        emptyDir: {}
+      - name: dind-externals
+        emptyDir: {}
+      - name: docker-data
+        emptyDir: {}
