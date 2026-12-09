@@ -51,10 +51,10 @@ function makeFallbackPlot(
   let lastColour: Colour | null = null
   let selectedSet = new Set<number>()
   let dragging = false
-  let startX = 0
-  let startY = 0
-  let curX = 0
-  let curY = 0
+  let minX = 0
+  let maxX = 0
+  let minY = 0
+  let maxY = 0
 
   function render() {
     const rect = canvas.getBoundingClientRect()
@@ -84,12 +84,7 @@ function makeFallbackPlot(
     if (dragging) {
       ctx.strokeStyle = '#0f172a'
       ctx.setLineDash([4, 3])
-      ctx.strokeRect(
-        Math.min(startX, curX),
-        Math.min(startY, curY),
-        Math.abs(curX - startX),
-        Math.abs(curY - startY),
-      )
+      ctx.strokeRect(minX, minY, maxX - minX, maxY - minY)
       ctx.setLineDash([])
     }
   }
@@ -98,14 +93,18 @@ function makeFallbackPlot(
     if (!onSelect || !e.shiftKey) return
     const rect = canvas.getBoundingClientRect()
     dragging = true
-    startX = curX = e.clientX - rect.left
-    startY = curY = e.clientY - rect.top
+    minX = maxX = e.clientX - rect.left
+    minY = maxY = e.clientY - rect.top
   }
   const onMove = (e: MouseEvent) => {
     if (!dragging) return
     const rect = canvas.getBoundingClientRect()
-    curX = e.clientX - rect.left
-    curY = e.clientY - rect.top
+    const mx = e.clientX - rect.left
+    const my = e.clientY - rect.top
+    if (mx < minX) minX = mx
+    if (mx > maxX) maxX = mx
+    if (my < minY) minY = my
+    if (my > maxY) maxY = my
     render()
   }
   const onUp = () => {
@@ -115,15 +114,11 @@ function makeFallbackPlot(
       const [xs, ys] = lastPos
       const w = canvas.width
       const h = canvas.height
-      const x0 = Math.min(startX, curX)
-      const x1 = Math.max(startX, curX)
-      const y0 = Math.min(startY, curY)
-      const y1 = Math.max(startY, curY)
       const picked: number[] = []
       for (let i = 0; i < xs.length; i++) {
         const px = ((xs[i] + 1) / 2) * w
         const py = ((1 - ys[i]) / 2) * h
-        if (px >= x0 && px <= x1 && py >= y0 && py <= y1) picked.push(i)
+        if (px >= minX && px <= maxX && py >= minY && py <= maxY) picked.push(i)
       }
       selectedSet = new Set(picked)
       onSelect(picked)
@@ -170,7 +165,8 @@ export function singleMap(canvas: HTMLCanvasElement, onSelect?: (cells: number[]
       width,
       height,
       pointSize: 4,
-      lassoMinDelay: 10,
+      lassoMinDelay: 0,
+      lassoMinDist: 2,
       backgroundColor: '#f8fafc',
     })
     if (onSelect) {
@@ -184,15 +180,21 @@ export function singleMap(canvas: HTMLCanvasElement, onSelect?: (cells: number[]
       }
     })
     resize.observe(canvas)
+    let pending: Promise<void> = Promise.resolve()
     return {
-      async draw(positions, colour) {
-        if (colour.kind === 'category') {
-          plot.set({ colorBy: 'valueA', pointColor: colour.palette })
-          await plot.draw({ x: positions[0], y: positions[1], valueA: colour.codes })
-        } else {
-          plot.set({ colorBy: 'valueB', pointColor: colour.scale })
-          await plot.draw({ x: positions[0], y: positions[1], valueB: colour.values })
-        }
+      draw(positions, colour) {
+        pending = pending
+          .catch(() => {})
+          .then(async () => {
+            if (colour.kind === 'category') {
+              plot.set({ colorBy: 'valueA', pointColor: colour.palette })
+              await plot.draw({ x: positions[0], y: positions[1], valueA: colour.codes })
+            } else {
+              plot.set({ colorBy: 'valueB', pointColor: colour.scale })
+              await plot.draw({ x: positions[0], y: positions[1], valueB: colour.values })
+            }
+          })
+        return pending
       },
       select(points) {
         plot.select(points, { preventEvent: true })
