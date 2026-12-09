@@ -1,0 +1,328 @@
+"""Sample upload, summarization, checks, CSC storage, and column reading."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import math
+import os
+import secrets
+import shutil
+import time
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from pathlib import Path
+
+import anndata
+import h5py
+import numpy as np
+import pandas as pd
+import scipy.sparse
+from scipy.sparse import issparse
+
+from singlomers_web.settings import Settings
+from singlomers_web.store import Store
+
+ROWS = 50_000  # the rows of X that 1 read takes
+ARCHIVE_TYPES = ("application/zip", "application/x-tar", "application/gzip")
+_USAGE_CACHE: dict[Path, tuple[float, int]] = {}
+
+
+class TooLarge(Exception):
+    pass
+
+
+class BadSample(Exception):
+    pass
+
+
+def used_bytes(data_dir: Path, *, fresh: bool = False) -> int:
+    """Sum of file sizes below `data_dir`, cached for 10 s."""
+    key = data_dir.resolve()
+    now = time.monotonic()
+    cached = _USAGE_CACHE.get(key)
+    if not fresh and cached is not None and now - cached[0] < 10.0:
+        return cached[1]
+    total = 0
+    if data_dir.exists():
+        for root, _, files in os.walk(data_dir):
+            for name in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, name))
+                except OSError:
+                    pass
+    _USAGE_CACHE[key] = (now, total)
+    return total
+
+
+def invalidate_used_bytes(data_dir: Path) -> None:
+    _USAGE_CACHE.pop(data_dir.resolve(), None)
+
+
+async def receive(stream: AsyncIterator[bytes], tmp: Path, limit: int) -> tuple[Path, str, int]:
+    """Write a request body to a new file in `tmp`. Return the path, the SHA-256 and the size."""
+    digest, size = hashlib.sha256(), 0
+    path = tmp / f"upload-{secrets.token_hex(8)}"
+    try:
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
+            async for chunk in stream:
+                size += len(chunk)
+                if size > limit:
+                    raise TooLarge(f"the upload is larger than the limit of {limit} bytes")
+                digest.update(chunk)
+                await asyncio.to_thread(file.write, chunk)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return path, digest.hexdigest(), size
+
+
+def category_codes(values: pd.Series) -> tuple[np.ndarray, list[str]] | None:
+    """The codes of a category column and its categories. None above 65,535 categories."""
+    category = values.astype("category")
+    if len(category.cat.categories) > 65_535:
+        return None
+    codes = category.cat.codes.to_numpy()
+    # A missing value has the code -1 in pandas. The view gives it the last code and the name "".
+    names = [str(name) for name in category.cat.categories]
+    if (codes < 0).any():
+        codes = np.where(codes < 0, len(names), codes)
+        names.append("")
+    return codes.astype("<u2"), names
+
+
+def write_csc(matrix_path: Path, matrix: scipy.sparse.spmatrix | np.ndarray) -> None:
+    """Write a CSC matrix as memory-mappable .npy files."""
+    csc = scipy.sparse.csc_matrix(matrix, dtype=np.float32)
+    csc.sort_indices()
+    matrix_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    np.save(matrix_path / "shape.npy", np.array(csc.shape, dtype="<i8"))
+    np.save(matrix_path / "indptr.npy", csc.indptr.astype("<i8", copy=False))
+    np.save(matrix_path / "indices.npy", csc.indices.astype("<i4", copy=False))
+    np.save(matrix_path / "data.npy", csc.data.astype("<f4", copy=False))
+
+
+def gene_slice(matrix_path: Path, index: int) -> np.ndarray:
+    """1 gene of a CSC copy that `write_csc` wrote (C23): .npy files that numpy opens as memory maps."""
+    cells = int(np.load(matrix_path / "shape.npy")[0])
+    indptr = np.load(matrix_path / "indptr.npy", mmap_mode="r")
+    lo, hi = int(indptr[index]), int(indptr[index + 1])
+    out = np.zeros(cells, dtype="<f4")
+    out[np.load(matrix_path / "indices.npy", mmap_mode="r")[lo:hi]] = np.load(matrix_path / "data.npy", mmap_mode="r")[
+        lo:hi
+    ]
+    return out
+
+
+def gene_candidates(adata: anndata.AnnData) -> dict[str, list[str]]:
+    """First 100 string values of var.index (as 'index') and each string/categorical column of var."""
+    candidates: dict[str, list[str]] = {"index": [str(v) for v in adata.var.index[:100]]}
+    for col in adata.var.columns:
+        series = adata.var[col]
+        if (
+            pd.api.types.is_string_dtype(series)
+            or isinstance(series.dtype, pd.CategoricalDtype)
+            or series.dtype == object
+        ):
+            candidates[str(col)] = [str(v) for v in series.iloc[:100]]
+    return candidates
+
+
+def obs_column(series: pd.Series) -> dict:
+    """Summary metadata for 1 obs column."""
+    name = str(series.name)
+    if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
+        return {"name": name, "kind": "number"}
+    coded = category_codes(series)
+    if coded is None:
+        return {"name": name, "kind": "category", "count": int(series.astype("category").cat.categories.size)}
+    return {"name": name, "kind": "category", "count": len(coded[1]), "categories": coded[1]}
+
+
+def checks(adata: anndata.AnnData, coordinates: list[str]) -> tuple[list[dict], int]:
+    """The 4 checks of Design, Samples, and the number of values of X that are not 0. `adata` is in backed mode."""
+    out = []
+    if not coordinates:
+        out.append(
+            {
+                "check": "coordinates",
+                "level": "error",
+                "message": "obsm has no key with 2 or 3 numeric columns and only finite values",
+            }
+        )
+    negative, positive, whole, stored = False, False, True, 0
+    if adata.X is None:
+        out.append({"check": "expression", "level": "error", "message": "the file has no X"})
+    else:
+        for start in range(0, adata.n_obs, ROWS):
+            block = adata.X[start : start + ROWS]
+            values = block.data if issparse(block) else np.asarray(block).ravel()
+            stored += int(np.count_nonzero(values))
+            if values.size:
+                negative |= bool((values < 0).any())
+                positive |= bool((values > 0).any())
+                whole &= bool(np.array_equal(values, np.floor(values)))
+        if negative or not positive:
+            reason = "X has a negative value" if negative else "X has no value above 0"
+            out.append({"check": "expression", "level": "error", "message": reason})
+        elif whole:
+            out.append(
+                {
+                    "check": "normalization",
+                    "level": "warning",
+                    "action": "normalize",
+                    "message": (
+                        "X has whole numbers only, which are raw counts. The model reads log1p of normalized counts"
+                    ),
+                }
+            )
+    ensembl = [
+        key
+        for key, values in gene_candidates(adata).items()
+        if values and all(v.startswith("ENS") for v in values[:100])
+    ]
+    if not ensembl:
+        out.append(
+            {
+                "check": "gene_ids",
+                "level": "warning",
+                "message": "no column of var and not its index has values that start with ENS",
+            }
+        )
+    return out, stored
+
+
+def summarize(path: Path) -> dict:
+    try:
+        adata = anndata.read_h5ad(path, backed="r")
+    except Exception as error:  # anndata raises many types for a file that is not an AnnData group
+        raise BadSample(f"anndata cannot read the file: {type(error).__name__}: {error}") from error
+    try:
+        coordinates = []
+        for key in adata.obsm:
+            values = np.asarray(adata.obsm[key])
+            if (
+                values.ndim == 2
+                and values.shape[1] in (2, 3)
+                and np.issubdtype(values.dtype, np.number)
+                and np.isfinite(values).all()
+            ):
+                coordinates.append(key)
+        step = max(1, math.ceil(adata.n_obs / 20_000))
+        preview = np.asarray(adata.obsm[coordinates[0]])[::step, :2].astype(np.float32) if coordinates else None
+        genes = gene_candidates(adata)
+        found, stored = checks(adata, coordinates)
+        return {
+            "cells": int(adata.n_obs),
+            "genes": int(adata.n_vars),
+            "nnz": stored,
+            "coordinates": coordinates,
+            "obs": [obs_column(adata.obs[name]) for name in adata.obs.columns],
+            "var": [{"name": key, "first": values[:3]} for key, values in genes.items()],
+            "gene_key": next((k for k, v in genes.items() if v and all(x.startswith("ENS") for x in v[:100])), None),
+            "preview": preview.round(1).tolist() if preview is not None else [],
+            "checks": found,
+        }
+    finally:
+        adata.file.close()
+
+
+def format_sample(store: Store, row: dict) -> dict:
+    """Hydrate JSON columns and run count for API responses."""
+    counts = store.one("SELECT COUNT(*) AS n FROM runs WHERE sample_id = ?", row["id"])
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "source": row["source"],
+        "conversion": json.loads(row["conversion"]) if row["conversion"] else None,
+        "bytes": row["bytes"],
+        "cells": row["cells"],
+        "genes": row["genes"],
+        "summary": json.loads(row["summary"]),
+        "created_at": row["created_at"],
+        "runs": int(counts["n"]) if counts else 0,
+    }
+
+
+def _build_sample_csc(sample_h5ad: Path, target_dir: Path) -> None:
+    with h5py.File(sample_h5ad, "r") as file:
+        if "X" not in file:
+            return
+        x = anndata.io.read_elem(file["X"])
+    write_csc(target_dir / "columns" / "X.csc", x)
+
+
+def store_sample_file(
+    settings: Settings,
+    store: Store,
+    sample_id: str,
+    temp_h5ad: Path,
+    name: str,
+    source: str,
+    conversion: dict | None = None,
+) -> dict:
+    """Validate, move `temp_h5ad` into `samples/<id>/sample.h5ad`, build CSC columns, and insert the row."""
+    existing = store.one("SELECT * FROM samples WHERE id = ?", sample_id)
+    if existing is not None:
+        return format_sample(store, existing)
+    summary = summarize(temp_h5ad)
+    size = temp_h5ad.stat().st_size
+    sample_dir = settings.data_dir / "samples" / sample_id
+    sample_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = sample_dir / "sample.h5ad"
+    try:
+        shutil.move(str(temp_h5ad), str(target))
+        os.chmod(target, 0o600)
+        _build_sample_csc(target, sample_dir)
+        created_at = datetime.now(UTC).isoformat(timespec="seconds")
+        store.run(
+            "INSERT INTO samples (id, name, source, conversion, bytes, cells, genes, summary, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            sample_id,
+            name,
+            source,
+            json.dumps(conversion) if conversion is not None else None,
+            size,
+            summary["cells"],
+            summary["genes"],
+            json.dumps(summary),
+            created_at,
+        )
+    except BaseException:
+        shutil.rmtree(sample_dir, ignore_errors=True)
+        raise
+    invalidate_used_bytes(settings.data_dir)
+    row = store.one("SELECT * FROM samples WHERE id = ?", sample_id)
+    assert row is not None
+    return format_sample(store, row)
+
+
+def add_h5ad(settings: Settings, store: Store, path: Path, sha: str, name: str) -> dict:
+    """Deduplicate by SHA-256[:16], summarize, store, and return the sample record."""
+    sample_id = sha[:16]
+    existing = store.one("SELECT * FROM samples WHERE id = ?", sample_id)
+    if existing is not None:
+        return format_sample(store, existing)
+    return store_sample_file(settings, store, sample_id, path, name, source="h5ad")
+
+
+def sample_column(sample_dir: Path, name: str, coordinates_key: str | None = None) -> bytes:
+    """The bytes of `x`, `y`, `obs:<name>` or `gene:<id>` of a sample. KeyError for a name that is not there."""
+    with h5py.File(sample_dir / "sample.h5ad", "r") as file:
+        if name in ("x", "y"):
+            key = coordinates_key or next(iter(file["obsm"]))
+            return np.asarray(file["obsm"][key][:, 0 if name == "x" else 1], dtype="<f4").tobytes()
+        kind, _, rest = name.partition(":")
+        if kind == "obs":
+            values = anndata.io.read_elem(file["obs"])[rest]
+            if pd.api.types.is_numeric_dtype(values) and not pd.api.types.is_bool_dtype(values):
+                return values.to_numpy(dtype="<f4").tobytes()
+            coded = category_codes(values)
+            if coded is None:
+                raise KeyError(name)
+            return coded[0].tobytes()
+        if kind == "gene":
+            ids = [str(v) for v in anndata.io.read_elem(file["var"]).index]
+            return gene_slice(sample_dir / "columns" / "X.csc", ids.index(rest)).tobytes()
+    raise KeyError(name)
