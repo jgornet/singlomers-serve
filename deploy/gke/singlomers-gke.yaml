@@ -1,0 +1,60 @@
+# The singlomers model cifm-v1-100m-data-v1-23m on the GKE Token Factory cluster.
+# gke.sh verify fills in the accelerator, the S3 endpoint and the S3 region, and applies it.
+# The spoke runs the image of chart value spoke.singlomers.image (Artifact Registry).
+# engineArgs are in the spec from the start: the checkpoint name hashes them, so the
+# body form and the URI form of a request use the same mint.
+apiVersion: tokenfactory.cedana.ai/v1alpha1
+kind: Model
+metadata:
+  name: cifm-v1-100m-data-v1-23m
+  namespace: cedana-inference
+spec:
+  engine: singlomers
+  repo: jamesgornet/cifm-v1-100m-data-v1-23m
+  revision: a6409b6d9aa14e534d417a51ef983d9063fa5d1d
+  gpus: 1
+  nodeSelector:
+    cloud.google.com/gke-accelerator: __ACCELERATOR__
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+  engineArgs:
+    - --s3-endpoint
+    - __S3_ENDPOINT__
+    - --s3-region
+    - __S3_REGION__
+---
+# The server takes 1 request at a time, and 1 GPU holds 1 model.
+apiVersion: tokenfactory.cedana.ai/v1alpha1
+kind: Policy
+metadata:
+  name: singlomers
+  namespace: cedana-inference
+spec:
+  description: Singlomers cifm-v1-100m on GKE A2 Ultra; wakes on request and parks after 5 idle minutes.
+  order: 0
+  scope:
+    aliases: [cifm-v1-100m-data-v1-23m]
+  serve:
+    models:
+      - name: cifm-v1-100m-data-v1-23m
+        share: 100
+  speed: wake
+  overrides:
+    replicas: {min: 0, max: 1}
+    perReplica: 1
+    wakeQueue: 8
+    parkAfter: 5m
+  budget:
+    gpus: 1
+  priority: 0
+---
+apiVersion: tokenfactory.cedana.ai/v1alpha1
+kind: Workload
+metadata:
+  name: singlomers-check
+  namespace: cedana-inference
+spec:
+  dataClass: internal
+  aliases: [cifm-v1-100m-data-v1-23m]

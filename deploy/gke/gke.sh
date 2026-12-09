@@ -218,6 +218,98 @@ cmd_gateway() {
   log "https://${GATEWAY_HOST}/health answers 200"
 }
 
+cmd_image() {
+  gcloud artifacts repositories describe "$AR_REPO" --project "$PROJECT" --location "$REGION" >/dev/null 2>&1 || \
+    gcloud artifacts repositories create "$AR_REPO" --project "$PROJECT" --location "$REGION" --repository-format docker
+  gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+  local dst_repo="${REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/singlomers-serve"
+  docker buildx imagetools create --tag "${dst_repo}:cifm-v1-100m-data-v1-23m" "$SRC_IMAGE"
+  local got
+  got="$(docker buildx imagetools inspect "${dst_repo}:cifm-v1-100m-data-v1-23m" --raw | sha256sum | awk '{print "sha256:"$1}')"
+  [[ "$got" == "$IMAGE_DIGEST" ]] || die "copied digest $got != $IMAGE_DIGEST"
+  local sa
+  sa="$(gcloud iam service-accounts list --project "$PROJECT" --filter='displayName:"Compute Engine default service account"' --format='value(email)')"
+  [[ -n "$sa" ]] || die "no Compute Engine default service account in $PROJECT"
+  gcloud artifacts repositories add-iam-policy-binding "$AR_REPO" --project "$PROJECT" --location "$REGION" \
+    --member="serviceAccount:${sa}" --role="roles/artifactregistry.reader" >/dev/null
+  log "image: $AR_IMAGE"
+}
+
+# Runs a command with the Wasabi key of S3_ENV_FILE as AWS_* variables, in a subshell.
+# The key is not echoed and not written to disk.
+wasabi() {
+  (
+    set -a
+    # shellcheck disable=SC1090 # the operator's env file
+    . "$S3_ENV_FILE"
+    set +a
+    : "${S3_ACCESS_KEY_ID:?no S3_ACCESS_KEY_ID in $S3_ENV_FILE}" "${S3_SECRET_ACCESS_KEY:?no S3_SECRET_ACCESS_KEY in $S3_ENV_FILE}"
+    AWS_ACCESS_KEY_ID="$S3_ACCESS_KEY_ID" AWS_SECRET_ACCESS_KEY="$S3_SECRET_ACCESS_KEY" \
+      AWS_ENDPOINT_URL="$S3_ENDPOINT" AWS_DEFAULT_REGION="$S3_REGION" "$@"
+  )
+}
+
+cmd_store() {
+  local head
+  head="$(wasabi aws s3api head-bucket --bucket "$S3_BUCKET" 2>&1 >/dev/null || true)"
+  case "$head" in
+    "") log "bucket $S3_BUCKET exists" ;;
+    *404*|*NotFound*|*"Not Found"*) wasabi aws s3api create-bucket --bucket "$S3_BUCKET" >/dev/null; log "made bucket $S3_BUCKET" ;;
+    *) die "bucket $S3_BUCKET: $head (another account may own the name)" ;;
+  esac
+  kubectl create namespace cedana-inference --dry-run=client -o yaml | kubectl apply -f -
+  # shellcheck disable=SC2016 # expanded inside the wasabi subshell
+  wasabi sh -c 'printf "[default]\naws_access_key_id = %s\naws_secret_access_key = %s\n" \
+      "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY"' \
+    | kubectl -n cedana-inference create secret generic singlomers-s3 \
+        --from-file=credentials=/dev/stdin --dry-run=client -o yaml \
+    | kubectl apply -f -
+}
+
+# Revokes the temporary Workload key of cmd_verify and stops its port-forward, however the run ends.
+VERIFY_KEY_ID=""
+VERIFY_PF_PID=""
+verify_cleanup() {
+  if [[ -n "$VERIFY_KEY_ID" ]]; then
+    curl -sf -X DELETE -H "Authorization: Bearer $SPOKE_TOKEN" \
+      "$SPOKE_URL/v1/workloads/cedana-inference/singlomers-check/keys/$VERIFY_KEY_ID" >/dev/null \
+      || log "warning: could not revoke key $VERIFY_KEY_ID of Workload singlomers-check"
+  fi
+  [[ -z "$VERIFY_PF_PID" ]] || kill "$VERIFY_PF_PID" 2>/dev/null || true
+}
+
+# Mints the model and checks a restore over https://$GATEWAY_HOST with scripts/mint-model.sh.
+# --uri also sends the tissue by S3 URI through the Wasabi bucket.
+cmd_verify() {
+  local uri_args=() run=() tissue="${TISSUE:?set TISSUE to the golden .h5ad path}"
+  if [[ "${1:-}" == "--uri" ]]; then
+    uri_args=(--uri "s3://${S3_BUCKET}/verify")
+    run=(wasabi)
+  fi
+  sed -e "s|__ACCELERATOR__|$ACCELERATOR|g" -e "s|__S3_ENDPOINT__|$S3_ENDPOINT|g" -e "s|__S3_REGION__|$S3_REGION|g" \
+    "$DIR/singlomers-gke.yaml" >"$WORKDIR/manifest.yaml"
+  kubectl apply -f "$WORKDIR/manifest.yaml"
+  kubectl -n cedana-token-factory create serviceaccount singlomers-check --dry-run=client -o yaml | kubectl apply -f -
+  for role in viewer admin; do
+    kubectl create clusterrolebinding "singlomers-check-${role}" \
+      --clusterrole="tokenfactory-${role}" --serviceaccount=cedana-token-factory:singlomers-check \
+      --dry-run=client -o yaml | kubectl apply -f -
+  done
+  # An EXIT trap, not RETURN: set -e leaves the shell without a RETURN when mint-model.sh fails.
+  trap verify_cleanup EXIT
+  kubectl -n cedana-token-factory port-forward svc/tokenfactory 18090:8090 >/dev/null 2>&1 &
+  VERIFY_PF_PID=$!
+  SPOKE_URL="http://127.0.0.1:18090"
+  SPOKE_TOKEN="$(kubectl -n cedana-token-factory create token singlomers-check --duration=2h)"
+  export SPOKE_URL SPOKE_TOKEN
+  sleep 2
+  local key_json
+  key_json="$(curl -fsS -X POST -H "Authorization: Bearer $SPOKE_TOKEN" "$SPOKE_URL/v1/workloads/cedana-inference/singlomers-check/keys")"
+  VERIFY_KEY_ID="$(jq -r .id <<<"$key_json")"
+  SWITCHYARD_URL="https://${GATEWAY_HOST}" INFERENCE_KEY="$(jq -r .key <<<"$key_json")" \
+    "${run[@]}" "$DIR/../../scripts/mint-model.sh" "${uri_args[@]}" --park-after 1m "$WORKDIR/manifest.yaml" "$tissue"
+}
+
 cmd_park() {
   gcloud container clusters resize "$CLUSTER" --project "$PROJECT" --location "$ZONE" \
     --node-pool "$GPU_POOL" --num-nodes 0 --quiet
