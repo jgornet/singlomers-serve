@@ -10,6 +10,11 @@ export REGION="${REGION:-us-central1}"
 export ZONE="${ZONE:-us-central1-a}"
 export CLUSTER="${CLUSTER:-singlomers-tf}"
 export GPU_POOL="${GPU_POOL:-a2-ultra-pool}"
+# The zone of the GPU node: another zone of REGION when ZONE has no GPU capacity
+# (ZONE_RESOURCE_POOL_EXHAUSTED). Filestore in ZONE is reachable from every zone of the region.
+export GPU_ZONE="${GPU_ZONE:-$ZONE}"
+# true: the GPU node is a Spot VM (about 35% of the on-demand price; Google can reclaim it).
+export GPU_SPOT="${GPU_SPOT:-false}"
 export MACHINE_TYPE="${MACHINE_TYPE:-a2-ultragpu-1g}"
 export ACCELERATOR="${ACCELERATOR:-nvidia-a100-80gb}"
 # The regional quota of the GPU and the list price per hour of the whole deploy with the GPU node up.

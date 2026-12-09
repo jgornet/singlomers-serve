@@ -85,8 +85,10 @@ cmd_cluster() {
   minor="$(kubectl version -o json | jq -r '.serverVersion.minor | gsub("[^0-9]"; "")')"
   (( minor >= 33 )) || die "Kubernetes 1.$minor is below 1.33"
   if ! gcloud container node-pools describe "$GPU_POOL" --project "$PROJECT" --cluster "$CLUSTER" --location "$ZONE" >/dev/null 2>&1; then
-    gcloud container node-pools create "$GPU_POOL" --project "$PROJECT" --cluster "$CLUSTER" --location "$ZONE" \
-      --machine-type "$MACHINE_TYPE" \
+    local spot=()
+    [[ "$GPU_SPOT" == "true" ]] && spot=(--spot)
+    gcloud container node-pools create "$GPU_POOL" --project "$PROJECT" --cluster "$CLUSTER" --location "$ZONE" "${spot[@]}" \
+      --machine-type "$MACHINE_TYPE" --node-locations "$GPU_ZONE" \
       --accelerator "type=${ACCELERATOR},count=1,gpu-driver-version=disabled" \
       --image-type UBUNTU_CONTAINERD \
       --node-labels gke-no-default-nvidia-gpu-device-plugin=true \
