@@ -19,7 +19,7 @@ import h5py
 import numpy as np
 import pandas as pd
 import scipy.sparse
-from scipy.sparse import issparse
+from scipy.sparse import csr_matrix, issparse
 
 from singlomers_web.settings import Settings
 from singlomers_web.store import Store
@@ -326,3 +326,50 @@ def sample_column(sample_dir: Path, name: str, coordinates_key: str | None = Non
             ids = [str(v) for v in anndata.io.read_elem(file["var"]).index]
             return gene_slice(sample_dir / "columns" / "X.csc", ids.index(rest)).tobytes()
     raise KeyError(name)
+
+
+def normalize(x: csr_matrix) -> csr_matrix:
+    """log1p of the counts of a cell normalized to 10,000, as load_section() of the demonstration script."""
+    total = np.asarray(x.sum(axis=1)).ravel().astype(np.float64)
+    scale = np.divide(1e4, total, out=np.zeros_like(total), where=total > 0)  # a cell with 0 counts stays 0
+    out = x.multiply(scale[:, None]).tocsr().astype(np.float32)
+    out.data = np.log1p(out.data)
+    return out
+
+
+def request_body(
+    sample: Path,
+    out: Path,
+    coordinates_key: str,
+    gene_key: str,
+    sample_key: str | None,
+    normalized: bool,
+) -> int:
+    """Write the h5ad body of a request to `out`. Return its size. BadSample for a key that is not there."""
+    with h5py.File(sample, "r") as file:
+        if coordinates_key not in file["obsm"]:
+            raise BadSample(f"obsm has no key {coordinates_key!r}")
+        x = csr_matrix(anndata.io.read_elem(file["X"]), dtype=np.float32)
+        var = anndata.io.read_elem(file["var"])
+        obs = anndata.io.read_elem(file["obs"])
+        positions = np.asarray(file["obsm"][coordinates_key][:, :3], dtype=np.float32)
+    if gene_key != "index" and gene_key not in var.columns:
+        raise BadSample(f"var has no column {gene_key!r}")
+    ids = var.index if gene_key == "index" else var[gene_key]
+    ids = pd.Index(ids.astype(str))
+    if not ids.is_unique:
+        raise BadSample(f"the gene IDs of {gene_key!r} are not unique")
+    columns = {}
+    if sample_key is not None:
+        if sample_key not in obs.columns:
+            raise BadSample(f"obs has no column {sample_key!r}")
+        columns[sample_key] = obs[sample_key].astype(str).to_numpy()
+    body = anndata.AnnData(
+        X=normalize(x) if normalized else x,
+        obs=pd.DataFrame(columns, index=obs.index.astype(str)),
+        var=pd.DataFrame(index=ids),
+    )
+    body.obsm["spatial"] = positions  # the server reads its default key, so no coordinates_key goes
+    body.write_h5ad(out)
+    os.chmod(out, 0o600)
+    return out.stat().st_size
