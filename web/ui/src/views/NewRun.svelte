@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Play } from 'lucide-svelte'
   import { getJson } from '../lib/api'
+  import { defaultRadius } from '../lib/models'
   import { bodyEstimate, END_STATES, runState, startRun } from '../lib/runs.svelte'
   import type { AppConfig, ModelInfo, Run, Sample } from '../lib/types'
   import { cn, formatBytes, statePillClass } from '../lib/utils'
@@ -98,6 +99,15 @@
     if (!model && callableModels.length > 0) {
       model = callableModels[0].name
     }
+  })
+
+  // A new model brings its own radius, unless the person has changed the radius.
+  let radiusDefault = '20'
+  $effect(() => {
+    const next = String(defaultRadius(model))
+    if (next === radiusDefault) return
+    if (radius.trim() === radiusDefault || radius.trim() === '') radius = next
+    radiusDefault = next
   })
 
   function parseOptionalInt(text: string): number | undefined {
@@ -308,7 +318,8 @@
             type="text"
             bind:value={radius}
             class="w-36 rounded-md border border-border px-2.5 py-1 text-sm"
-            placeholder="20"
+            placeholder={String(defaultRadius(model))}
+            title="The model was trained with radius {defaultRadius(model)}"
           />
         </label>
         <label class="flex items-center justify-between gap-2 text-sm">
