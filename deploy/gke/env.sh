@@ -12,8 +12,9 @@ export CLUSTER="${CLUSTER:-singlomers-tf}"
 # true: a new cluster runs GKE Dataplane V2 (eBPF) instead of kube-proxy. kube-proxy on GKE
 # updates Service rules at most every 10 s (--iptables-min-sync-period=10s), so a woken
 # worker's Service refuses connections for up to 10 s; Dataplane V2 updates them as endpoints change.
-# Only cluster creation reads it.
-export DATAPLANE_V2="${DATAPLANE_V2:-true}"
+# Off by default: no Cedana dump or restore has run on a Dataplane V2 cluster, and Switchyard's
+# 20 s retry covers the 10 s. Only cluster creation reads it.
+export DATAPLANE_V2="${DATAPLANE_V2:-false}"
 export GPU_POOL="${GPU_POOL:-a2-ultra-pool}"
 # The zone of the GPU node: another zone of REGION when ZONE has no GPU capacity
 # (ZONE_RESOURCE_POOL_EXHAUSTED). Filestore in ZONE is reachable from every zone of the region.
