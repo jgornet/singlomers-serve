@@ -86,6 +86,20 @@ class S3Session:
         with _s3_errors(uri):
             self.client.put_object(Bucket=bucket, Key=key, Body=data, ContentType=media_type)
 
+    def delete_prefix(self, uri: str) -> int:
+        """Delete every object under an s3://bucket/prefix/ URI. Returns deleted count."""
+        bucket, prefix = split_uri(uri)
+        prefix = prefix.rstrip("/") + "/"
+        deleted = 0
+        with _s3_errors(uri):
+            paginator = self.client.get_paginator("list_objects_v2")
+            for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+                keys = [{"Key": obj["Key"]} for obj in page.get("Contents", [])]
+                if keys:
+                    self.client.delete_objects(Bucket=bucket, Delete={"Objects": keys})
+                    deleted += len(keys)
+        return deleted
+
 
 class _s3_errors:
     """Turn an S3 error into a 502 with the status and the error code of S3."""
