@@ -1,0 +1,22 @@
+apiVersion: tokenfactory.cedana.ai/v1alpha1
+kind: Policy
+metadata:
+  name: singlomers-trained
+  namespace: cedana-inference
+spec:
+  order: 10
+  scope:
+    aliases: ["ft-*"]
+  serve:
+    models:
+      - name: "ft-*"
+        share: 100
+  speed: wake
+  overrides:
+    replicas: {min: 0, max: 1}
+    perReplica: 1
+    wakeQueue: 8
+    parkAfter: 5m
+  budget:
+    gpus: 1
+  priority: -10

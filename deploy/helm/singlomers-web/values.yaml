@@ -11,6 +11,23 @@ replicaCount: 1
 switchyardURL: "https://switchyard.example.com"
 spokeURL: ""
 spokeNamespace: "cedana-inference"
+spokeTokenFile: ""
+
+serviceAccount:
+  name: "default"
+
+training:
+  enabled: true
+  trainImage: ""
+  s3Prefix: "training"
+  classifiersPrefix: "classifiers"
+  filestoreNfsServer: ""
+  filestoreNfsPath: "/cedana_csx"
+  filestoreMountPath: "/mnt/cedana-csx"
+  datasetsPrefix: "/mnt/cedana-csx/datasets"
+  xlaCacheDir: "/mnt/cedana-csx/xla-cache"
+  maxGpuSecondsCap: 43200
+  preemptMode: "criu"
 
 s3:
   bucket: ""

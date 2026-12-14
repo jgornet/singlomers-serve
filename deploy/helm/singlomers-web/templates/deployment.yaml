@@ -50,6 +50,36 @@ spec:
             - name: SPOKE_NAMESPACE
               value: {{ .Values.spokeNamespace | quote }}
             {{- end }}
+            {{- if .Values.spokeTokenFile }}
+            - name: SPOKE_TOKEN_FILE
+              value: {{ .Values.spokeTokenFile | quote }}
+            {{- end }}
+            - name: SINGLOMERS_TRAINING_ENABLED
+              value: {{ .Values.training.enabled | quote }}
+            {{- if .Values.training.enabled }}
+            {{- if .Values.training.trainImage }}
+            - name: SINGLOMERS_TRAIN_IMAGE
+              value: {{ .Values.training.trainImage | quote }}
+            {{- end }}
+            - name: SINGLOMERS_TRAINING_S3_PREFIX
+              value: {{ .Values.training.s3Prefix | default "training" | quote }}
+            - name: SINGLOMERS_CLASSIFIERS_S3_PREFIX
+              value: {{ .Values.training.classifiersPrefix | default "classifiers" | quote }}
+            - name: SINGLOMERS_MAX_GPU_SECONDS_CAP
+              value: {{ .Values.training.maxGpuSecondsCap | default 43200 | quote }}
+            - name: SINGLOMERS_PREEMPT_MODE
+              value: {{ .Values.training.preemptMode | default "criu" | quote }}
+            - name: SINGLOMERS_XLA_CACHE_DIR
+              value: {{ .Values.training.xlaCacheDir | default "/mnt/cedana-csx/xla-cache" | quote }}
+            {{- if .Values.training.filestoreNfsServer }}
+            - name: SINGLOMERS_FILESTORE_NFS_SERVER
+              value: {{ .Values.training.filestoreNfsServer | quote }}
+            - name: SINGLOMERS_FILESTORE_NFS_PATH
+              value: {{ .Values.training.filestoreNfsPath | quote }}
+            - name: SINGLOMERS_FILESTORE_MOUNT_PATH
+              value: {{ .Values.training.filestoreMountPath | quote }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.s3.bucket }}
             - name: S3_BUCKET
               value: {{ .Values.s3.bucket | quote }}
@@ -97,6 +127,12 @@ spec:
               mountPath: /var/run/s3
               readOnly: true
             {{- end }}
+            {{- if and .Values.training.enabled .Values.training.filestoreNfsServer }}
+            - name: filestore-datasets
+              mountPath: {{ .Values.training.datasetsPrefix | default "/mnt/cedana-csx/datasets" }}
+              subPath: datasets
+              readOnly: true
+            {{- end }}
       volumes:
         - name: data
           persistentVolumeClaim:
@@ -108,4 +144,11 @@ spec:
             items:
               - key: credentials
                 path: credentials
+        {{- end }}
+        {{- if and .Values.training.enabled .Values.training.filestoreNfsServer }}
+        - name: filestore-datasets
+          nfs:
+            server: {{ .Values.training.filestoreNfsServer | quote }}
+            path: {{ .Values.training.filestoreNfsPath | quote }}
+            readOnly: true
         {{- end }}
