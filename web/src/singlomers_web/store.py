@@ -22,6 +22,22 @@ CREATE TABLE IF NOT EXISTS runs (
   wait_seconds REAL NOT NULL DEFAULT 0, request_seconds REAL, derive_seconds REAL,
   created_at TEXT NOT NULL, finished_at TEXT);
 CREATE INDEX IF NOT EXISTS runs_by_model ON runs(model, state, id);
+CREATE TABLE IF NOT EXISTS datasets (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, s3_uri TEXT NOT NULL, nfs_path TEXT NOT NULL,
+  has_manifest INTEGER NOT NULL DEFAULT 0, has_weights INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS classifiers (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, source TEXT NOT NULL, job_id INTEGER,
+  base_model TEXT, hidden_size INTEGER NOT NULL, classes TEXT NOT NULL,
+  s3_uri TEXT NOT NULL, sha256 TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS training_jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, recipe TEXT NOT NULL,
+  base_model TEXT NOT NULL, base_image TEXT NOT NULL, dataset_id TEXT REFERENCES datasets(id),
+  sample_ids TEXT NOT NULL, hyperparams TEXT NOT NULL, state TEXT NOT NULL,
+  scavenger_name TEXT, s3_prefix TEXT NOT NULL, model_uri TEXT, model_sha256 TEXT,
+  deployed_model TEXT, preemptions INTEGER NOT NULL DEFAULT 0,
+  recoveries INTEGER NOT NULL DEFAULT 0, progress TEXT, metrics TEXT, error TEXT,
+  created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT);
 """
 
 
@@ -37,6 +53,9 @@ class Store:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA foreign_keys=ON")
             self.db.executescript(SCHEMA)
+            cols = {row["name"] for row in self.db.execute("PRAGMA table_info(runs)").fetchall()}
+            if "classifier_id" not in cols:
+                self.db.execute("ALTER TABLE runs ADD COLUMN classifier_id TEXT REFERENCES classifiers(id)")
 
     def close(self) -> None:
         with self.lock:
@@ -84,3 +103,45 @@ class Store:
                 (finished, run_id),
             )
             return cur.rowcount == 1
+
+    def set_training_job(self, job_id: int, **fields) -> None:
+        if fields.get("state") in END_STATES and "finished_at" not in fields:
+            fields["finished_at"] = datetime.now(UTC).isoformat(timespec="seconds")
+        names = ", ".join(f"{name} = ?" for name in fields)
+        self.run(f"UPDATE training_jobs SET {names} WHERE id = ?", *fields.values(), job_id)
+
+    def get_training_job(self, job_id: int) -> dict | None:
+        return self.one("SELECT * FROM training_jobs WHERE id = ?", job_id)
+
+    def list_training_jobs(self) -> list[dict]:
+        return self.all("SELECT * FROM training_jobs ORDER BY id DESC")
+
+    def upsert_dataset(self, **fields) -> None:
+        cols = ", ".join(fields.keys())
+        marks = ", ".join("?" for _ in fields)
+        updates = ", ".join(f"{k} = excluded.{k}" for k in fields if k != "id")
+        self.run(
+            f"INSERT INTO datasets ({cols}) VALUES ({marks}) ON CONFLICT(id) DO UPDATE SET {updates}",
+            *fields.values(),
+        )
+
+    def get_dataset(self, dataset_id: str) -> dict | None:
+        return self.one("SELECT * FROM datasets WHERE id = ?", dataset_id)
+
+    def list_datasets(self) -> list[dict]:
+        return self.all("SELECT * FROM datasets ORDER BY created_at DESC")
+
+    def upsert_classifier(self, **fields) -> None:
+        cols = ", ".join(fields.keys())
+        marks = ", ".join("?" for _ in fields)
+        updates = ", ".join(f"{k} = excluded.{k}" for k in fields if k != "id")
+        self.run(
+            f"INSERT INTO classifiers ({cols}) VALUES ({marks}) ON CONFLICT(id) DO UPDATE SET {updates}",
+            *fields.values(),
+        )
+
+    def get_classifier(self, classifier_id: str) -> dict | None:
+        return self.one("SELECT * FROM classifiers WHERE id = ?", classifier_id)
+
+    def list_classifiers(self) -> list[dict]:
+        return self.all("SELECT * FROM classifiers ORDER BY created_at DESC")
