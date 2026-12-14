@@ -129,14 +129,64 @@ class EndpointClient:
             key = str(row.get("key") or row.get("name") or "")
             if "/" in key and not key.startswith(prefix):
                 continue  # a Model of another namespace
+            spec = row.get("spec") if isinstance(row.get("spec"), dict) else {}
             out[key.removeprefix(prefix)] = {
                 "state": row.get("state"),
                 "queued": row.get("queued"),
                 "lastRequestAt": row.get("lastRequestAt"),
+                "image": spec.get("image") or row.get("image"),
+                "checkpoint": row.get("checkpoint"),
             }
         self._states_cache = out
         self._states_at = now
         return out
+
+    def _spoke_headers(self) -> dict[str, str]:
+        token = self.settings.read_spoke_token()
+        return {"authorization": f"Bearer {token}"} if token else {}
+
+    def _require_spoke(self) -> str:
+        if not self.settings.spoke_url:
+            raise RunFailed(503, "SPOKE_URL is not configured")
+        return self.settings.spoke_url
+
+    async def create_scavenger(self, name: str, spec: dict) -> dict:
+        base = self._require_spoke()
+        url = f"{base}/v1/scavengers/{self.settings.spoke_namespace}/{quote(name, safe='')}"
+        res = await self.http.post(url, headers=self._spoke_headers(), json=spec, timeout=30.0)
+        res.raise_for_status()
+        return res.json()
+
+    async def get_scavenger(self, name: str) -> dict | None:
+        base = self._require_spoke()
+        url = f"{base}/v1/scavengers/{self.settings.spoke_namespace}/{quote(name, safe='')}"
+        res = await self.http.get(url, headers=self._spoke_headers(), timeout=15.0)
+        if res.status_code == 404:
+            return None
+        res.raise_for_status()
+        return res.json()
+
+    async def delete_scavenger(self, name: str) -> None:
+        base = self._require_spoke()
+        url = f"{base}/v1/scavengers/{self.settings.spoke_namespace}/{quote(name, safe='')}"
+        res = await self.http.delete(url, headers=self._spoke_headers(), timeout=30.0)
+        if res.status_code not in (200, 202, 204, 404):
+            res.raise_for_status()
+
+    async def create_model(self, name: str, spec: dict, *, start: bool = True) -> dict:
+        base = self._require_spoke()
+        query = "?start=1" if start else ""
+        url = f"{base}/v1/models/{self.settings.spoke_namespace}/{quote(name, safe='')}{query}"
+        res = await self.http.post(url, headers=self._spoke_headers(), json={"spec": spec}, timeout=30.0)
+        res.raise_for_status()
+        return res.json()
+
+    async def delete_model(self, name: str) -> None:
+        base = self._require_spoke()
+        url = f"{base}/v1/models/{self.settings.spoke_namespace}/{quote(name, safe='')}"
+        res = await self.http.delete(url, headers=self._spoke_headers(), timeout=30.0)
+        if res.status_code not in (200, 202, 204, 404):
+            res.raise_for_status()
 
     async def refresh_forever(self, interval: float = 30.0) -> None:
         while True:

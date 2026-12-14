@@ -41,6 +41,19 @@ class Settings:
     max_uri_bytes: int = 8 * 2**30
     max_data_bytes: int = 50 * 2**30
     insecure_key: bool = False
+    training_s3_prefix: str = "training"
+    datasets_s3_prefix: str = "datasets"
+    classifiers_s3_prefix: str = "classifiers"
+    nfs_host_path: str = "/mnt/cedana-csx"
+    datasets_nfs_dir: Path | None = None
+    max_concurrent_training: int = 1
+    max_gpu_seconds_cap: int = 43200
+    preempt_mode: str = "criu"
+    default_train_image: str | None = None
+
+    @property
+    def training_enabled(self) -> bool:
+        return bool(self.spoke_url and self.s3_bucket)
 
     def read_spoke_token(self) -> str | None:
         """The token of the spoke API. The file is read at each call, so a new token needs no restart."""

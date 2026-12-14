@@ -38,6 +38,19 @@ def build_settings(argv: list[str] | None = None, env: dict[str, str] | None = N
     parser.add_argument("--max-uri-bytes", type=int, default=8 * 2**30)
     parser.add_argument("--max-data-bytes", type=int, default=50 * 2**30)
     parser.add_argument("--insecure-key", action="store_true")
+    parser.add_argument("--training-s3-prefix", default=environ.get("TRAINING_S3_PREFIX", "training"))
+    parser.add_argument("--datasets-s3-prefix", default=environ.get("DATASETS_S3_PREFIX", "datasets"))
+    parser.add_argument("--classifiers-s3-prefix", default=environ.get("CLASSIFIERS_S3_PREFIX", "classifiers"))
+    parser.add_argument("--nfs-host-path", default=environ.get("TRAINING_NFS_HOST_PATH", "/mnt/cedana-csx"))
+    parser.add_argument(
+        "--datasets-nfs-dir",
+        type=Path,
+        default=Path(environ["DATASETS_NFS_DIR"]) if environ.get("DATASETS_NFS_DIR") else None,
+    )
+    parser.add_argument("--max-concurrent-training", type=int, default=int(environ.get("MAX_CONCURRENT_TRAINING", "1")))
+    parser.add_argument("--max-gpu-seconds-cap", type=int, default=int(environ.get("MAX_GPU_SECONDS_CAP", "43200")))
+    parser.add_argument("--preempt-mode", default=environ.get("TRAINING_PREEMPT_MODE", "criu"))
+    parser.add_argument("--default-train-image", default=environ.get("DEFAULT_TRAIN_IMAGE"))
     args = parser.parse_args(argv)
     endpoints: dict[str, str] = {}
     for item in args.endpoint:
@@ -67,6 +80,15 @@ def build_settings(argv: list[str] | None = None, env: dict[str, str] | None = N
         max_uri_bytes=args.max_uri_bytes,
         max_data_bytes=args.max_data_bytes,
         insecure_key=args.insecure_key,
+        training_s3_prefix=args.training_s3_prefix.strip("/"),
+        datasets_s3_prefix=args.datasets_s3_prefix.strip("/"),
+        classifiers_s3_prefix=args.classifiers_s3_prefix.strip("/"),
+        nfs_host_path=args.nfs_host_path.rstrip("/"),
+        datasets_nfs_dir=args.datasets_nfs_dir,
+        max_concurrent_training=args.max_concurrent_training,
+        max_gpu_seconds_cap=args.max_gpu_seconds_cap,
+        preempt_mode=args.preempt_mode,
+        default_train_image=args.default_train_image,
     )
     try:
         settings.check()
