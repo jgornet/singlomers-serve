@@ -5,6 +5,10 @@ requests then holds no open connection and no client with a key. A key rotation 
 """
 
 import configparser
+import hashlib
+import io
+import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
@@ -20,6 +24,70 @@ class S3Settings:
     endpoint_url: str | None = None
     region: str | None = None
     max_bytes: int = DEFAULT_MAX_URI_BYTES
+    allowed_model_prefix: str | None = None
+
+
+def check_allowed_prefix(uri: str, allowed_prefix: str | None) -> None:
+    split_uri(uri)
+    if allowed_prefix and not uri.startswith(allowed_prefix):
+        raise TaskError(403, f"{uri!r} is outside allowed prefix {allowed_prefix!r}")
+
+
+def download_verified_model(
+    model_uri: str,
+    expected_sha256: str | None,
+    settings: S3Settings,
+    dest: Path,
+) -> Path:
+    """Download `config.json` and `model.safetensors` from S3 and verify canonical SHA-256."""
+    check_allowed_prefix(model_uri, settings.allowed_model_prefix)
+    if not expected_sha256 or len(expected_sha256) != 64 or any(c not in "0123456789abcdef" for c in expected_sha256):
+        raise TaskError(400, "--model-sha256 requires a 64-character lowercase hex SHA-256")
+    dest.mkdir(parents=True, exist_ok=True)
+    hasher = hashlib.sha256()
+    with S3Session(settings) as s3:
+        for fname in ("config.json", "model.safetensors"):
+            raw = s3.read(f"{model_uri.rstrip('/')}/{fname}")
+            hasher.update(raw)
+            (dest / fname).write_bytes(raw)
+    actual = hasher.hexdigest()
+    if actual != expected_sha256:
+        raise TaskError(400, f"model SHA-256 mismatch: expected {expected_sha256}, got {actual}")
+    return dest
+
+
+def _load_skops_bytes(raw: bytes):
+    import singlomers
+
+    with tempfile.NamedTemporaryFile(suffix=".skops", delete=False) as tmp:
+        tmp.write(raw)
+        tmp_path = Path(tmp.name)
+    try:
+        return singlomers.load_tissue_classifier(tmp_path)
+    except ValueError as error:
+        raise TaskError(400, str(error)) from error
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def download_verified_classifier(
+    classifier_uri: str,
+    expected_sha256: str | None,
+    settings: S3Settings,
+    dest: Path,
+) -> Path:
+    """Download a `.skops` classifier from S3, verify optional SHA-256 and skops trust, and save to `dest`."""
+    check_allowed_prefix(classifier_uri, settings.allowed_model_prefix)
+    with S3Session(settings) as s3:
+        raw = s3.read(classifier_uri)
+    if expected_sha256:
+        actual = hashlib.sha256(raw).hexdigest()
+        if actual != expected_sha256:
+            raise TaskError(400, f"classifier SHA-256 mismatch: expected {expected_sha256}, got {actual}")
+    _load_skops_bytes(raw)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(raw)
+    return dest
 
 
 def split_uri(uri: str) -> tuple[str, str]:
@@ -122,8 +190,26 @@ class _s3_errors:
         return False
 
 
+def _pack_classification_npz(body: bytes) -> tuple[bytes, list[str]]:
+    import json
+
+    import numpy as np
+
+    parsed = json.loads(body.decode("utf-8"))
+    labels = [str(x) for x in parsed["labels"]]
+    scores = np.asarray(parsed["scores"], dtype=np.float32)
+    buf = io.BytesIO()
+    np.savez_compressed(buf, scores=scores, labels=np.asarray(labels))
+    return buf.getvalue(), labels
+
+
 def run_uri(server, task: str, payload, arguments: dict, settings: S3Settings):
-    """Run a task on the tissue at `input_uri`. Embedding and simulation write to `output_uri`."""
+    """Run a task on the tissue at `input_uri`.
+
+    Embedding and simulation require `output_uri`. Classification accepts optional per-request `classifier_uri`
+    (with optional `classifier_sha256`) and writes compact `.npz` when `output_uri` is provided (or returns
+    inline JSON when `output_uri` is omitted).
+    """
     import json
 
     from .server import Result
@@ -135,10 +221,28 @@ def run_uri(server, task: str, payload, arguments: dict, settings: S3Settings):
         if not isinstance(output_uri, str):
             raise TaskError(400, f'the task {task} needs "output_uri": "s3://bucket/key"')
         split_uri(output_uri)
+    elif isinstance(output_uri, str):
+        split_uri(output_uri)
+
+    classifier = None
     with S3Session(settings) as s3:
-        result = server.run(task, s3.read(payload["input_uri"]), arguments)
-        if task == "classification":
+        if task == "classification" and isinstance(payload.get("classifier_uri"), str):
+            c_uri = payload["classifier_uri"]
+            check_allowed_prefix(c_uri, settings.allowed_model_prefix)
+            raw_cls = s3.read(c_uri)
+            expected = payload.get("classifier_sha256")
+            if expected is not None:
+                if not isinstance(expected, str) or hashlib.sha256(raw_cls).hexdigest() != expected:
+                    raise TaskError(400, "classifier_sha256 mismatch")
+            classifier = _load_skops_bytes(raw_cls)
+        result = server.run(task, s3.read(payload["input_uri"]), arguments, classifier=classifier)
+        if task == "classification" and not isinstance(output_uri, str):
             return result
+        if task == "classification":
+            npz_bytes, labels = _pack_classification_npz(result.body)
+            s3.write(output_uri, npz_bytes, "application/octet-stream")
+            body = json.dumps({"output_uri": output_uri, "cells": result.cells, "labels": labels}).encode()
+            return Result(body, "application/json", result.cells)
         s3.write(output_uri, result.body, result.media_type)
     body = json.dumps({"output_uri": output_uri, "cells": result.cells}).encode()
     return Result(body, "application/json", result.cells)

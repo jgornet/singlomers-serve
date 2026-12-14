@@ -88,12 +88,19 @@ class Server:
         unknown = sorted(set(tasks) - set(TASKS))
         if unknown:
             raise ValueError(f"unknown tasks {unknown}. The tasks are {sorted(TASKS)}")
+        wants_classification = "classification" in tasks
         if classifier is None:
             tasks = [task for task in tasks if task != "classification"]
         self.model_id = model_id
         self.model = model
         self.classifier = classifier
         self.pipelines = {task: pipeline(TASKS[task], model=model, device=device) for task in tasks}
+        # Keep a reusable classification pipeline for per-request URI-form classifiers even without startup --classifier.
+        self._classification_pipeline = (
+            self.pipelines["classification"]
+            if "classification" in self.pipelines
+            else (pipeline(TASKS["classification"], model=model, device=device) if wants_classification else None)
+        )
         self.metrics = Metrics()
 
     @classmethod
@@ -121,23 +128,26 @@ class Server:
         for task in self.pipelines:
             self._call(task, adata, dict(WARM_UP_ARGUMENTS))
 
-    def run(self, task: str, data: bytes, arguments: dict) -> Result:
+    def run(self, task: str, data: bytes, arguments: dict, *, classifier=None) -> Result:
         """Run a task on an h5ad body. Raises `TaskError` for a request that the pipeline refuses."""
         try:
             adata = tissue.read_h5ad(data)
         except Exception as error:
             raise TaskError(400, f"the body is not an h5ad file: {error}") from error
-        return self.run_adata(task, adata, arguments)
+        return self.run_adata(task, adata, arguments, classifier=classifier)
 
-    def run_adata(self, task: str, adata, arguments: dict) -> Result:
-        if task not in self.pipelines:
+    def run_adata(self, task: str, adata, arguments: dict, *, classifier=None) -> Result:
+        pipe = self.pipelines.get(task)
+        if pipe is None and task == "classification" and classifier is not None:
+            pipe = self._classification_pipeline
+        if pipe is None:
             raise TaskError(404, f"this server does not serve the task {task!r}")
         arguments = dict(arguments)
         gene_key = arguments.pop("gene_key", None)
         if gene_key is not None:
             arguments["gene_vocabulary"] = _gene_ids(adata, gene_key)
         try:
-            output = self._call(task, adata, arguments)
+            output = self._call(task, adata, arguments, classifier=classifier, pipe=pipe)
         except (ValueError, KeyError, IndexError) as error:
             raise TaskError(422, str(error)) from error
         if task == "embedding":
@@ -147,11 +157,12 @@ class Server:
         body = {"labels": [str(label) for label in output["labels"]], "scores": output["scores"].tolist()}
         return Result(json.dumps(body).encode(), "application/json", adata.n_obs)
 
-    def _call(self, task: str, adata, arguments: dict):
-        extra = {"classifier": self.classifier} if task == "classification" else {}
+    def _call(self, task: str, adata, arguments: dict, *, classifier=None, pipe=None):
+        active_pipe = pipe or self.pipelines[task]
+        extra = {"classifier": classifier if classifier is not None else self.classifier} if task == "classification" else {}
         try:
             # 0 workers: a DataLoader worker is a process, and a dump during a request would copy it.
-            return self.pipelines[task](adata, num_workers=0, **arguments, **extra)
+            return active_pipe(adata, num_workers=0, **arguments, **extra)
         finally:
             release_gpu_cache()
 
