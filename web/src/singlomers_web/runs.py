@@ -28,6 +28,7 @@ ARGUMENTS: dict[str, type] = {
 TASK_ARGUMENTS: dict[str, dict[str, type]] = {
     "embedding": {"with_centre_cells": bool},
     "simulation": {},
+    "classification": {},
 }
 
 DeriveFn = Callable[[Settings, Store, int, Path], None]
@@ -135,11 +136,18 @@ class RunQueue:
         self.current: dict[int, asyncio.Task] = {}  # the task of each run that is not in an end state
         self.stopping = False
 
-    def form(self, size: int) -> str:
-        """The form of a run from the size of its body. RunFailed for a body that no form takes."""
-        if size <= BODY_LIMIT:
+    def form(self, size: int, *, task: str = "", classifier_id: str | None = None) -> str:
+        """The form of a run from its task, classifier_id, and body size. RunFailed if no form accepts it."""
+        force_uri = task == "classification" and bool(classifier_id)
+        if not force_uri and size <= BODY_LIMIT:
             return "body"
         if self.objects is None:
+            if force_uri:
+                raise RunFailed(
+                    None,
+                    "classification with a selected classifier requires the URI form. "
+                    "Start the backend with --s3-bucket for the URI form",
+                )
             raise RunFailed(
                 None,
                 f"the request body has {size} bytes. The limit of the body form is {BODY_LIMIT} bytes. "
@@ -151,6 +159,16 @@ class RunQueue:
                 f"the request body has {size} bytes. The limit of the URI form is {self.settings.max_uri_bytes} bytes",
             )
         return "uri"
+
+    def build_uri_payload(self, run: dict, input_uri: str, output_uri: str) -> dict:
+        payload: dict[str, object] = {"input_uri": input_uri, "output_uri": output_uri}
+        if run["task"] == "classification" and run.get("classifier_id"):
+            clf = self.store.one("SELECT s3_uri, sha256 FROM classifiers WHERE id = ?", run["classifier_id"])
+            if not clf:
+                raise RunFailed(404, "the selected classifier no longer exists")
+            payload["classifier_uri"] = clf["s3_uri"]
+            payload["classifier_sha256"] = clf["sha256"]
+        return payload
 
     async def send(self, run: dict, form: str, body: Path, out: Path, deadline: float, on_wait) -> CallResult:
         arguments = json.loads(run["arguments"])
@@ -170,7 +188,7 @@ class RunQueue:
         self.store.set_run(run["id"], object_prefix=prefix)  # recover() deletes the objects of a stopped backend
         try:
             await asyncio.to_thread(self.objects.put, body, f"{prefix}/request.h5ad")
-            payload = json.dumps({"input_uri": input_uri, "output_uri": output_uri}).encode()
+            payload = json.dumps(self.build_uri_payload(run, input_uri, output_uri)).encode()
             answer = await self.client.call(
                 run["model"],
                 run["task"],
@@ -210,7 +228,12 @@ class RunQueue:
         rid = run["id"]
         folder = self.settings.data_dir / "runs" / str(rid)
         body = folder / "request.h5ad"
-        out = folder / ("output.npy" if run["task"] == "embedding" else "output.h5ad")
+        out_name = (
+            "output.npy"
+            if run["task"] == "embedding"
+            else ("output.npz" if run["task"] == "classification" else "output.h5ad")
+        )
+        out = folder / out_name
         waited = 0.0
 
         async def on_wait(seconds: float) -> None:
@@ -227,7 +250,7 @@ class RunQueue:
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
             deadline = time.monotonic() + self.settings.request_timeout
             size = await asyncio.to_thread(write_body, self.settings, self.store, run, body)
-            form = self.form(size)
+            form = self.form(size, task=run["task"], classifier_id=run.get("classifier_id"))
             self.store.set_run(rid, form=form, request_bytes=size)
             sent = time.monotonic()
             result = await self.send(run, form, body, out, deadline, on_wait)

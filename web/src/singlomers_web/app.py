@@ -24,7 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
 from singlomers_web.client import EndpointClient, RunFailed
-from singlomers_web.derive import annotated, clusters_again, run_column
+from singlomers_web.derive import annotated, clusters_again, compare_classification_obs, run_column
 from singlomers_web.runs import ARGUMENTS, TASK_ARGUMENTS, RunQueue, input_options, validate_arguments
 from singlomers_web.samples import (
     ARCHIVE_TYPES,
@@ -249,11 +249,19 @@ async def post_run(request: Request):
         payload = await request.json()
         sample_id, model, task = payload["sample_id"], payload["model"], payload["task"]
         given, options = payload.get("arguments", {}), payload["input"]
+        classifier_id = payload.get("classifier_id") or None
         if task not in TASK_ARGUMENTS or not isinstance(given, dict) or not isinstance(options, dict):
-            raise ValueError("the task is embedding or simulation, and arguments and input are objects")
+            raise ValueError(
+                "the task is embedding, simulation, or classification, and arguments and input are objects"
+            )
+        if classifier_id is not None and not isinstance(classifier_id, str):
+            raise ValueError("classifier_id must be a string")
         arguments = validate_arguments(task, given)
     except (ValueError, KeyError, TypeError) as error:
         return fail(400, f"bad run: {error}")
+    if task == "classification" and classifier_id:
+        if state.store.get_classifier(classifier_id) is None:
+            return fail(404, f"no classifier {classifier_id}")
     sample = state.store.one("SELECT * FROM samples WHERE id = ?", sample_id)
     if sample is None:
         return fail(404, f"no sample {sample_id}")
@@ -276,14 +284,15 @@ async def post_run(request: Request):
         arguments["sample_key"] = chosen["sample_key"]
     now = datetime.now(UTC).isoformat(timespec="seconds")
     run_id = state.store.run(
-        "INSERT INTO runs (sample_id, model, task, arguments, input, state, created_at) "
-        "VALUES (?, ?, ?, ?, ?, 'queued', ?)",
+        "INSERT INTO runs (sample_id, model, task, arguments, input, state, created_at, classifier_id) "
+        "VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)",
         sample_id,
         model,
         task,
         json.dumps(arguments),
         json.dumps(chosen),
         now,
+        classifier_id if task == "classification" else None,
     )
     state.queue.submit(model)
     row = state.store.one("SELECT * FROM runs WHERE id = ?", run_id)
@@ -401,6 +410,20 @@ async def post_clusters(run_id: int, request: Request):
         BUSY_CLUSTERS.discard(run_id)
 
 
+@api_router.get("/runs/{run_id}/compare")
+async def get_run_compare(run_id: int, request: Request, obs: str):
+    state = request.app.state
+    run = state.store.one("SELECT * FROM runs WHERE id = ? AND state = 'done'", run_id)
+    if run is None or run["task"] != "classification":
+        return fail(404, f"no classification run {run_id} in the state done")
+    sample = state.store.one("SELECT * FROM samples WHERE id = ?", run["sample_id"])
+    assert sample is not None
+    try:
+        return await asyncio.to_thread(compare_classification_obs, state.settings, run, sample, obs)
+    except KeyError:
+        return fail(404, f"unknown obs column {obs!r}")
+
+
 @api_router.get("/runs/{run_id}/output")
 async def get_run_output(run_id: int, request: Request):
     state = request.app.state
@@ -409,8 +432,12 @@ async def get_run_output(run_id: int, request: Request):
         return fail(404, f"no run {run_id} in the state done")
     sample = state.store.one("SELECT * FROM samples WHERE id = ?", run["sample_id"])
     assert sample is not None
-    ext = "npy" if run["task"] == "embedding" else "h5ad"
-    media = "application/x-npy" if ext == "npy" else "application/x-hdf5"
+    if run["task"] == "embedding":
+        ext, media = "npy", "application/x-npy"
+    elif run["task"] == "classification":
+        ext, media = "npz", "application/octet-stream"
+    else:
+        ext, media = "h5ad", "application/x-hdf5"
     target = state.settings.data_dir / "runs" / str(run_id) / f"output.{ext}"
     if not target.is_file():
         return fail(404, f"output file for run {run_id} is missing")
@@ -463,6 +490,31 @@ def _iter_table_csv(settings: Settings, run: dict, sample: dict):
         for i, cid in enumerate(cell_ids):
             writer.writerow(
                 [cid, f"{xy[i, 0]:.4f}", f"{xy[i, 1]:.4f}", int(cluster[i]), umap1[i], umap2[i], pca1[i], pca2[i]]
+            )
+            if (i + 1) % 2000 == 0:
+                yield buf.getvalue()
+                buf.seek(0)
+                buf.truncate(0)
+        if buf.tell():
+            yield buf.getvalue()
+    elif run["task"] == "classification":
+        with h5py.File(settings.data_dir / "samples" / sample["id"] / "sample.h5ad", "r") as h5:
+            cell_ids = [str(v) for v in anndata.io.read_elem(h5["obs"]).index]
+            coords_key = json.loads(run["input"])["coordinates_key"]
+            xy = np.asarray(h5["obsm"][coords_key][:, :2], dtype="<f4")
+        labels = list(view["classification"]["labels"])
+        pred = np.fromfile(folder / "columns" / "pred_class.bin", dtype="<u2")
+        conf = np.fromfile(folder / "columns" / "confidence.bin", dtype="<f4")
+        margin = np.fromfile(folder / "columns" / "margin.bin", dtype="<f4")
+        probs = [np.fromfile(folder / "columns" / f"prob_{idx}.bin", dtype="<f4") for idx in range(len(labels))]
+        writer.writerow(["cell_id", "x", "y", "pred_class", "confidence", "margin"] + [f"prob:{lbl}" for lbl in labels])
+        yield buf.getvalue()
+        buf.seek(0)
+        buf.truncate(0)
+        for i, cid in enumerate(cell_ids):
+            writer.writerow(
+                [cid, f"{xy[i, 0]:.4f}", f"{xy[i, 1]:.4f}", labels[int(pred[i])], f"{conf[i]:.6f}", f"{margin[i]:.6f}"]
+                + [f"{p[i]:.6f}" for p in probs]
             )
             if (i + 1) % 2000 == 0:
                 yield buf.getvalue()

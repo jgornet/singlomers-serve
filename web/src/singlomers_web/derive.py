@@ -246,6 +246,119 @@ def derive_simulation(folder: Path, body: Path, radius: float) -> dict:
     }
 
 
+def derive_classification(folder: Path, cells: int) -> dict:
+    """Write classification columns into `folder/columns` from output.npz. Return view.json fragment."""
+    npz_path = folder / "output.npz"
+    if not npz_path.is_file():
+        # Support inline JSON response saved to output.npz when body form is used with a baked classifier.
+        raise RunFailed(None, "classification output.npz is missing")
+    try:
+        with np.load(npz_path, allow_pickle=False) as data:
+            scores = np.asarray(data["scores"], dtype=np.float32)
+            labels = [str(x) for x in data["labels"].tolist()]
+    except Exception:
+        # Fallback: parse inline JSON written to output.npz when body-form classification was used.
+        raw = json.loads(npz_path.read_text(encoding="utf-8"))
+        scores = np.asarray(raw["scores"], dtype=np.float32)
+        labels = [str(x) for x in raw["labels"]]
+        np.savez(npz_path, scores=scores, labels=np.asarray(labels))
+    if scores.ndim != 2 or scores.shape[0] != cells or scores.shape[1] < 1:
+        raise RunFailed(None, f"the classification output has shape {scores.shape}, expected ({cells}, K>=1)")
+    if len(labels) != scores.shape[1]:
+        raise RunFailed(None, f"classification labels ({len(labels)}) do not match scores width ({scores.shape[1]})")
+    if not np.isfinite(scores).all():
+        raise RunFailed(None, "the classification output has a value that is not finite")
+    if len(labels) >= 65_535:
+        raise RunFailed(None, "the classifier has more than 65,534 classes")
+    pred = np.argmax(scores, axis=1).astype("<u2")
+    conf = np.max(scores, axis=1).astype("<f4")
+    if scores.shape[1] >= 2:
+        part = np.partition(scores, -2, axis=1)
+        margin = (part[:, -1] - part[:, -2]).astype("<f4")
+    else:
+        margin = conf.copy()
+    cols_dir = folder / "columns"
+    write_column(cols_dir, "pred_class", pred, "<u2")
+    write_column(cols_dir, "confidence", conf, "<f4")
+    write_column(cols_dir, "margin", margin, "<f4")
+    columns: list[dict] = [
+        {"name": "pred_class", "kind": "category", "dtype": "uint16", "categories": labels},
+        {"name": "confidence", "kind": "number", "dtype": "float32"},
+        {"name": "margin", "kind": "number", "dtype": "float32"},
+    ]
+    for idx, label in enumerate(labels):
+        write_column(cols_dir, f"prob:{idx}", scores[:, idx], "<f4")
+        columns.append({"name": f"prob:{idx}", "label": label, "kind": "number", "dtype": "float32"})
+    counts = np.bincount(pred, minlength=len(labels)).tolist()
+    return {
+        "layouts": ["tissue"],
+        "columns": columns,
+        "classification": {
+            "labels": labels,
+            "counts": [int(c) for c in counts],
+            "mean_confidence": float(conf.mean()) if conf.size else 0.0,
+        },
+    }
+
+
+def compare_classification_obs(settings: Settings, run: dict, sample: dict, obs_col: str) -> dict:
+    """Compare predicted classes against a ground-truth sample obs column."""
+    folder = settings.data_dir / "runs" / str(run["id"])
+    view = json.loads((folder / "view.json").read_text())
+    pred_labels = list(view["classification"]["labels"])
+    pred_idx = np.fromfile(folder / "columns" / "pred_class.bin", dtype="<u2")
+    with h5py.File(settings.data_dir / "samples" / sample["id"] / "sample.h5ad", "r") as h5:
+        obs = anndata.io.read_elem(h5["obs"])
+    if obs_col not in obs.columns:
+        raise KeyError(obs_col)
+    truth_vals = [str(v) for v in obs[obs_col].tolist()]
+    pred_vals = [pred_labels[int(i)] for i in pred_idx.tolist()]
+    if len(truth_vals) != len(pred_vals):
+        raise ValueError("obs length does not match prediction length")
+    labels = sorted(set(truth_vals) | set(pred_vals))
+    idx_map = {lbl: i for i, lbl in enumerate(labels)}
+    n = len(labels)
+    matrix = [[0] * n for _ in range(n)]
+    correct = 0
+    for t, p in zip(truth_vals, pred_vals, strict=True):
+        ti, pi = idx_map[t], idx_map[p]
+        matrix[ti][pi] += 1
+        if ti == pi:
+            correct += 1
+    total = len(truth_vals)
+    accuracy = float(correct / total) if total else 0.0
+    per_class: list[dict] = []
+    f1s: list[float] = []
+    for i, lbl in enumerate(labels):
+        tp = matrix[i][i]
+        row_sum = sum(matrix[i])
+        col_sum = sum(matrix[r][i] for r in range(n))
+        prec = float(tp / col_sum) if col_sum else 0.0
+        rec = float(tp / row_sum) if row_sum else 0.0
+        f1 = float(2 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+        if row_sum > 0:
+            f1s.append(f1)
+        per_class.append(
+            {
+                "label": lbl,
+                "precision": round(prec, 4),
+                "recall": round(rec, 4),
+                "f1": round(f1, 4),
+                "support": int(row_sum),
+            }
+        )
+    macro_f1 = float(sum(f1s) / len(f1s)) if f1s else 0.0
+    return {
+        "obs": obs_col,
+        "cells": total,
+        "labels": labels,
+        "matrix": matrix,
+        "accuracy": round(accuracy, 4),
+        "macro_f1": round(macro_f1, 4),
+        "per_class": per_class,
+    }
+
+
 def view_obs_columns(summary: dict) -> list[dict]:
     """Column entries for each obs column of summary with <= 65,535 categories."""
     out: list[dict] = []
@@ -288,6 +401,8 @@ def derive(settings: Settings, store: Store, run_id: int, body: Path) -> None:
     arguments = json.loads(run["arguments"])
     if run["task"] == "embedding":
         part = derive_embedding(folder, sample["cells"])
+    elif run["task"] == "classification":
+        part = derive_classification(folder, sample["cells"])
     else:
         part = derive_simulation(folder, body, float(arguments.get("radius", 20.0)))
     summary = json.loads(sample["summary"])
@@ -306,7 +421,7 @@ def derive(settings: Settings, store: Store, run_id: int, body: Path) -> None:
         + view_obs_columns(summary)
         + part["columns"],
         "genes": [{"id": gene, "symbol": symbols.get(gene)} for gene in ids],
-        **{key: part[key] for key in ("clusters", "scores", "gene_r") if key in part},
+        **{key: part[key] for key in ("clusters", "scores", "gene_r", "classification") if key in part},
     }
     write_json(folder / "view.json", view)
 
@@ -358,6 +473,20 @@ def annotated(settings: Settings, run: dict, sample: dict, target: Path) -> None
         cluster_col = next(c for c in view["columns"] if c["name"] == "cluster")
         adata.obs["singlomers_leiden"] = pd.Categorical(labels.astype(str), categories=cluster_col["categories"])
         record["resolution"] = view["clusters"]["resolution"]
+    elif run["task"] == "classification":
+        with np.load(folder / "output.npz", allow_pickle=False) as data:
+            scores = np.asarray(data["scores"], dtype=np.float32)
+            labels = [str(x) for x in data["labels"].tolist()]
+        pred = np.fromfile(folder / "columns" / "pred_class.bin", dtype="<u2")
+        conf = np.fromfile(folder / "columns" / "confidence.bin", dtype="<f4")
+        margin = np.fromfile(folder / "columns" / "margin.bin", dtype="<f4")
+        adata.obs["singlomers_class"] = pd.Categorical.from_codes(pred.astype(np.int64), categories=labels)
+        adata.obs["singlomers_confidence"] = conf
+        adata.obs["singlomers_margin"] = margin
+        adata.obsm["X_singlomers_probs"] = scores
+        record["labels"] = labels
+        if run.get("classifier_id"):
+            record["classifier_id"] = run["classifier_id"]
     else:
         # The genes of the request are the genes of the sample in its order, so the layer has the shape of X.
         adata.layers["singlomers_simulation"] = scipy.sparse.csr_matrix(anndata.read_h5ad(folder / "output.h5ad").X)
