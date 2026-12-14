@@ -36,6 +36,14 @@ export function is1BBaseModel(model: string): boolean {
   return model.toLowerCase().includes('1b')
 }
 
+export function compatibleClassifiers(
+  list: ClassifierInfo[],
+  modelHiddenSize: number | null,
+): ClassifierInfo[] {
+  if (!modelHiddenSize) return list
+  return list.filter((c) => c.hidden_size == null || c.hidden_size === modelHiddenSize)
+}
+
 export function canDeleteJob(job: {
   state: string
   deployed_model: string | null

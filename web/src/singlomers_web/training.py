@@ -179,7 +179,7 @@ class TrainingManager:
             if not emb_run or emb_run["task"] != "embedding":
                 raise TrainingError(400, f"embedding_run_id {embedding_run_id} is not a completed embedding run")
             run_args = json.loads(emb_run["arguments"])
-            if run_args.get("with_centre_cells", True) is not False:
+            if run_args.get("with_centre_cells", True) not in (False, "false"):
                 raise TrainingError(
                     400, "CPU classifier-fit requires an embedding run computed with with_centre_cells=false"
                 )

@@ -5,6 +5,7 @@
   import { stopTrainingPolling } from './lib/training.svelte'
   import type { AppConfig, ModelsResponse, Run, Sample, TrainingJob } from './lib/types'
   import { cn, formatGiB, statePillClass } from './lib/utils'
+  import Classification from './views/Classification.svelte'
   import Embedding from './views/Embedding.svelte'
   import NewRun from './views/NewRun.svelte'
   import NewTrainingJob from './views/NewTrainingJob.svelte'
@@ -161,6 +162,8 @@
       />
     {:else if route.run.task === 'embedding'}
       <Embedding run={route.run} onBack={() => (route = { kind: 'runs' })} />
+    {:else if route.run.task === 'classification'}
+      <Classification run={route.run} onBack={() => (route = { kind: 'runs' })} />
     {:else}
       <Simulation run={route.run} onBack={() => (route = { kind: 'runs' })} />
     {/if}
