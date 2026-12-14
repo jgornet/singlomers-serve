@@ -39,7 +39,7 @@ async def test_run_lifecycle_queued_to_deriving_and_validation(tmp_path: Path) -
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as api:
             cfg = await api.get("/api/config")
             assert cfg.status_code == 200
-            assert cfg.json()["tasks"] == ["embedding", "simulation"]
+            assert cfg.json()["tasks"] == ["embedding", "simulation", "classification"]
 
             s_ok = (
                 await api.put(
