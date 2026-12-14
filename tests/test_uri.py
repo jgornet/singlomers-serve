@@ -9,7 +9,6 @@ from fastapi.testclient import TestClient
 
 from singlomers_serve import storage, tissue
 from singlomers_serve.app import CELLS_HEADER, create_app
-from singlomers_serve.server import Server
 from singlomers_serve.storage import S3Settings
 
 GRAPH = {"sample_key": "sample", "radius": "30"}
@@ -46,11 +45,6 @@ def s3(settings, tissue_adata):
         session.client.put_object(Bucket=BUCKET, Key="in.h5ad", Body=tissue.write_h5ad(tissue_adata))
         session.client.put_object(Bucket=BUCKET, Key="big.h5ad", Body=b"0" * 10_000_001)
     return settings
-
-
-@pytest.fixture(scope="module")
-def server(model_dir, classifier_path):
-    return Server.load(model_dir, ["embedding", "simulation", "classification"], "cpu", "tiny", classifier_path)
 
 
 @pytest.fixture(scope="module")

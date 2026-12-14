@@ -1902,6 +1902,11 @@ cuda12 = [
     { name = "jax-cuda12-plugin", version = "0.12.1", source = { registry = "https://pypi.org/simple" }, extra = ["with-cuda"], marker = "python_full_version >= '3.12'" },
     { name = "jaxlib", version = "0.12.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
+tpu = [
+    { name = "jaxlib", version = "0.12.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "libtpu", marker = "python_full_version >= '3.12'" },
+    { name = "requests", marker = "python_full_version >= '3.12'" },
+]
 
 [[package]]
 name = "jax-cuda12-pjrt"
@@ -2432,6 +2437,20 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/58/49/f06f94048c8974205730d40beca879e43b6eee08efb0101cfb8623e60f41/legacy_api_wrap-1.5.tar.gz", hash = "sha256:b41ba6532f3ebfe3a897a35a7f97dec3be04b92a450f6c2bcf89f1b91c9cadf2", size = 11610, upload-time = "2025-11-03T13:21:12.437Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/41/5b/058db09c45ba58a7321bdf2294cae651b37d6fec68117265af90cde043b0/legacy_api_wrap-1.5-py3-none-any.whl", hash = "sha256:5a8ea50e3e3bcbcdec3447b77034fd0d32cb2cf4089db799238708e4d7e0098d", size = 10182, upload-time = "2025-11-03T13:21:11.102Z" },
+]
+
+[[package]]
+name = "libtpu"
+version = "0.0.53.3"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d5/13/db26209993b3a71fa2cf104ec5b2498ea28d3af996ba39d602cebae57a5f/libtpu-0.0.53.3-cp311-cp311-manylinux_2_31_x86_64.whl", hash = "sha256:a92dc4091722930ed4ffc4611f56e0953b032dcbeef5fdac15b53ad464e17f65", size = 136291939, upload-time = "2026-12-09T04:47:43.207Z" },
+    { url = "https://files.pythonhosted.org/packages/73/c0/89a8f2c586c5b7d3bac02115783ceff0258ca45f5724369403ccd4a45242/libtpu-0.0.53.3-cp312-cp312-manylinux_2_31_x86_64.whl", hash = "sha256:5f509cb6fbf3b3dfa06006f9c6b544fd8f26d6dc6f7e05cf93a3e434310a7601", size = 136292048, upload-time = "2026-12-09T04:47:36.493Z" },
+    { url = "https://files.pythonhosted.org/packages/ad/81/c456207af6fb5ee6f587624a3effa6b045c548b4245a40af30d7d9a6099f/libtpu-0.0.53.3-cp313-cp313-manylinux_2_31_x86_64.whl", hash = "sha256:bfe3f4b25f215a5c9eea813842cb7cd8cf98b6ea3f2c10dbf038944353cba991", size = 136292737, upload-time = "2026-12-09T04:47:16.684Z" },
+    { url = "https://files.pythonhosted.org/packages/38/c3/a227c6b98780f048e893a2935c45c3c3f265487b74a0ee4f56d1aeefdb8c/libtpu-0.0.53.3-cp314-cp314-manylinux_2_31_x86_64.whl", hash = "sha256:36ec9bdb0ee6fbf0f5c6c3f6fd2782970c7e93b310d904bbfe60b4f490365e1c", size = 136292754, upload-time = "2026-12-09T04:47:49.427Z" },
+    { url = "https://files.pythonhosted.org/packages/49/21/551014560552dc6156fd993dd0493305bc6f4c9c12cf10a2a0ba9fb76b24/libtpu-0.0.53.3-cp314-cp314t-manylinux_2_31_x86_64.whl", hash = "sha256:889fa0c3cbf9ced62bfd88ed32e029584510bb7f01cd2690d3a05d6f4e8706fb", size = 136293074, upload-time = "2026-12-09T04:47:23.873Z" },
+    { url = "https://files.pythonhosted.org/packages/1e/dd/f0f85ce6a724b46259fc6d7cf982e593da260c2c07eaf1b8d98a96f1aa20/libtpu-0.0.53.3-cp315-cp315-manylinux_2_31_x86_64.whl", hash = "sha256:bc106698fca75085b5730edc2d43a89678d1bdc4e3399aaed06344991e23f6cf", size = 136292772, upload-time = "2026-12-09T04:47:30.056Z" },
+    { url = "https://files.pythonhosted.org/packages/d4/dd/2ea51434f3422761c2a16278fbdf6592c00ef79ecb4cbdc8e4964f18b2cb/libtpu-0.0.53.3-cp315-cp315t-manylinux_2_31_x86_64.whl", hash = "sha256:a544cc51fdb089c01a7b92cb2d08b223097494921a27abe9366ce624d6c051bb", size = 136292974, upload-time = "2026-12-09T04:47:10.043Z" },
 ]
 
 [[package]]
@@ -5608,6 +5627,23 @@ sklearn = [
     { name = "scikit-learn" },
     { name = "skops" },
 ]
+spatial = [
+    { name = "accelerate" },
+    { name = "anndata", version = "0.12.19", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "anndata", version = "0.13.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "h5py" },
+    { name = "huggingface-hub" },
+    { name = "lmdb" },
+    { name = "pandas", version = "2.3.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "pandas", version = "3.1.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "safetensors" },
+    { name = "scanpy", version = "1.11.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "scanpy", version = "1.12.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.12.*'" },
+    { name = "scanpy", version = "1.13.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13'" },
+    { name = "torch" },
+    { name = "torch-geometric" },
+    { name = "transformers" },
+]
 
 [[package]]
 name = "singlomers-serve"
@@ -5624,6 +5660,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+jax = [
+    { name = "singlomers", extra = ["jax", "sklearn", "spatial"] },
+]
 quality = [
     { name = "ruff" },
 ]
@@ -5632,6 +5671,10 @@ testing = [
     { name = "moto", extra = ["server"] },
     { name = "pytest" },
 ]
+tpu = [
+    { name = "jax", version = "0.12.1", source = { registry = "https://pypi.org/simple" }, extra = ["tpu"], marker = "python_full_version >= '3.12'" },
+    { name = "singlomers", extra = ["jax", "sklearn", "spatial"] },
+]
 
 [package.metadata]
 requires-dist = [
@@ -5639,14 +5682,17 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.115" },
     { name = "httpx", marker = "extra == 'testing'" },
     { name = "jax", extras = ["cuda12"], specifier = ">=0.8.0,<0.13.0" },
+    { name = "jax", extras = ["tpu"], marker = "python_full_version >= '3.12' and extra == 'tpu'", specifier = "==0.12.1" },
     { name = "moto", extras = ["server"], marker = "extra == 'testing'", specifier = ">=5" },
     { name = "pytest", marker = "extra == 'testing'" },
     { name = "ruff", marker = "extra == 'quality'", specifier = "==0.14.10" },
     { name = "singlomers", extras = ["jax", "sklearn"], git = "ssh://git@github.com/jgornet/singlomers.git?rev=3b1dcc2f8a7cd67615088493587579aae016d67d" },
+    { name = "singlomers", extras = ["spatial", "sklearn", "jax"], marker = "extra == 'jax'", git = "ssh://git@github.com/jgornet/singlomers.git?rev=3b1dcc2f8a7cd67615088493587579aae016d67d" },
+    { name = "singlomers-serve", extras = ["jax"], marker = "extra == 'tpu'" },
     { name = "torch", specifier = ">=2.8.0,<2.10.0" },
     { name = "uvicorn", specifier = ">=0.30" },
 ]
-provides-extras = ["testing", "quality"]
+provides-extras = ["jax", "tpu", "testing", "quality"]
 
 [[package]]
 name = "six"

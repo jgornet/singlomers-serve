@@ -1,6 +1,7 @@
 """The model, its pipelines and the tasks that the HTTP paths run."""
 
 import json
+import logging
 import threading
 import time
 from dataclasses import dataclass, field
@@ -8,12 +9,17 @@ from pathlib import Path
 
 from . import tissue
 
+logger = logging.getLogger("singlomers_serve")
+
 # The name of each task in the path, and the task of singlomers that it runs.
 TASKS = {
     "embedding": "microenvironment-embedding",
     "simulation": "tissue-simulation",
     "classification": "tissue-classification",
 }
+BACKENDS = ("torch", "jax")
+# The limit of open question 28 on 1 v5e chip. A longer warm-up goes to the log.
+WARM_UP_LIMIT_SECONDS = 180.0
 GRAPH_ARGUMENTS = {
     "sample_key": str,
     "radius": float,
@@ -83,7 +89,16 @@ class Metrics:
 class Server:
     """1 model on 1 device, with 1 pipeline for each task that it serves."""
 
-    def __init__(self, model, model_id: str, tasks: list[str], device: str, classifier=None):
+    def __init__(
+        self,
+        model,
+        model_id: str,
+        tasks: list[str],
+        device: str,
+        classifier=None,
+        backend: str = "torch",
+        buckets=None,
+    ):
         from singlomers import pipeline
 
         unknown = sorted(set(tasks) - set(TASKS))
@@ -95,12 +110,19 @@ class Server:
         self.model_id = model_id
         self.model = model
         self.classifier = classifier
-        self.pipelines = {task: pipeline(TASKS[task], model=model, device=device) for task in tasks}
+        self.backend = backend
+        self.buckets = buckets
+        target = model
+        if backend == "jax":
+            from singlomers.pipelines.base import FlaxPipelineModel
+
+            target = FlaxPipelineModel(model, buckets)
+        self.pipelines = {task: pipeline(TASKS[task], model=target, device=device) for task in tasks}
         # Keep a reusable classification pipeline for per-request URI-form classifiers even without startup --classifier.
         self._classification_pipeline = (
             self.pipelines["classification"]
             if "classification" in self.pipelines
-            else (pipeline(TASKS["classification"], model=model, device=device) if wants_classification else None)
+            else (pipeline(TASKS["classification"], model=target, device=device) if wants_classification else None)
         )
         self.metrics = Metrics()
 
@@ -112,19 +134,42 @@ class Server:
         device: str,
         model_id: str | None = None,
         classifier_path: str | Path | None = None,
+        backend: str = "torch",
+        buckets=None,
     ) -> "Server":
+        """Raises `ValueError` for an unknown backend, or for a jax backend with another architecture."""
         import singlomers
 
+        if backend not in BACKENDS:
+            raise ValueError(f"unknown backend {backend!r}. The backends are {list(BACKENDS)}")
         config = singlomers.CIFMConfig.from_pretrained(path)
         architecture = (config.architectures or ["CIFMForMaskedCellModeling"])[0]
-        model = getattr(singlomers, architecture).from_pretrained(path).eval()
+        if backend == "jax":
+            if architecture != "CIFMForMaskedCellModeling":
+                raise ValueError(f"the jax backend has CIFMForMaskedCellModeling only, and {path} is {architecture}")
+            from singlomers.models.cifm.modeling_flax_cifm import FlaxCIFMForMaskedCellModeling
+
+            model = FlaxCIFMForMaskedCellModeling.from_pretrained(str(path))
+        else:
+            model = getattr(singlomers, architecture).from_pretrained(path).eval()
         classifier = singlomers.load_tissue_classifier(classifier_path) if classifier_path else None
         # The image links /models/current to the model directory. The id is the name of the directory.
-        return cls(model, model_id or Path(str(path)).resolve().name, tasks, device, classifier)
+        model_id = model_id or Path(str(path)).resolve().name
+        return cls(model, model_id, tasks, device, classifier, backend, buckets)
 
     def warm_up(self) -> None:
         """Run each task 1 time on a synthetic tissue. A mint then holds the CUDA context, the cuBLAS handles and
-        the allocator pools, so the first request after a restore is as fast as the next ones."""
+        the allocator pools, so the first request after a restore is as fast as the next ones. With the jax backend,
+        first compile the forwards on each bucket, so a mint holds each program and a wake compiles nothing."""
+        if self.backend == "jax":
+            from singlomers.generation.flax_simulation import compile_buckets
+
+            total = 0.0
+            for shape, seconds in compile_buckets(self.model, self.buckets):
+                logger.info("bucket %s: compiled in %.1f s", shape, seconds)
+                total += seconds
+            if total > WARM_UP_LIMIT_SECONDS:
+                logger.warning("the buckets compiled in %.1f s, more than %.0f s", total, WARM_UP_LIMIT_SECONDS)
         adata = tissue.synthetic_tissue(self.model.config.num_genes)
         for task in self.pipelines:
             self._call(task, adata, dict(WARM_UP_ARGUMENTS))

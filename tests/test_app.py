@@ -15,13 +15,6 @@ H5AD = {"content-type": tissue.H5AD}
 
 
 @pytest.fixture(scope="module")
-def server(model_dir, classifier_path):
-    server = Server.load(model_dir, ["embedding", "simulation", "classification"], "cpu", "tiny", classifier_path)
-    server.warm_up()
-    return server
-
-
-@pytest.fixture(scope="module")
 def client(server):
     return TestClient(create_app(server))
 
