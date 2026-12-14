@@ -2,19 +2,26 @@
   import cedanaLogo from './assets/cedana-light.svg'
   import { getJson } from './lib/api'
   import { refresh, stopPolling } from './lib/runs.svelte'
-  import type { AppConfig, ModelsResponse, Run, Sample } from './lib/types'
+  import { stopTrainingPolling } from './lib/training.svelte'
+  import type { AppConfig, ModelsResponse, Run, Sample, TrainingJob } from './lib/types'
   import { cn, formatGiB, statePillClass } from './lib/utils'
   import Embedding from './views/Embedding.svelte'
   import NewRun from './views/NewRun.svelte'
+  import NewTrainingJob from './views/NewTrainingJob.svelte'
   import Runs from './views/Runs.svelte'
   import Samples from './views/Samples.svelte'
   import Simulation from './views/Simulation.svelte'
+  import Training from './views/Training.svelte'
+  import TrainingJobDetail from './views/TrainingJobDetail.svelte'
 
   type Route =
     | { kind: 'samples' }
     | { kind: 'runs' }
     | { kind: 'new-run'; sampleId: string | null; prefill: Run | null }
     | { kind: 'result'; run: Run }
+    | { kind: 'training' }
+    | { kind: 'new-training' }
+    | { kind: 'training-detail'; job: TrainingJob }
 
   let route = $state<Route>({ kind: 'samples' })
   let config = $state<AppConfig | null>(null)
@@ -32,7 +39,10 @@
   $effect(() => {
     void loadHeader()
     void refresh(true)
-    return () => stopPolling()
+    return () => {
+      stopPolling()
+      stopTrainingPolling()
+    }
   })
 
   const primaryModel = $derived(modelsResp.models.find((m) => m.callable) ?? modelsResp.models[0] ?? null)
@@ -60,12 +70,28 @@
           type="button"
           class={cn(
             'rounded-md px-3 py-1.5 text-sm font-medium',
-            route.kind !== 'samples' ? 'bg-muted text-foreground' : 'text-muted-foreground hover:text-foreground',
+            route.kind === 'runs' || route.kind === 'new-run' || route.kind === 'result'
+              ? 'bg-muted text-foreground'
+              : 'text-muted-foreground hover:text-foreground',
           )}
           onclick={() => (route = { kind: 'runs' })}
         >
           Runs
         </button>
+        {#if config?.training_enabled !== false}
+          <button
+            type="button"
+            class={cn(
+              'rounded-md px-3 py-1.5 text-sm font-medium',
+              route.kind === 'training' || route.kind === 'new-training' || route.kind === 'training-detail'
+                ? 'bg-muted text-foreground'
+                : 'text-muted-foreground hover:text-foreground',
+            )}
+            onclick={() => (route = { kind: 'training' })}
+          >
+            Training
+          </button>
+        {/if}
       </nav>
       <div class="ml-auto flex items-center gap-4 text-xs text-muted-foreground">
         {#if primaryModel}
@@ -113,6 +139,25 @@
         onNewRun={() => (route = { kind: 'new-run', sampleId: null, prefill: null })}
         onRunAgain={(run) => (route = { kind: 'new-run', sampleId: run.sample_id, prefill: run })}
         onOpen={(run) => (route = { kind: 'result', run })}
+      />
+    {:else if route.kind === 'training'}
+      <Training
+        onNewJob={() => (route = { kind: 'new-training' })}
+        onOpen={(job) => (route = { kind: 'training-detail', job })}
+        onModelsChanged={() => void loadHeader()}
+      />
+    {:else if route.kind === 'new-training'}
+      <NewTrainingJob
+        {config}
+        models={modelsResp.models}
+        onStarted={(job) => (route = { kind: 'training-detail', job })}
+        onCancel={() => (route = { kind: 'training' })}
+      />
+    {:else if route.kind === 'training-detail'}
+      <TrainingJobDetail
+        job={route.job}
+        onBack={() => (route = { kind: 'training' })}
+        onModelsChanged={() => void loadHeader()}
       />
     {:else if route.run.task === 'embedding'}
       <Embedding run={route.run} onBack={() => (route = { kind: 'runs' })} />
