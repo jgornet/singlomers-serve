@@ -735,8 +735,10 @@ class TrainingManager:
         base_sched = await self._base_model_scheduling(job["base_model"])
         if base_sched.get("nodeSelector"):
             spec["nodeSelector"] = base_sched["nodeSelector"]
-        if base_sched.get("tolerations"):
-            spec["tolerations"] = base_sched["tolerations"]
+        tolerations = list(base_sched.get("tolerations") or [])
+        if not any(isinstance(t, dict) and t.get("key") == "nvidia.com/gpu" for t in tolerations):
+            tolerations.append({"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"})
+        spec["tolerations"] = tolerations
         await self.client.create_model(target, spec, start=True)
         self.store.set_training_job(job_id, deployed_model=target)
         return format_training_job(self.store.get_training_job(job_id))
