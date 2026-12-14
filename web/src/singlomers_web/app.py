@@ -39,6 +39,13 @@ from singlomers_web.samples import (
 )
 from singlomers_web.settings import BODY_LIMIT, Settings
 from singlomers_web.store import END_STATES, Store
+from singlomers_web.training import (
+    RECIPES,
+    TrainingError,
+    TrainingManager,
+    format_training_job,
+    validate_skops_bytes,
+)
 from singlomers_web.xenium import add_xenium
 
 api_router = APIRouter()
@@ -106,6 +113,10 @@ async def get_config(request: Request):
         "max_data_bytes": settings.max_data_bytes,
         "used_bytes": used,
         "uri": bool(settings.s3_bucket),
+        "training_enabled": settings.training_enabled,
+        "training_recipes": list(RECIPES),
+        "max_gpu_seconds_cap": settings.max_gpu_seconds_cap,
+        "preempt_mode": settings.preempt_mode,
         "tasks": list(TASK_ARGUMENTS.keys()),
         "arguments": {name: kind.__name__ for name, kind in ARGUMENTS.items()},
         "task_arguments": {
@@ -494,6 +505,197 @@ async def get_table_csv(run_id: int, request: Request):
     )
 
 
+@api_router.get("/training")
+async def list_training_jobs(request: Request):
+    tm: TrainingManager = request.app.state.training
+    return {"jobs": [format_training_job(r) for r in tm.store.list_training_jobs()]}
+
+
+@api_router.post("/training", status_code=201)
+async def post_training_job(request: Request):
+    tm: TrainingManager = request.app.state.training
+    try:
+        body = await request.json()
+    except ValueError:
+        return fail(400, "the body is not JSON")
+    if not isinstance(body, dict):
+        return fail(400, "the body must be a JSON object")
+    try:
+        return await tm.create_job(body)
+    except TrainingError as error:
+        return fail(error.status, str(error))
+
+
+@api_router.get("/training/{job_id}")
+async def get_training_job(job_id: int, request: Request):
+    tm: TrainingManager = request.app.state.training
+    row = tm.store.get_training_job(job_id)
+    if not row:
+        return fail(404, f"no training job {job_id}")
+    return format_training_job(row)
+
+
+@api_router.post("/training/{job_id}/cancel")
+async def cancel_training_job(job_id: int, request: Request):
+    tm: TrainingManager = request.app.state.training
+    try:
+        return await tm.cancel(job_id)
+    except TrainingError as error:
+        return fail(error.status, str(error))
+
+
+@api_router.delete("/training/{job_id}", status_code=204)
+async def delete_training_job(job_id: int, request: Request):
+    tm: TrainingManager = request.app.state.training
+    try:
+        await tm.delete(job_id)
+    except TrainingError as error:
+        return fail(error.status, str(error))
+    return Response(status_code=204)
+
+
+@api_router.post("/training/{job_id}/deploy")
+async def deploy_training_job(job_id: int, request: Request):
+    tm: TrainingManager = request.app.state.training
+    alias = None
+    raw = await request.body()
+    if raw:
+        try:
+            body = json.loads(raw)
+            if isinstance(body, dict) and body.get("alias"):
+                alias = str(body["alias"])
+        except ValueError:
+            return fail(400, "the body is not JSON")
+    try:
+        return await tm.deploy_model(job_id, alias=alias)
+    except TrainingError as error:
+        return fail(error.status, str(error))
+
+
+@api_router.delete("/training/{job_id}/deploy")
+async def undeploy_training_job(job_id: int, request: Request):
+    tm: TrainingManager = request.app.state.training
+    try:
+        return await tm.undeploy_model(job_id)
+    except TrainingError as error:
+        return fail(error.status, str(error))
+
+
+@api_router.get("/training/{job_id}/download")
+async def download_training_job(job_id: int, request: Request):
+    tm: TrainingManager = request.app.state.training
+    try:
+        path, filename = await asyncio.to_thread(tm.build_download_tarball, job_id)
+    except TrainingError as error:
+        return fail(error.status, str(error))
+    return FileResponse(
+        path,
+        media_type="application/gzip",
+        filename=filename,
+        background=BackgroundTask(path.unlink, missing_ok=True),
+    )
+
+
+@api_router.get("/datasets")
+async def list_datasets(request: Request):
+    store: Store = request.app.state.store
+    return {"datasets": store.list_datasets()}
+
+
+@api_router.post("/datasets", status_code=201)
+async def register_dataset(request: Request):
+    state = request.app.state
+    settings: Settings = state.settings
+    try:
+        body = await request.json()
+    except ValueError:
+        return fail(400, "the body is not JSON")
+    ds_id = str(body.get("id") or "").strip()
+    name = str(body.get("name") or ds_id).strip()
+    s3_uri = str(body.get("s3_uri") or "").strip()
+    if not ds_id or not s3_uri.startswith("s3://"):
+        return fail(400, "id and s3:// s3_uri are required")
+    nfs_path = str(body.get("nfs_path") or f"/mnt/datasets/{ds_id}")
+    ready = bool(body.get("ready", False))
+    if settings.datasets_nfs_dir and (settings.datasets_nfs_dir / ds_id / ".ready").is_file():
+        ready = True
+    state.store.upsert_dataset(
+        id=ds_id,
+        name=name,
+        s3_uri=s3_uri,
+        nfs_path=nfs_path,
+        has_manifest=1 if body.get("has_manifest") else 0,
+        has_weights=1 if body.get("has_weights") else 0,
+        state="ready" if ready else "staging",
+        created_at=datetime.now(UTC).isoformat(timespec="seconds"),
+    )
+    return state.store.get_dataset(ds_id)
+
+
+@api_router.get("/classifiers")
+async def list_classifiers(request: Request):
+    store: Store = request.app.state.store
+    rows = []
+    for r in store.list_classifiers():
+        item = dict(r)
+        item["classes"] = json.loads(r["classes"])
+        rows.append(item)
+    return {"classifiers": rows}
+
+
+@api_router.put("/classifiers", status_code=201)
+async def upload_classifier(request: Request, name: str, base_model: str | None = None):
+    state = request.app.state
+    tm: TrainingManager = state.training
+    raw = await request.body()
+    if not raw or len(raw) > 100 * 1024 * 1024:
+        return fail(400, "skops classifier file must be between 1 byte and 100 MiB")
+    try:
+        hidden_size, classes, sha256 = await asyncio.to_thread(validate_skops_bytes, raw)
+    except TrainingError as error:
+        return fail(error.status, str(error))
+    cid = sha256[:16]
+    key = f"{state.settings.classifiers_s3_prefix}/{cid}/classifier.skops"
+    if tm.objects is not None:
+        s3_uri = await asyncio.to_thread(tm.objects.put_bytes, key, raw, "application/octet-stream")
+    else:
+        local = state.settings.data_dir / "classifiers" / f"{cid}.skops"
+        local.parent.mkdir(parents=True, exist_ok=True)
+        local.write_bytes(raw)
+        s3_uri = f"file://{local}"
+    state.store.upsert_classifier(
+        id=cid,
+        name=name.strip() or cid,
+        source="upload",
+        job_id=None,
+        base_model=base_model,
+        hidden_size=hidden_size,
+        classes=json.dumps(classes),
+        s3_uri=s3_uri,
+        sha256=sha256,
+        created_at=datetime.now(UTC).isoformat(timespec="seconds"),
+    )
+    row = dict(state.store.get_classifier(cid))
+    row["classes"] = classes
+    return row
+
+
+@api_router.delete("/classifiers/{classifier_id}", status_code=204)
+async def delete_classifier(classifier_id: str, request: Request):
+    state = request.app.state
+    row = state.store.get_classifier(classifier_id)
+    if not row:
+        return fail(404, f"no classifier {classifier_id}")
+    active = state.store.one(
+        "SELECT id FROM runs WHERE classifier_id = ? AND state NOT IN ('done','failed','cancelled') LIMIT 1",
+        classifier_id,
+    )
+    if active:
+        return fail(409, "a classification run using this classifier is still active")
+    state.store.run("DELETE FROM classifiers WHERE id = ?", classifier_id)
+    return Response(status_code=204)
+
+
 def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -508,14 +710,21 @@ def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = 
         app.state.http = httpx.AsyncClient(transport=transport, follow_redirects=False)
         app.state.client = EndpointClient(settings, app.state.http)
         app.state.queue = RunQueue(settings, app.state.store, app.state.client)
+        app.state.training = TrainingManager(settings, app.state.store, app.state.client)
         await app.state.queue.recover()
+        await app.state.training.recover_on_startup()
         refresh = asyncio.create_task(app.state.client.refresh_forever())
+        train_poll = asyncio.create_task(app.state.training.poll_forever())
         try:
             yield
         finally:
             refresh.cancel()
+            train_poll.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await refresh
+            with contextlib.suppress(asyncio.CancelledError):
+                await train_poll
+            await app.state.training.stop()
             await app.state.queue.stop()
             await app.state.http.aclose()
             app.state.store.close()

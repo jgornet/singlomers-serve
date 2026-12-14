@@ -129,13 +129,10 @@ class EndpointClient:
             key = str(row.get("key") or row.get("name") or "")
             if "/" in key and not key.startswith(prefix):
                 continue  # a Model of another namespace
-            spec = row.get("spec") if isinstance(row.get("spec"), dict) else {}
             out[key.removeprefix(prefix)] = {
                 "state": row.get("state"),
                 "queued": row.get("queued"),
                 "lastRequestAt": row.get("lastRequestAt"),
-                "image": spec.get("image") or row.get("image"),
-                "checkpoint": row.get("checkpoint"),
             }
         self._states_cache = out
         self._states_at = now
