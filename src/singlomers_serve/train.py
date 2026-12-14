@@ -192,7 +192,10 @@ def upload_epoch_atomic(
         for fname in FLAX_CHECKPOINT_FILES:
             fpath = latest_dir / fname
             if fpath.is_file():
-                s3.write(f"{epoch_uri}/{fname}", fpath.read_bytes(), "application/octet-stream")
+                if hasattr(s3, "upload_file"):
+                    s3.upload_file(fpath, f"{epoch_uri}/{fname}", "application/octet-stream")
+                else:
+                    s3.write(f"{epoch_uri}/{fname}", fpath.read_bytes(), "application/octet-stream")
         s3.write(
             f"{base}/checkpoints/latest.json",
             json.dumps({"epoch": epoch, "prefix": epoch_uri}).encode(),
@@ -223,7 +226,11 @@ def restore_flax_latest_from_s3(resume_uri: str, s3_cfg: S3Settings, dest_latest
         pointer = json.loads(raw.decode("utf-8"))
         epoch_prefix = str(pointer["prefix"]).rstrip("/")
         for fname in FLAX_CHECKPOINT_FILES:
-            (dest_latest_dir / fname).write_bytes(s3.read(f"{epoch_prefix}/{fname}"))
+            dest = dest_latest_dir / fname
+            if hasattr(s3, "download_file"):
+                s3.download_file(f"{epoch_prefix}/{fname}", dest)
+            else:
+                dest.write_bytes(s3.read(f"{epoch_prefix}/{fname}"))
     return int(pointer["epoch"])
 
 
@@ -247,7 +254,10 @@ def _upload_directory(s3: S3Session, local_dir: Path, s3_prefix: str, files: tup
     for fname in files:
         fpath = local_dir / fname
         if fpath.is_file():
-            s3.write(f"{base}/{fname}", fpath.read_bytes(), "application/octet-stream")
+            if hasattr(s3, "upload_file"):
+                s3.upload_file(fpath, f"{base}/{fname}", "application/octet-stream")
+            else:
+                s3.write(f"{base}/{fname}", fpath.read_bytes(), "application/octet-stream")
 
 
 def _flax_dtype(precision: str) -> str:
@@ -358,12 +368,8 @@ def run_als_eval_subprocess(
         str(base_dir),
         "--trained-model",
         str(promoted_dir),
-        "--train-cache-dir",
-        str(dataset_dir / "train"),
-        "--holdout-cache-dir",
-        str(dataset_dir / "holdout"),
-        "--manifest",
-        str(dataset_dir / "als_manifest.csv"),
+        "--cache-root",
+        str(dataset_dir),
         "--output",
         str(out_json),
     ]

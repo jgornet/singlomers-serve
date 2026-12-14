@@ -164,6 +164,7 @@ class TrainingManager:
             hyper.setdefault("select_best_on", "holdout")
             hyper.setdefault("max_nodes", 9000)
             hyper.setdefault("max_edges", 60000)
+            hyper.setdefault("use_remat", True)
         else:
             hyper.setdefault("batch_size", 64)
             hyper.setdefault("grad_accum_steps", 1)
@@ -231,7 +232,7 @@ class TrainingManager:
 
     def _resolve_base_image(self, base_model: str) -> str:
         state = self.client._states_cache.get(base_model) or {}
-        image = state.get("image") or self.settings.default_train_image
+        image = self.settings.default_train_image or state.get("image")
         return image or "singlomers-serve@sha256:" + "0" * 64
 
     async def submit(self, job_id: int) -> None:
@@ -254,13 +255,33 @@ class TrainingManager:
             try:
                 input_uris = await self._upload_inputs(job)
                 sc_name = f"train-{job_id}"
-                spec = self._build_scavenger_spec(job, sc_name, input_uris=input_uris, resume_uri=None)
+                base_spec = await self._base_model_scheduling(job["base_model"])
+                spec = self._build_scavenger_spec(
+                    job, sc_name, input_uris=input_uris, resume_uri=None, scheduling=base_spec
+                )
                 self.store.set_training_job(
                     job_id, state="starting", scavenger_name=sc_name, started_at=self._now()
                 )
                 await self.client.create_scavenger(sc_name, spec)
             except Exception as error:
                 self.store.set_training_job(job_id, state="failed", error=str(error)[:500])
+
+    async def _base_model_scheduling(self, base_model: str) -> dict:
+        if not base_model or base_model == "random-init" or not self.settings.spoke_url:
+            return {}
+        try:
+            row = await self.client.get_model(base_model)
+        except Exception:
+            return {}
+        spec = (row or {}).get("spec") if isinstance(row, dict) else None
+        if not isinstance(spec, dict):
+            return {}
+        out: dict[str, object] = {}
+        if spec.get("nodeSelector"):
+            out["nodeSelector"] = spec["nodeSelector"]
+        if spec.get("tolerations"):
+            out["tolerations"] = spec["tolerations"]
+        return out
 
     async def _upload_inputs(self, job: dict) -> list[str]:
         if job["dataset_id"]:
@@ -310,7 +331,13 @@ class TrainingManager:
         return uris
 
     def _build_scavenger_spec(
-        self, job: dict, sc_name: str, *, input_uris: list[str], resume_uri: str | None
+        self,
+        job: dict,
+        sc_name: str,
+        *,
+        input_uris: list[str],
+        resume_uri: str | None,
+        scheduling: dict | None = None,
     ) -> dict:
         assert self.objects is not None
         hyper = json.loads(job["hyperparams"])
@@ -353,6 +380,8 @@ class TrainingManager:
             cmd_args.extend(["--s3-region", self.settings.s3_region])
         if hyper.get("run_als_eval"):
             cmd_args.append("--run-als-eval")
+        if hyper.get("use_remat"):
+            cmd_args.append("--use-remat")
         if hyper.get("steps_per_epoch"):
             cmd_args.extend(["--steps-per-epoch", str(hyper["steps_per_epoch"])])
         if hyper.get("max_nodes"):
@@ -407,6 +436,33 @@ class TrainingManager:
         elif input_uris:
             cmd_args.extend(["--input-uris", ",".join(input_uris)])
 
+        pod_template: dict[str, object] = {
+            "imagePullSecrets": [{"name": "singlomers-pull"}],
+            "containers": [
+                {
+                    "name": "main",
+                    "image": job["base_image"],
+                    "command": ["singlomers-train"],
+                    "args": cmd_args,
+                    "env": [
+                        {"name": "XLA_PYTHON_CLIENT_PREALLOCATE", "value": "false"},
+                        {"name": "XLA_FLAGS", "value": "--xla_gpu_enable_command_buffer="},
+                        {"name": "CEDANA_RUN", "value": f"singlomers-train-{job['id']}"},
+                    ],
+                    "resources": {"limits": {"nvidia.com/gpu": "1"}, "requests": {"nvidia.com/gpu": "1"}},
+                    "volumeMounts": mounts,
+                }
+            ],
+            "volumes": volumes,
+        }
+        if preempt_mode == "graceful_sigterm":
+            pod_template["runtimeClassName"] = "nvidia"
+        if scheduling:
+            if scheduling.get("nodeSelector"):
+                pod_template["nodeSelector"] = scheduling["nodeSelector"]
+            if scheduling.get("tolerations"):
+                pod_template["tolerations"] = scheduling["tolerations"]
+
         return {
             "labels": {
                 "cedana.ai/run": f"singlomers-train-{job['id']}",
@@ -416,25 +472,7 @@ class TrainingManager:
             "preemptIdleModels": True,
             "wakeGPUPool": True,
             "preemptMode": preempt_mode,
-            "podTemplate": {
-                "imagePullSecrets": [{"name": "singlomers-pull"}],
-                "containers": [
-                    {
-                        "name": "main",
-                        "image": job["base_image"],
-                        "command": ["singlomers-train"],
-                        "args": cmd_args,
-                        "env": [
-                            {"name": "XLA_PYTHON_CLIENT_PREALLOCATE", "value": "false"},
-                            {"name": "XLA_FLAGS", "value": "--xla_gpu_enable_command_buffer="},
-                            {"name": "CEDANA_RUN", "value": f"singlomers-train-{job['id']}"},
-                        ],
-                        "resources": {"limits": {"nvidia.com/gpu": "1"}, "requests": {"nvidia.com/gpu": "1"}},
-                        "volumeMounts": mounts,
-                    }
-                ],
-                "volumes": volumes,
-            },
+            "podTemplate": pod_template,
         }
 
     def fit_classifier_cpu(self, job_id: int) -> dict:
@@ -686,7 +724,7 @@ class TrainingManager:
             engine_args.extend(["--s3-endpoint", self.settings.s3_endpoint])
         if self.settings.s3_region:
             engine_args.extend(["--s3-region", self.settings.s3_region])
-        spec = {
+        spec: dict[str, object] = {
             "engine": "singlomers",
             "repo": f"trained/{target}",
             "revision": job["model_sha256"][:40],
@@ -694,6 +732,11 @@ class TrainingManager:
             "gpus": 1,
             "engineArgs": engine_args,
         }
+        base_sched = await self._base_model_scheduling(job["base_model"])
+        if base_sched.get("nodeSelector"):
+            spec["nodeSelector"] = base_sched["nodeSelector"]
+        if base_sched.get("tolerations"):
+            spec["tolerations"] = base_sched["tolerations"]
         await self.client.create_model(target, spec, start=True)
         self.store.set_training_job(job_id, deployed_model=target)
         return format_training_job(self.store.get_training_job(job_id))
