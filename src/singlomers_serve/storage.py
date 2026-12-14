@@ -154,6 +154,19 @@ class S3Session:
         with _s3_errors(uri):
             self.client.put_object(Bucket=bucket, Key=key, Body=data, ContentType=media_type)
 
+    def upload_file(self, local_path: Path, uri: str, media_type: str = "application/octet-stream") -> None:
+        bucket, key = split_uri(uri)
+        with _s3_errors(uri):
+            self.client.upload_file(str(local_path), bucket, key, ExtraArgs={"ContentType": media_type})
+
+    def download_file(self, uri: str, local_path: Path) -> None:
+        bucket, key = split_uri(uri)
+        with _s3_errors(uri):
+            size = self.client.head_object(Bucket=bucket, Key=key)["ContentLength"]
+            if size > self.settings.max_bytes:
+                raise TaskError(413, f"{uri} has {size} bytes. The limit is {self.settings.max_bytes} bytes")
+            self.client.download_file(bucket, key, str(local_path))
+
     def delete_prefix(self, uri: str) -> int:
         """Delete every object under an s3://bucket/prefix/ URI. Returns deleted count."""
         bucket, prefix = split_uri(uri)
