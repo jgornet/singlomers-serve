@@ -41,7 +41,7 @@ COPY --from=build /opt/python /opt/python
 COPY --from=build /opt/venv /opt/venv
 COPY --from=weights /models /models
 ARG MODEL_REPO
-ENV PATH=/opt/venv/bin:$PATH MODEL_DIR=/models
+ENV PATH=/opt/venv/bin:$PATH MODEL_DIR=/models XLA_PYTHON_CLIENT_PREALLOCATE=false
 RUN ln -s "/models/${MODEL_REPO##*/}" /models/current
 # cedana-gpu's GPU dedup dlopens libnvrtc by name. The torch wheels keep it in the venv, outside the
 # loader's search path, so a checkpoint with dedup on fails ("GpuMemHash unavailable") without this.
