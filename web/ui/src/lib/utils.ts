@@ -38,8 +38,12 @@ export function statePillClass(state: string | null | undefined): string {
     case 'running':
     case 'deriving':
     case 'waking':
+    case 'starting':
+    case 'uploading':
       return 'bg-accent/10 text-accent'
     case 'waiting':
+    case 'preempted':
+    case 'recovering':
       return 'bg-amber-100 text-amber-900'
     case 'failed':
       return 'bg-red-100 text-red-800'

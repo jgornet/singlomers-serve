@@ -28,12 +28,15 @@ export async function getJson<T>(path: string): Promise<T> {
 export async function send<T>(method: 'POST' | 'DELETE', path: string, body?: unknown): Promise<T> {
   const headers: Record<string, string> = { 'X-Singlomers-Web': '1' }
   if (body !== undefined) headers['Content-Type'] = 'application/json'
-  const response = await fetch(`/api${path}`, {
-    method,
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  })
-  return (await checked(response)).json()
+  const response = await checked(
+    await fetch(`/api${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }),
+  )
+  if (response.status === 204) return undefined as T
+  return response.json()
 }
 
 const ARRAYS = { float32: Float32Array, uint16: Uint16Array } as const
