@@ -20,7 +20,11 @@ WORKDIR /src
 COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
 RUN --mount=type=ssh --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-editable --python 3.12
+    uv sync --frozen --no-editable --python 3.12 && \
+    git clone --depth 1 https://github.com/jgornet/singlomers.git /opt/singlomers-src || \
+    git clone --depth 1 git@github.com:jgornet/singlomers.git /opt/singlomers-src && \
+    mkdir -p /opt/singlomers/examples && cp -a /opt/singlomers-src/examples/. /opt/singlomers/examples/ && \
+    rm -rf /opt/singlomers-src
 
 FROM build AS weights
 ARG MODEL_REPO
@@ -39,9 +43,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 ca-cer
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /opt/python /opt/python
 COPY --from=build /opt/venv /opt/venv
+COPY --from=build /opt/singlomers/examples /opt/singlomers/examples
 COPY --from=weights /models /models
 ARG MODEL_REPO
-ENV PATH=/opt/venv/bin:$PATH MODEL_DIR=/models XLA_PYTHON_CLIENT_PREALLOCATE=false
+ENV PATH=/opt/venv/bin:$PATH MODEL_DIR=/models XLA_PYTHON_CLIENT_PREALLOCATE=false \
+    SINGLOMERS_EXAMPLES_DIR=/opt/singlomers
 RUN ln -s "/models/${MODEL_REPO##*/}" /models/current
 # cedana-gpu's GPU dedup dlopens libnvrtc by name. The torch wheels keep it in the venv, outside the
 # loader's search path, so a checkpoint with dedup on fails ("GpuMemHash unavailable") without this.

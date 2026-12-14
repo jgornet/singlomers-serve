@@ -371,8 +371,11 @@ class TrainingManager:
             cmd_args.extend(["--label-key", str(hyper["label_key"])])
         if hyper.get("classifier_algo"):
             cmd_args.extend(["--classifier-algo", str(hyper["classifier_algo"])])
+        preempt_mode = str(hyper.get("preempt_mode", self.settings.preempt_mode))
         if resume_uri:
             cmd_args.extend(["--resume-from-uri", resume_uri])
+        elif preempt_mode == "graceful_sigterm" and self.objects is not None and job.get("s3_prefix"):
+            cmd_args.extend(["--resume-from-uri", self.objects.uri_for(f"{job['s3_prefix']}/checkpoints/latest.json")])
 
         mounts = [
             {"name": "s3", "mountPath": "/var/run/s3", "readOnly": True},
@@ -405,10 +408,14 @@ class TrainingManager:
             cmd_args.extend(["--input-uris", ",".join(input_uris)])
 
         return {
+            "labels": {
+                "cedana.ai/run": f"singlomers-train-{job['id']}",
+                "cedana.ai/job-id": str(job["id"]),
+            },
             "priority": 0,
             "preemptIdleModels": True,
             "wakeGPUPool": True,
-            "preemptMode": str(hyper.get("preempt_mode", self.settings.preempt_mode)),
+            "preemptMode": preempt_mode,
             "podTemplate": {
                 "imagePullSecrets": [{"name": "singlomers-pull"}],
                 "containers": [
@@ -419,6 +426,7 @@ class TrainingManager:
                         "args": cmd_args,
                         "env": [
                             {"name": "XLA_PYTHON_CLIENT_PREALLOCATE", "value": "false"},
+                            {"name": "XLA_FLAGS", "value": "--xla_gpu_enable_command_buffer="},
                             {"name": "CEDANA_RUN", "value": f"singlomers-train-{job['id']}"},
                         ],
                         "resources": {"limits": {"nvidia.com/gpu": "1"}, "requests": {"nvidia.com/gpu": "1"}},

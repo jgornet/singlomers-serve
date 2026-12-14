@@ -203,11 +203,24 @@ def upload_epoch_atomic(
             s3.delete_prefix(f"{base}/checkpoints/epoch-{epoch - 2}/")
 
 
-def restore_flax_latest_from_s3(resume_uri: str, s3_cfg: S3Settings, dest_latest_dir: Path) -> int:
-    """Download the Flax latest checkpoint referenced by `latest.json` into `dest_latest_dir`."""
+def restore_flax_latest_from_s3(resume_uri: str, s3_cfg: S3Settings, dest_latest_dir: Path) -> int | None:
+    """Download the Flax latest checkpoint referenced by `latest.json` into `dest_latest_dir`.
+
+    Returns ``None`` if `latest.json` does not exist yet (first generation of a `graceful_sigterm` job).
+    """
+    from .server import TaskError
+
     dest_latest_dir.mkdir(parents=True, exist_ok=True)
     with S3Session(s3_cfg) as s3:
-        pointer = json.loads(s3.read(resume_uri).decode("utf-8"))
+        try:
+            raw = s3.read(resume_uri)
+        except TaskError as exc:
+            msg = str(exc)
+            if "status 404" in msg or "NoSuchKey" in msg or "NotFound" in msg:
+                logger.info("No existing resume pointer at %s; starting fresh from epoch 0", resume_uri)
+                return None
+            raise
+        pointer = json.loads(raw.decode("utf-8"))
         epoch_prefix = str(pointer["prefix"]).rstrip("/")
         for fname in FLAX_CHECKPOINT_FILES:
             (dest_latest_dir / fname).write_bytes(s3.read(f"{epoch_prefix}/{fname}"))
@@ -525,6 +538,10 @@ def _handle_epoch_hook(args: argparse.Namespace, s3_cfg: S3Settings) -> None:
         "history": history,
     }
     upload_epoch_atomic(s3_cfg, args.output_prefix_uri, epoch + 1, artifact_path, progress)
+    try:
+        (artifact_path.parent / ".last_uploaded_epoch").write_text(str(epoch + 1), encoding="utf-8")
+    except OSError:
+        pass
 
 
 def run_flax_train(args: argparse.Namespace, s3_cfg: S3Settings, work: Path) -> dict:
@@ -561,13 +578,23 @@ def run_flax_train(args: argparse.Namespace, s3_cfg: S3Settings, work: Path) -> 
         if latest_dir.is_dir() and (latest_dir / "trainer_state.json").is_file():
             state = json.loads((latest_dir / "trainer_state.json").read_text(encoding="utf-8"))
             ep = int(state.get("epoch", 0)) + 1
-            upload_epoch_atomic(
-                s3_cfg,
-                args.output_prefix_uri,
-                ep,
-                latest_dir,
-                {"status": "preempted", "epoch": ep, "total_epochs": args.epochs, "history": state.get("history", [])},
-            )
+            marker = out_dir / ".last_uploaded_epoch"
+            already = int(marker.read_text().strip()) if marker.is_file() else 0
+            progress = {
+                "status": "preempted",
+                "epoch": ep,
+                "total_epochs": args.epochs,
+                "history": state.get("history", []),
+            }
+            if ep <= already:
+                with S3Session(s3_cfg) as s3:
+                    s3.write(
+                        f"{args.output_prefix_uri.rstrip('/')}/progress.json",
+                        json.dumps(progress).encode(),
+                        "application/json",
+                    )
+            else:
+                upload_epoch_atomic(s3_cfg, args.output_prefix_uri, ep, latest_dir, progress)
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, _on_sigterm)
@@ -619,16 +646,21 @@ def run_flax_train(args: argparse.Namespace, s3_cfg: S3Settings, work: Path) -> 
             device=args.device,
         )
 
+    def _clean_float(val):
+        import math
+
+        return None if (isinstance(val, float) and not math.isfinite(val)) else val
+
     manifest = {
         "recipe": args.recipe,
         "promoted_checkpoint": promoted_name,
         "model_sha256": model_sha256,
         "elapsed_seconds": round(elapsed, 2),
         "epochs_completed": int(trainer_values.get("epoch", -1)) + 1,
-        "best_loss": trainer_values.get("best_loss"),
-        "best_spearman": trainer_values.get("best_spearman"),
-        "best_holdout_loss": trainer_values.get("best_holdout_loss"),
-        "best_holdout_spearman": trainer_values.get("best_holdout_spearman"),
+        "best_loss": _clean_float(trainer_values.get("best_loss")),
+        "best_spearman": _clean_float(trainer_values.get("best_spearman")),
+        "best_holdout_loss": _clean_float(trainer_values.get("best_holdout_loss")),
+        "best_holdout_spearman": _clean_float(trainer_values.get("best_holdout_spearman")),
     }
     metrics = {
         **manifest,

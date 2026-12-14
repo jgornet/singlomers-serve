@@ -152,7 +152,7 @@ class EndpointClient:
         url = f"{base}/v1/scavengers/{self.settings.spoke_namespace}/{quote(name, safe='')}"
         res = await self.http.post(url, headers=self._spoke_headers(), json=spec, timeout=30.0)
         res.raise_for_status()
-        return res.json()
+        return res.json() if res.content else {}
 
     async def get_scavenger(self, name: str) -> dict | None:
         base = self._require_spoke()
@@ -161,7 +161,7 @@ class EndpointClient:
         if res.status_code == 404:
             return None
         res.raise_for_status()
-        return res.json()
+        return res.json() if res.content else {}
 
     async def delete_scavenger(self, name: str) -> None:
         base = self._require_spoke()
@@ -176,7 +176,7 @@ class EndpointClient:
         url = f"{base}/v1/models/{self.settings.spoke_namespace}/{quote(name, safe='')}{query}"
         res = await self.http.post(url, headers=self._spoke_headers(), json={"spec": spec}, timeout=30.0)
         res.raise_for_status()
-        return res.json()
+        return res.json() if res.content else {}
 
     async def delete_model(self, name: str) -> None:
         base = self._require_spoke()
