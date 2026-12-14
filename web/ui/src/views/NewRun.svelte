@@ -1,9 +1,9 @@
 <script lang="ts">
-  import { Play } from 'lucide-svelte'
-  import { getJson } from '../lib/api'
+  import { Play, Upload } from 'lucide-svelte'
+  import { getJson, uploadClassifierSkops } from '../lib/api'
   import { defaultRadius } from '../lib/models'
   import { bodyEstimate, END_STATES, runState, startRun } from '../lib/runs.svelte'
-  import type { AppConfig, ModelInfo, Run, Sample } from '../lib/types'
+  import type { AppConfig, ClassifierInfo, ModelInfo, Run, RunTask, Sample } from '../lib/types'
   import { cn, formatBytes, statePillClass } from '../lib/utils'
 
   interface Props {
@@ -18,9 +18,13 @@
   let { config, models, initialSampleId = null, prefillRun = null, onStarted, onCancel }: Props = $props()
 
   let samples = $state<Sample[]>([])
+  let classifiers = $state<ClassifierInfo[]>([])
   let sampleId = $state('')
   let model = $state('')
-  let task = $state<'embedding' | 'simulation'>('embedding')
+  let task = $state<RunTask>('embedding')
+  let classifierId = $state('')
+  let uploadingClf = $state(false)
+  let clfUploadError = $state('')
   let coordinatesKey = $state('spatial')
   let geneKey = $state('index')
   let sampleKey = $state('')
@@ -65,6 +69,12 @@
   }
 
   $effect(() => {
+    getJson<{ classifiers: ClassifierInfo[] }>('/classifiers')
+      .then((res) => {
+        classifiers = res.classifiers ?? []
+        if (!classifierId && classifiers.length > 0) classifierId = classifiers[0].id
+      })
+      .catch(() => {})
     getJson<Sample[]>('/samples')
       .then((list) => {
         samples = list
@@ -73,6 +83,7 @@
           sampleId = prefillRun.sample_id
           model = prefillRun.model
           task = prefillRun.task
+          classifierId = prefillRun.classifier_id ?? ''
           coordinatesKey = prefillRun.input.coordinates_key
           geneKey = prefillRun.input.gene_key
           sampleKey = prefillRun.input.sample_key ?? ''
@@ -126,9 +137,32 @@
     return n
   }
 
+  async function onClassifierFile(event: Event) {
+    const input = event.currentTarget as HTMLInputElement
+    const file = input.files?.[0]
+    if (!file) return
+    uploadingClf = true
+    clfUploadError = ''
+    try {
+      const baseName = file.name.replace(/\.skops$/i, '') || 'uploaded-classifier'
+      const created = await uploadClassifierSkops(file, baseName, model || undefined)
+      classifiers = [created, ...classifiers.filter((c) => c.id !== created.id)]
+      classifierId = created.id
+    } catch (cause) {
+      clfUploadError = cause instanceof Error ? cause.message : String(cause)
+    } finally {
+      uploadingClf = false
+      input.value = ''
+    }
+  }
+
   async function submit(event: SubmitEvent) {
     event.preventDefault()
     if (!selectedSample || !model || estimate?.form === 'none') return
+    if (task === 'classification' && !classifierId) {
+      error = 'Select or upload a .skops classifier first.'
+      return
+    }
     error = ''
     submitting = true
     try {
@@ -151,6 +185,7 @@
         sample_id: selectedSample.id,
         model,
         task,
+        classifier_id: task === 'classification' ? classifierId : undefined,
         arguments: args,
         input: {
           coordinates_key: coordinatesKey,
@@ -231,12 +266,47 @@
             <input type="radio" name="task" value="simulation" bind:group={task} />
             Simulation
           </label>
-          <label class="inline-flex items-center gap-1.5 text-muted-foreground opacity-60">
-            <input type="radio" name="task" value="classification" disabled />
-            Classification: the model has no classifier
+          <label class="inline-flex items-center gap-1.5">
+            <input type="radio" name="task" value="classification" bind:group={task} />
+            Classification
           </label>
         </div>
       </div>
+
+      {#if task === 'classification'}
+        <div class="grid grid-cols-1 items-start gap-2 sm:grid-cols-12">
+          <label for="run-classifier" class="pt-1.5 text-sm text-muted-foreground sm:col-span-3">Classifier</label>
+          <div class="space-y-2 sm:col-span-9">
+            <div class="flex flex-wrap items-center gap-2">
+              <select
+                id="run-classifier"
+                bind:value={classifierId}
+                class="min-w-52 flex-1 rounded-md border border-border bg-white px-3 py-1.5 text-sm"
+              >
+                {#if classifiers.length === 0}
+                  <option value="">No classifiers registered yet</option>
+                {/if}
+                {#each classifiers as c (c.id)}
+                  <option value={c.id}>
+                    {c.name} ({c.classes.length} classes{c.hidden_size ? `, dim ${c.hidden_size}` : ''})
+                  </option>
+                {/each}
+              </select>
+              <label class="btn cursor-pointer text-xs">
+                <Upload class="h-3.5 w-3.5" />
+                {uploadingClf ? 'Uploading…' : 'Upload .skops'}
+                <input type="file" accept=".skops" class="hidden" onchange={onClassifierFile} disabled={uploadingClf} />
+              </label>
+            </div>
+            {#if clfUploadError}
+              <p class="text-xs text-red-700">{clfUploadError}</p>
+            {/if}
+            <p class="text-xs text-muted-foreground">
+              Dynamic classifier runs always use URI form (<code>classifier_uri</code> + <code>.npz</code> output).
+            </p>
+          </div>
+        </div>
+      {/if}
     </div>
 
     <div class="card space-y-3">

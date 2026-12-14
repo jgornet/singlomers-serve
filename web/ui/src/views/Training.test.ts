@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   buildPreemptionChart,
   canDeleteJob,
+  compatibleClassifiers,
   defaultBudgetSeconds,
   is1BBaseModel,
 } from '../lib/training.svelte'
@@ -37,5 +38,36 @@ describe('training UI helpers (T25)', () => {
     expect(geom.spearmanPath.startsWith('M')).toBe(true)
     expect(geom.preemptionXs).toHaveLength(1)
     expect(geom.maxEpoch).toBe(3)
+  })
+
+  it('filters classifiers by compatible hidden size when known', () => {
+    const list = [
+      {
+        id: 'c1',
+        name: '100m-head',
+        source: 'trained' as const,
+        job_id: 'j1',
+        base_model: 'cifm-v2-100m',
+        hidden_size: 512,
+        classes: ['A', 'B'],
+        s3_uri: 's3://bkt/c1.skops',
+        sha256: 'a'.repeat(64),
+        created_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 'c2',
+        name: '1b-head',
+        source: 'upload' as const,
+        job_id: null,
+        base_model: null,
+        hidden_size: 1536,
+        classes: ['A', 'B'],
+        s3_uri: 's3://bkt/c2.skops',
+        sha256: 'b'.repeat(64),
+        created_at: '2026-01-01T00:00:00Z',
+      },
+    ]
+    expect(compatibleClassifiers(list, 512).map((c) => c.id)).toEqual(['c1'])
+    expect(compatibleClassifiers(list, null).map((c) => c.id)).toEqual(['c1', 'c2'])
   })
 })

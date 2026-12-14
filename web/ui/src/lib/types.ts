@@ -202,10 +202,13 @@ export interface RunInput {
   normalize: boolean
 }
 
+export type RunTask = 'embedding' | 'simulation' | 'classification'
+
 export interface RunRequest {
   sample_id: string
   model: string
-  task: 'embedding' | 'simulation'
+  task: RunTask
+  classifier_id?: string | null
   arguments: Record<string, unknown>
   input: RunInput
 }
@@ -217,7 +220,8 @@ export interface Run {
   sample_id: string
   sample_name?: string
   model: string
-  task: 'embedding' | 'simulation'
+  task: RunTask
+  classifier_id?: string | null
   arguments: Record<string, string>
   input: RunInput
   form: 'body' | 'uri' | null
@@ -238,6 +242,7 @@ export interface Run {
 
 export interface ViewColumn {
   name: string
+  label?: string
   kind: 'number' | 'category'
   dtype: 'float32' | 'uint16'
   categories?: string[]
@@ -248,13 +253,26 @@ export interface ViewGene {
   symbol: string | null
 }
 
+export type ClassificationColorMode = 'pred_class' | 'confidence' | 'margin' | `prob:${number}`
+
+export interface ClassificationCompare {
+  obs: string
+  cells: number
+  labels: string[]
+  matrix: number[][]
+  accuracy: number
+  macro_f1: number
+  per_class: { label: string; precision: number; recall: number; f1: number; support: number }[]
+}
+
 export interface RunView {
   cells: number
-  task: 'embedding' | 'simulation'
+  task: RunTask
   layouts: string[]
   columns: ViewColumn[]
   genes: ViewGene[]
   clusters?: { method: string; flavor: string; resolution: number; count: number }
+  classification?: { labels: string[]; counts: number[]; mean_confidence: number }
   scores?: {
     cells: number
     model: { gene_r: number | null; cell_r: number | null }

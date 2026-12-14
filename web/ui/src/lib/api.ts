@@ -1,4 +1,4 @@
-import type { Sample } from './types'
+import type { ClassificationCompare, ClassifierInfo, Sample } from './types'
 
 export class ApiError extends Error {
   constructor(
@@ -86,4 +86,25 @@ export function upload(
     }
     request.send(body)
   })
+}
+
+export async function uploadClassifierSkops(
+  file: File,
+  name: string,
+  baseModel?: string,
+): Promise<ClassifierInfo> {
+  const query = new URLSearchParams({ name })
+  if (baseModel) query.set('base_model', baseModel)
+  const response = await checked(
+    await fetch(`/api/classifiers?${query}`, {
+      method: 'PUT',
+      headers: { 'X-Singlomers-Web': '1', 'Content-Type': 'application/octet-stream' },
+      body: file,
+    }),
+  )
+  return response.json()
+}
+
+export async function fetchClassificationCompare(runId: number, obsCol: string): Promise<ClassificationCompare> {
+  return getJson<ClassificationCompare>(`/runs/${runId}/compare?obs=${encodeURIComponent(obsCol)}`)
 }
