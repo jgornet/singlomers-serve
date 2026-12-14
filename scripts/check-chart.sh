@@ -13,13 +13,22 @@ need() {
   fi
 }
 
-# 4 expected object kinds and no Secret
+# 6 expected object kinds (with training RBAC enabled by default) and no Secret
 need '^kind: Deployment$' 'Deployment'
 need '^kind: PersistentVolumeClaim$' 'PersistentVolumeClaim'
 need '^kind: Service$' 'Service'
 need '^kind: Ingress$' 'Ingress'
+need '^kind: Role$' 'singlomers-web-trainer Role'
+need '^kind: RoleBinding$' 'singlomers-web-trainer RoleBinding'
+need '^[[:space:]]+name: singlomers-web-trainer$' 'singlomers-web-trainer metadata name'
+need 'resources: \["scavengers", "models"\]' 'trainer Role scoped to scavengers and models'
+need 'name: SINGLOMERS_TRAINING_ENABLED' 'SINGLOMERS_TRAINING_ENABLED env'
 if printf '%s\n' "$manifest" | grep -Eq '^kind: Secret$'; then
   echo "chart must not render a Secret" >&2
+  exit 1
+fi
+if printf '%s\n' "$manifest" | grep -Eq 'resources:.*(workloads|policies|secrets|\*)'; then
+  echo "trainer Role must not grant workloads, policies, secrets, or wildcard resources" >&2
   exit 1
 fi
 

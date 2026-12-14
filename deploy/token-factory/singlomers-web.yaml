@@ -18,3 +18,4 @@ spec:
     - cifm-visiumspot-v1-100m-data-v1-23m-finetuned-sinet
     - cifm-visiumspot-v1-100m-data-v1-23m
     - cifm-v2-1b-data-v2-33m
+    - "ft-*"

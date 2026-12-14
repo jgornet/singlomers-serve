@@ -1,0 +1,36 @@
+# Values of the singlomers-web chart on the GKE singlomer Token Factory cluster (singlomer-gke.org).
+# No secret is in this file. deploy/gke/web.sh sets image.repository and image.tag.
+switchyardURL: "http://switchyard.cedana-token-factory.svc:4000"
+spokeURL: "http://tokenfactory.cedana-token-factory.svc:8090"
+spokeNamespace: "cedana-inference"
+spokeTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+
+s3:
+  bucket: singlomers-gke
+  prefix: runs
+  endpoint: https://s3.wasabisys.com
+  region: us-east-1
+
+training:
+  enabled: true
+  s3Prefix: training
+  classifiersPrefix: classifiers
+  filestoreNfsServer: ""
+  filestoreNfsPath: "/cedana_csx"
+  filestoreMountPath: "/mnt/cedana-csx"
+  datasetsPrefix: "/mnt/cedana-csx/datasets"
+  xlaCacheDir: "/mnt/cedana-csx/xla-cache"
+  maxGpuSecondsCap: 43200
+  preemptMode: criu
+
+secret:
+  existingSecret: singlomers-web-secrets
+
+storage:
+  size: 50Gi
+  storageClass: standard-rwo
+
+ingress:
+  enabled: false
+  authSecret: singlomers-web-auth
+  authRealm: singlomers-web
