@@ -17,14 +17,18 @@ RUN --mount=type=ssh --mount=type=cache,target=/root/.cache/uv \
     uv venv /opt/venv --python 3.12 && \
     uv pip install --python /opt/venv/bin/python --extra-index-url https://download.pytorch.org/whl/cpu \
         "torch>=2.8.0,<2.10.0" "jax[cuda12]>=0.8.0,<0.13.0" && \
-    uv pip install --python /opt/venv/bin/python --no-deps -e .
+    uv pip install --python /opt/venv/bin/python --no-deps -e . && \
+    git clone --depth 1 git@github.com:jgornet/singlomers.git /opt/singlomers-src && \
+    mkdir -p /opt/singlomers/examples && cp -a /opt/singlomers-src/examples/. /opt/singlomers/examples/ && \
+    rm -rf /opt/singlomers-src
 
 FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /opt/python /opt/python
 COPY --from=build /opt/venv /opt/venv
-ENV PATH=/opt/venv/bin:$PATH XLA_PYTHON_CLIENT_PREALLOCATE=false
+COPY --from=build /opt/singlomers/examples /opt/singlomers/examples
+ENV PATH=/opt/venv/bin:$PATH XLA_PYTHON_CLIENT_PREALLOCATE=false SINGLOMERS_EXAMPLES_DIR=/opt/singlomers
 RUN echo /opt/venv/lib/python3.12/site-packages/nvidia/cuda_nvrtc/lib > /etc/ld.so.conf.d/cuda-nvrtc.conf \
     && ldconfig
 ENTRYPOINT ["singlomers-train"]
