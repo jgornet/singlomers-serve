@@ -36,16 +36,36 @@ export GPU_QUOTA_METRIC="${GPU_QUOTA_METRIC:-$_quota}"
 export USD_PER_HOUR="${USD_PER_HOUR:-$_usd_hour}"
 unset _quota _usd_hour
 
+# The TPU pool: 1 TPU v5e chip, topology 1x1, on Container-Optimized OS. GKE has no Ubuntu image for TPUs.
+export TPU_POOL="${TPU_POOL:-tpu-v5e-pool}"
+export TPU_MACHINE_TYPE="${TPU_MACHINE_TYPE:-ct5lp-hightpu-1t}"
+# The value of the node label cloud.google.com/gke-tpu-accelerator.
+export TPU_ACCELERATOR="${TPU_ACCELERATOR:-tpu-v5-lite-podslice}"
+# The zone of the TPU pool. auto: gke.sh tpu uses the first zone that gke.sh tpu-probe finds.
+export TPU_ZONE="${TPU_ZONE:-$ZONE}"
+# true: a Spot TPU node. false: on demand at about 1.20 USD/h while the node runs. gke.sh tpu makes
+# an on-demand pool only with TPU_ON_DEMAND_APPROVED=true, which only the user sets.
+export TPU_SPOT="${TPU_SPOT:-true}"
+export TPU_ON_DEMAND_APPROVED="${TPU_ON_DEMAND_APPROVED:-false}"
+# The regional Compute Engine quotas of TPU v5e chips, Spot and on demand.
+export TPU_SPOT_QUOTA_METRIC="${TPU_SPOT_QUOTA_METRIC:-PREEMPTIBLE_TPU_LITE_PODSLICE_V5}"
+export TPU_QUOTA_METRIC="${TPU_QUOTA_METRIC:-TPU_LITE_PODSLICE_V5}"
+
 export FILESTORE="${FILESTORE:-singlomers-csx}"
 export FILESTORE_SHARE="${FILESTORE_SHARE:-cedana_csx}"
 export FILESTORE_TIER="${FILESTORE_TIER:-BASIC_HDD}"
 export FILESTORE_SIZE="${FILESTORE_SIZE:-1TB}"
-export CSX_MOUNT_PATH="${CSX_MOUNT_PATH:-/mnt/cedana-csx}"
+# The same path on Ubuntu and on Container-Optimized OS, where / is read-only and /var is writable.
+export CSX_MOUNT_PATH="${CSX_MOUNT_PATH:-/var/lib/cedana-csx}"
 
 export AR_REPO="${AR_REPO:-singlomers}"
 export IMAGE_DIGEST="sha256:34c12a33a7a4c77d969933aacd3238370a9897e093cb10d0ba02acad95812979"
 export SRC_IMAGE="${SRC_IMAGE:-cr.jamesgornet.com/singlomers/singlomers-serve@${IMAGE_DIGEST}}"
 export AR_IMAGE="${REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/singlomers-serve@${IMAGE_DIGEST}"
+# The TPU image of singlomers-serve (Dockerfile.tpu), by digest. gke.sh image-tpu and verify-tpu need it.
+export TPU_IMAGE_DIGEST="${TPU_IMAGE_DIGEST:-}"
+export TPU_SRC_IMAGE="${TPU_SRC_IMAGE:-cr.jamesgornet.com/singlomers/singlomers-serve@${TPU_IMAGE_DIGEST}}"
+export TPU_AR_IMAGE="${REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/singlomers-serve@${TPU_IMAGE_DIGEST}"
 
 export GATEWAY_IP_NAME="${GATEWAY_IP_NAME:-singlomers-switchyard-ip}"
 export GATEWAY_CERT_NAME="${GATEWAY_CERT_NAME:-singlomers-switchyard-cert}"
@@ -60,3 +80,22 @@ export CHARTS="${CHARTS:-$HOME/Dropbox/GitHub/cedana-helm-charts/worktrees/feat/
 # Only gke.sh cedana needs them, so park, down and the other subcommands run without.
 export SPOKE_TAG="${SPOKE_TAG:-}"
 export SWITCHYARD_TAG="${SWITCHYARD_TAG:-}"
+# The tag of the alpha build of cedana/cedana-helper-test. Only gke.sh cedana needs it.
+export CEDANA_HELPER_TAG="${CEDANA_HELPER_TAG:-}"
+# The CSX image with the COS paths of cedana/csx feat/singlomer-tpu (step 8b of singlomer-tpu-gke.org):
+# cedana/cedana-csx-test, the only repository of the csx workflows. gke.sh cedana pins it by
+# CSX_IMAGE_DIGEST; the chart ignores the tag when the digest is set.
+export CSX_IMAGE_TAG="${CSX_IMAGE_TAG:-feat-singlomer-tpu}"
+export CSX_IMAGE_DIGEST="${CSX_IMAGE_DIGEST:-sha256:a0f063b982175cef196a38c7dac8c86f6f9c92533bf5912d1e7d55ffcb09826f}"
+# The plugins image of gke.sh image-plugins: the cedana-marshal checkout that builds it, the
+# registry of the build on hal, the cedana-gpu branch of the tpu files, and the digest in
+# Artifact Registry that gke.sh image-plugins prints. Only gke.sh cedana needs PLUGINS_DIGEST.
+export MARSHAL="${MARSHAL:-$HOME/Dropbox/GitHub/cedana-marshal}"
+export PLUGINS_STAGE_REPO="${PLUGINS_STAGE_REPO:-cr.jamesgornet.com/singlomers/cedana-plugins}"
+export PLUGINS_TPU_BRANCH="${PLUGINS_TPU_BRANCH:-feat/tpu-pjrt-k8s}"
+export PLUGINS_DIGEST="${PLUGINS_DIGEST:-}"
+export PLUGINS_AR_IMAGE="${REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/cedana-plugins@${PLUGINS_DIGEST}"
+# A spoke image by digest, built on hal. Set: gke.sh image-tpu copies it to Artifact Registry,
+# and gke.sh cedana runs it in place of cedana/cedana-token-factory-test:$SPOKE_TAG.
+export SPOKE_SRC_IMAGE="${SPOKE_SRC_IMAGE:-}"
+export SPOKE_IMAGE="${SPOKE_SRC_IMAGE:+${REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/cedana-token-factory@${SPOKE_SRC_IMAGE##*@}}"

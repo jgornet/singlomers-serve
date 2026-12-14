@@ -50,6 +50,8 @@ spec:
     gpus: 1
   priority: 0
 ---
+# Both aliases, as in singlomers-gke-tpu.yaml: an apply replaces the list, so gke.sh verify and
+# gke.sh verify-tpu keep the alias of the other Model. An alias with no Model is only a route name.
 apiVersion: tokenfactory.cedana.ai/v1alpha1
 kind: Workload
 metadata:
@@ -57,4 +59,4 @@ metadata:
   namespace: cedana-inference
 spec:
   dataClass: internal
-  aliases: [cifm-v1-100m-data-v1-23m]
+  aliases: [cifm-v1-100m-data-v1-23m, cifm-v1-100m-data-v1-23m-tpu]

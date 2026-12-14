@@ -1,23 +1,37 @@
-# Release v0.9.414 pins (cedana/cedana-plugins bundles native runc, containerd and storage/csx)
-# and GPU taints on top of cedana-helm/values-token-factory.yaml.
+# The alpha builds of the singlomer-tpu-gke.org branches and the GPU and TPU taints on top of
+# cedana-helm/values-token-factory.yaml. 1 helper DaemonSet runs the alpha build on every node.
+# imageRegistry is empty, so each repository holds its registry: registry.cedana.ai for the Cedana
+# images, with the pull secret cedana-registry-gke that gke.sh cedana makes, and Artifact Registry
+# for the plugins image, which the node service account pulls with no secret.
+# gke.sh cedana sets daemonHelper.image.tag from CEDANA_HELPER_TAG, csx.image from CSX_IMAGE_TAG and
+# CSX_IMAGE_DIGEST (the chart ignores the tag when the digest is set), and config.pluginsImage to the
+# image of gke.sh image-plugins by digest. The plugin versions below are the branches of that image.
+imageRegistry: ""
+imagePullSecrets:
+  - {name: cedana-registry-gke}
 config:
-  pluginsBuilds: release
-  pluginsCriuVersion: v4.3-cedana.01
-  pluginsContainerdRuntimeVersion: v0.8.11
-  pluginsGpuVersion: v0.8.14
-  pluginsStreamerVersion: v0.1.6
-  pluginsImage: {repository: cedana/cedana-plugins, tag: v0.9.414}
+  pluginsBuilds: alpha
+  pluginsCriuVersion: criu-dev
+  pluginsContainerdRuntimeVersion: feat/singlomer-tpu
+  pluginsGpuVersion: main
+  pluginsStreamerVersion: main
 daemonHelper:
-  image: {repository: cedana/cedana-helper, tag: v0.9.414}
+  image: {repository: registry.cedana.ai/cedana/cedana-helper-test, tag: ""}
   tolerations:
     - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+    - {key: google.com/tpu, operator: Exists, effect: NoSchedule}
 # The main-branch watcher exits without RabbitMQ; v0.7.9 does not.
 controllerManager:
   manager:
-    image: {repository: cedana/cedana-controller, tag: v0.7.9}
+    image: {repository: registry.cedana.ai/cedana/cedana-controller, tag: v0.7.9}
 dynamoWatcher:
-  image: {repository: cedana/cedana-dynamo-watcher, tag: v0.7.9}
+  image: {repository: registry.cedana.ai/cedana/cedana-dynamo-watcher, tag: v0.7.9}
+# The CSX build of cedana/csx feat/singlomer-tpu, whose installer uses the COS paths (step 8b, open
+# question 51). nfsPath is the Filestore mount of node-prep on every node (open question 50);
+# gke.sh cedana sets it from CSX_MOUNT_PATH.
 csx:
-  image: {repository: cedana/cedana-csx, tag: v0.2.5}
+  image: {repository: registry.cedana.ai/cedana/cedana-csx-test, tag: feat-singlomer-tpu, digest: "sha256:a0f063b982175cef196a38c7dac8c86f6f9c92533bf5912d1e7d55ffcb09826f"}
+  nfsPath: /var/lib/cedana-csx
   tolerations:
     - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+    - {key: google.com/tpu, operator: Exists, effect: NoSchedule}
