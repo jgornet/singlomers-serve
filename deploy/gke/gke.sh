@@ -357,15 +357,17 @@ check_tpu_host() {
     r5() { test -c /dev/vfio/vfio && compgen -G "/dev/vfio/[0-9]*" >/dev/null; }
     r8() { grep -q "\[always\]" /sys/kernel/mm/transparent_hugepage/enabled; }
     r10() {
-      test -d "$CEDANA_HOME/lib/cedana-pjrt" && \
-        ! findmnt -no OPTIONS -T "$CEDANA_HOME/lib/cedana-pjrt" | grep -qw noexec
+      local f
+      for f in "$CEDANA_HOME/lib/libcedana-pjrt.so" "$CEDANA_HOME/bin/cedana-pjrt-worker"; do
+        test -x "$f" && ! findmnt -no OPTIONS -T "$f" | grep -qw noexec || return 1
+      done
     }
     row "row2 criu check on $ID $VERSION_ID" r2
     row "row3 containerd 2 and the runtime cedana" r3
     row "row4 Filestore at $CSX and rpc.statd registered" r4
     row "row5 /dev/vfio of the chip on the host" r5
     row "row8 transparent huge pages always" r8
-    row "row10 $CEDANA_HOME/lib/cedana-pjrt with exec" r10
+    row "row10 libcedana-pjrt.so and cedana-pjrt-worker flat in $CEDANA_HOME/lib and bin, with exec" r10
     exit "$fail"
   '
 }
