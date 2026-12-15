@@ -642,6 +642,20 @@ render_manifest() {
   printf '%s\n' "$out"
 }
 
+# Adds the aliases of the live Workload of manifest $1 to the Workload of the manifest, in place.
+# An apply replaces the alias list, and on a cluster with more Models the live Workload has their
+# aliases too: without this, gke.sh verify and verify-tpu would drop them.
+merge_workload_aliases() {
+  local manifest="$1" live merged
+  live="$(kubectl get -f "$manifest" --ignore-not-found -o json 2>/dev/null \
+    | jq -sc '[.[] | (.items // [.])[] | select(.kind == "Workload") | .spec.aliases[]?]')" || live='[]'
+  # kubectl prints 1 JSON object per manifest object; the result is 1 List.
+  merged="$(kubectl create --dry-run=client -f "$manifest" -o json \
+    | jq -s --argjson live "${live:-[]}" '{apiVersion: "v1", kind: "List", items: [.[] | (.items // [.])[]
+        | if .kind == "Workload" then .spec.aliases = ((.spec.aliases + $live) | unique) else . end]}')"
+  printf '%s\n' "$merged" >"$manifest"
+}
+
 # Mints the Model of manifest $1 and checks a restore over https://$GATEWAY_HOST with scripts/mint-model.sh.
 # --uri also sends the tissue by S3 URI through the Wasabi bucket.
 verify_manifest() {
@@ -652,6 +666,7 @@ verify_manifest() {
     run=(wasabi)
   fi
   manifest="$(render_manifest "$src")"
+  merge_workload_aliases "$manifest"
   kubectl apply -f "$manifest"
   kubectl -n cedana-token-factory create serviceaccount singlomers-check --dry-run=client -o yaml | kubectl apply -f -
   for role in viewer admin; do
