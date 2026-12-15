@@ -112,13 +112,16 @@ deploy/gke/gke.sh tpu                # TPU pool with 0 nodes, node-prep; no cost
 deploy/gke/gke.sh image-tpu          # TPU_IMAGE_DIGEST (and SPOKE_SRC_IMAGE) to Artifact Registry
 deploy/gke/gke.sh image-plugins      # prints PLUGINS_DIGEST=...: put it in caltech.env
 deploy/gke/gke.sh cedana             # needs CEDANA_HELPER_TAG and PLUGINS_DIGEST
-gcloud container clusters resize singlomers-tf --project "$PROJECT" --location us-central1-a \
-  --node-pool tpu-v5e-pool --num-nodes 1
+deploy/gke/gke.sh tpu-up             # TPU pool to 1 node, waits for cedana.ai/ready
 deploy/gke/gke.sh check-tpu          # PASS or FAIL per row of the TPU node contract
-deploy/gke/gke.sh verify-tpu         # body form
+deploy/gke/gke.sh verify-tpu         # tpu-up, then the body form
 deploy/gke/gke.sh verify-tpu --uri   # body and S3 URI forms
 deploy/gke/gke.sh park               # GPU pool and TPU pool to 0 nodes
 ```
+
+The planner does not grow an empty pool: with the TPU pool at 0 nodes it denies a wake of the TPU
+Model ("no node has 1 free GPUs"). Run `gke.sh tpu-up` before a request to a parked TPU Model; the
+request then wakes the Model from its Filestore mint on the new node.
 
 `TPU_SPOT=false` makes an on-demand pool at about 1.20 USD per hour per node. `gke.sh tpu` makes it
 only with `TPU_ON_DEMAND_APPROVED=true`, which only the user sets. When `tpu-probe` finds Spot capacity

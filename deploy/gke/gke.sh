@@ -22,7 +22,8 @@
 #   image-tpu  the TPU image (and SPOKE_SRC_IMAGE when set) copied by digest
 #   image-plugins  the alpha plugins image with the tpu files, built on hal, copied by digest
 #   check-tpu  TPU node contract rows; PASS or FAIL per row
-#   verify-tpu [--uri] mint-model.sh on the TPU Model over https://$GATEWAY_HOST
+#   tpu-up     TPU pool to 1 node, waits for cedana.ai/ready (the planner does not grow an empty pool)
+#   verify-tpu [--uri] tpu-up, then mint-model.sh on the TPU Model over https://$GATEWAY_HOST
 #   park       GPU pool and TPU pool to 0 nodes; keeps cluster, Gateway and Filestore
 #   down       deletes every billed Google Cloud resource of this deploy
 #
@@ -691,9 +692,31 @@ verify_manifest() {
 
 cmd_verify() { verify_manifest singlomers-gke.yaml "$@"; }
 
+# Resizes the TPU pool to 1 node when it has none, and waits up to TPU_UP_TIMEOUT seconds (900)
+# for the node to have cedana.ai/ready=true. The planner denies a Model with no free node and does
+# not make the autoscaler add one (open question 56), so a wake from 0 TPU nodes needs this first.
+cmd_tpu_up() {
+  local start=$SECONDS deadline=$((SECONDS + ${TPU_UP_TIMEOUT:-900})) node_json
+  if [[ -z "$(tpu_node_json)" ]]; then
+    gcloud container clusters resize "$CLUSTER" --project "$PROJECT" --location "$ZONE" \
+      --node-pool "$TPU_POOL" --num-nodes 1 --quiet
+    log "tpu-up: resize call returned after $((SECONDS - start)) s"
+  fi
+  while ((SECONDS < deadline)); do
+    node_json="$(tpu_node_json)"
+    if [[ "$(jq -r '.metadata.labels["cedana.ai/ready"] // ""' <<<"$node_json")" == "true" ]]; then
+      log "tpu-up: $(jq -r .metadata.name <<<"$node_json") has cedana.ai/ready after $((SECONDS - start)) s"
+      return 0
+    fi
+    sleep 10
+  done
+  die "tpu-up: no TPU node with cedana.ai/ready=true after ${TPU_UP_TIMEOUT:-900} s"
+}
+
 # The TPU Model cifm-v1-100m-data-v1-23m-tpu in its own Policy singlomers-tpu.
 cmd_verify_tpu() {
   [[ -n "$TPU_IMAGE_DIGEST" ]] || die "set TPU_IMAGE_DIGEST to the digest that gke.sh image-tpu copied"
+  cmd_tpu_up
   verify_manifest singlomers-gke-tpu.yaml "$@"
 }
 
