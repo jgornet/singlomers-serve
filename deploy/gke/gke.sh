@@ -351,7 +351,7 @@ check_tpu_host() {
     r3() {
       local major
       major="$(containerd --version | sed -nE "s/.* v?([0-9]+)\.[0-9]+.*/\1/p")"
-      [[ -n $major ]] && (( major >= 2 )) && grep -q "runtimes.cedana" /etc/containerd/config.toml
+      [[ -n $major ]] && (( major >= 2 )) && grep -qE "runtimes[.]\"?cedana\"?" /etc/containerd/config.toml
     }
     r4() { mountpoint -q "$CSX" && rpcinfo -p 127.0.0.1 | grep -qE "^ *100024 "; }
     r5() { test -c /dev/vfio/vfio && compgen -G "/dev/vfio/[0-9]*" >/dev/null; }
