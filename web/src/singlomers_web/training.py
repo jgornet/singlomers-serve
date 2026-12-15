@@ -410,6 +410,7 @@ class TrainingManager:
             {"name": "s3", "mountPath": "/var/run/s3", "readOnly": True},
             {"name": "work", "mountPath": "/tmp/work"},
             {"name": "xla-cache", "mountPath": "/mnt/xla-cache"},
+            {"name": "dshm", "mountPath": "/dev/shm"},
         ]
         volumes = [
             {"name": "s3", "secret": {"secretName": "singlomers-s3"}},
@@ -418,6 +419,7 @@ class TrainingManager:
                 "name": "xla-cache",
                 "hostPath": {"path": f"{self.settings.nfs_host_path}/xla-cache", "type": "DirectoryOrCreate"},
             },
+            {"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "4Gi"}},
         ]
         if job["dataset_id"]:
             ds = self.store.get_dataset(job["dataset_id"])
