@@ -342,3 +342,44 @@ export interface RunView {
     mean?: number[]
   }
 }
+
+export type AuthProvider = 'google' | 'github'
+
+export interface AuthUser {
+  id: number
+  provider: AuthProvider
+  login: string
+  email: string | null
+  name: string
+  avatar_url: string | null
+  is_admin: boolean
+}
+
+export interface AuthMeResponse {
+  auth_enabled: boolean
+  authenticated: boolean
+  providers: AuthProvider[]
+  user: AuthUser | null
+  error: string | null
+}
+
+export interface AdminUser {
+  id: number
+  provider: AuthProvider
+  subject: string
+  login: string
+  email: string | null
+  name: string
+  avatar_url: string | null
+  is_admin: boolean
+  revoked: boolean
+  revoked_reason: string | null
+  revoked_at: string | null
+  created_at: string
+  last_seen_at: string
+  samples_count: number
+  runs_count: number
+  training_jobs_count: number
+  active_sessions: number
+  last_action: string | null
+}

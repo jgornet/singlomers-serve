@@ -3,13 +3,30 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import uvicorn
 
 from singlomers_web.app import create_app
 from singlomers_web.settings import Settings
+from singlomers_web.store import Store
+
+
+def _split_csv(items: list[str], raw_env: str | None) -> tuple[str, ...]:
+    out: list[str] = []
+    for chunk in [*(raw_env.split(",") if raw_env else []), *items]:
+        val = chunk.strip().lower()
+        if val and val not in out:
+            out.append(val)
+    return tuple(out)
+
+
+def _truthy(val: str | None) -> bool:
+    return (val or "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def build_settings(argv: list[str] | None = None, env: dict[str, str] | None = None) -> Settings:
@@ -23,7 +40,11 @@ def build_settings(argv: list[str] | None = None, env: dict[str, str] | None = N
     parser.add_argument("--switchyard-url", default=environ.get("SWITCHYARD_URL", "http://127.0.0.1:30400"))
     parser.add_argument("--endpoint", action="append", default=[], metavar="NAME=URL")
     parser.add_argument("--spoke-url", default=environ.get("SPOKE_URL"))
-    parser.add_argument("--spoke-token-file", type=Path)
+    parser.add_argument(
+        "--spoke-token-file",
+        type=Path,
+        default=Path(environ["SPOKE_TOKEN_FILE"]) if environ.get("SPOKE_TOKEN_FILE") else None,
+    )
     parser.add_argument("--spoke-namespace", default=environ.get("SPOKE_NAMESPACE", "cedana-inference"))
     parser.add_argument("--s3-bucket", default=environ.get("S3_BUCKET"))
     parser.add_argument("--s3-prefix", default=environ.get("S3_PREFIX", "runs"))
@@ -57,6 +78,13 @@ def build_settings(argv: list[str] | None = None, env: dict[str, str] | None = N
     parser.add_argument("--max-gpu-seconds-cap", type=int, default=int(environ.get("MAX_GPU_SECONDS_CAP", "43200")))
     parser.add_argument("--preempt-mode", default=environ.get("TRAINING_PREEMPT_MODE", "criu"))
     parser.add_argument("--default-train-image", default=environ.get("DEFAULT_TRAIN_IMAGE"))
+    parser.add_argument("--public-url", default=environ.get("PUBLIC_URL") or None)
+    parser.add_argument("--google-client-id", default=environ.get("GOOGLE_CLIENT_ID") or None)
+    parser.add_argument("--github-client-id", default=environ.get("GITHUB_CLIENT_ID") or None)
+    parser.add_argument("--admin-email", action="append", default=[])
+    parser.add_argument("--admin-github", action="append", default=[])
+    parser.add_argument("--revoked-user", action="append", default=[])
+    parser.add_argument("--require-auth", action="store_true", default=_truthy(environ.get("AUTH_REQUIRED")))
     args = parser.parse_args(argv)
     endpoints: dict[str, str] = {}
     for item in args.endpoint:
@@ -96,6 +124,16 @@ def build_settings(argv: list[str] | None = None, env: dict[str, str] | None = N
         max_gpu_seconds_cap=args.max_gpu_seconds_cap,
         preempt_mode=args.preempt_mode,
         default_train_image=args.default_train_image,
+        public_url=args.public_url.rstrip("/") if args.public_url else None,
+        session_secret=environ.get("SESSION_SECRET") or None,
+        google_client_id=args.google_client_id or None,
+        google_client_secret=environ.get("GOOGLE_CLIENT_SECRET") or None,
+        github_client_id=args.github_client_id or None,
+        github_client_secret=environ.get("GITHUB_CLIENT_SECRET") or None,
+        admin_emails=_split_csv(args.admin_email, environ.get("ADMIN_EMAILS")),
+        admin_github_logins=_split_csv(args.admin_github, environ.get("ADMIN_GITHUB_LOGINS")),
+        revoked_users=_split_csv(args.revoked_user, environ.get("REVOKED_USERS")),
+        require_auth=bool(args.require_auth),
     )
     try:
         settings.check()
@@ -104,7 +142,114 @@ def build_settings(argv: list[str] | None = None, env: dict[str, str] | None = N
     return settings
 
 
+def _run_users_cli(argv: list[str], environ: dict[str, str] | os._Environ[str]) -> int:
+    parser = argparse.ArgumentParser(prog="singlomers-web users")
+    default_data = Path(environ.get("SINGLOMERS_WEB_DATA", "~/.local/share/singlomers-web"))
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    p_list = sub.add_parser("list", help="list users who have signed in")
+    p_list.add_argument("--data-dir", type=Path, default=default_data)
+    p_list.add_argument("--json", action="store_true")
+
+    p_rev = sub.add_parser("revoke", help="revoke a user by id, email, or GitHub login")
+    p_rev.add_argument("target")
+    p_rev.add_argument("--reason", default="")
+    p_rev.add_argument("--data-dir", type=Path, default=default_data)
+
+    p_unrev = sub.add_parser("unrevoke", help="restore a revoked user")
+    p_unrev.add_argument("target")
+    p_unrev.add_argument("--data-dir", type=Path, default=default_data)
+
+    p_adm = sub.add_parser("admin", help="grant or remove administrator privileges")
+    p_adm.add_argument("target")
+    p_adm.add_argument("--remove", action="store_true")
+    p_adm.add_argument("--data-dir", type=Path, default=default_data)
+
+    args = parser.parse_args(argv)
+    data_dir = args.data_dir.expanduser()
+    data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    store = Store(data_dir / "web.db")
+    try:
+        if args.action == "list":
+            rows = store.list_users()
+            if args.json:
+                print(json.dumps(rows, indent=2))
+                return 0
+            for r in rows:
+                status = "REVOKED" if r["revoked"] else ("ADMIN" if r["is_admin"] else "ACTIVE")
+                email_part = f" <{r['email']}>" if r["email"] and r["email"] != r["login"] else ""
+                print(
+                    f"{r['id']}\t{status}\t{r['provider']}:{r['login']}{email_part}\t"
+                    f"samples={r['samples_count']} runs={r['runs_count']} last_seen={r['last_seen_at']}"
+                )
+            return 0
+        found = store.find_user(args.target)
+        if found is None:
+            print(f"error: unknown user {args.target!r}", file=sys.stderr)
+            return 1
+        uid = int(found["id"])
+        if args.action == "revoke":
+            updated = store.set_user_revoked(uid, True, args.reason or None)
+            assert updated is not None
+            print(f"revoked user {uid} ({updated['provider']}:{updated['login']})")
+            return 0
+        if args.action == "unrevoke":
+            updated = store.set_user_revoked(uid, False)
+            assert updated is not None
+            print(f"restored user {uid} ({updated['provider']}:{updated['login']})")
+            return 0
+        updated = store.set_user_admin(uid, not args.remove)
+        assert updated is not None
+        state_word = "removed admin from" if args.remove else "granted admin to"
+        print(f"{state_word} user {uid} ({updated['provider']}:{updated['login']})")
+        return 0
+    finally:
+        store.close()
+
+
+def _run_dataset_cli(argv: list[str], environ: dict[str, str] | os._Environ[str]) -> int:
+    parser = argparse.ArgumentParser(prog="singlomers-web dataset")
+    default_data = Path(environ.get("SINGLOMERS_WEB_DATA", "~/.local/share/singlomers-web"))
+    sub = parser.add_subparsers(dest="action", required=True)
+    p_reg = sub.add_parser("register", help="register a staged NFS dataset in web.db")
+    p_reg.add_argument("--id", required=True, dest="ds_id")
+    p_reg.add_argument("--name", default="")
+    p_reg.add_argument("--s3-uri", required=True)
+    p_reg.add_argument("--nfs-path", default="")
+    p_reg.add_argument("--has-manifest", action="store_true")
+    p_reg.add_argument("--has-weights", action="store_true")
+    p_reg.add_argument("--ready", action="store_true")
+    p_reg.add_argument("--data-dir", type=Path, default=default_data)
+    args = parser.parse_args(argv)
+    if not args.s3_uri.startswith("s3://"):
+        print("error: --s3-uri must start with s3://", file=sys.stderr)
+        return 1
+    data_dir = args.data_dir.expanduser()
+    data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    store = Store(data_dir / "web.db")
+    try:
+        store.upsert_dataset(
+            id=args.ds_id,
+            name=(args.name or args.ds_id).strip(),
+            s3_uri=args.s3_uri,
+            nfs_path=args.nfs_path or f"/mnt/datasets/{args.ds_id}",
+            has_manifest=1 if args.has_manifest else 0,
+            has_weights=1 if args.has_weights else 0,
+            state="ready" if args.ready else "staging",
+            created_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        )
+        print(json.dumps(store.get_dataset(args.ds_id)))
+        return 0
+    finally:
+        store.close()
+
+
 def main(argv: list[str] | None = None) -> None:
+    effective = sys.argv[1:] if argv is None else argv
+    if effective and effective[0] == "users":
+        raise SystemExit(_run_users_cli(effective[1:], os.environ))
+    if effective and effective[0] == "dataset":
+        raise SystemExit(_run_dataset_cli(effective[1:], os.environ))
     settings = build_settings(argv)
     # numba keeps what it compiles for the neighbour search. It reads the variable at its import, in the derive step.
     os.environ.setdefault("NUMBA_CACHE_DIR", str(settings.data_dir / "cache" / "numba"))

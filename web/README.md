@@ -32,3 +32,15 @@ Check liveness:
 ```bash
 curl -s http://127.0.0.1:8089/live
 ```
+
+## Google and GitHub OAuth and user revocation
+
+In production (`--require-auth` / `AUTH_REQUIRED=true`), `singlomers-web` authenticates users via Google OAuth 2.0 (`<PUBLIC_URL>/auth/google/callback`) and GitHub OAuth (`<PUBLIC_URL>/auth/github/callback`) using `SESSION_SECRET`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GITHUB_CLIENT_ID`, and `GITHUB_CLIENT_SECRET`.
+
+Administrators (`ADMIN_EMAILS` / `ADMIN_GITHUB_LOGINS` or `singlomers-web users admin <user>`) can revoke malicious accounts from the **Users** tab in the web UI or from the CLI:
+
+```bash
+singlomers-web users list
+singlomers-web users revoke <id-or-email-or-github-login> --reason "abuse"
+singlomers-web users unrevoke <id-or-email-or-github-login>
+```

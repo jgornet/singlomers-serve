@@ -3,13 +3,13 @@
 # kubectl must point at that cluster. The subcommands, in order:
 #   web.sh image         build web/Dockerfile at HEAD and push it to Artifact Registry
 #   web.sh workload      apply the Workload singlomers-web, Policy singlomers-trained, and viewer binding
-#   web.sh secrets       make the 2 Secrets (a Workload key, the S3 file, the shared password)
+#   web.sh secrets       make the 2 Secrets (Workload key + S3 file, and Google + GitHub OAuth credentials)
 #   web.sh lifecycle     put the 7-day rule on runs/ of the bucket
 #   web.sh deploy        helm upgrade --install, then wait for the pod, the certificate and the host
 #   web.sh stage-dataset sync an LMDB bundle from S3/GCS onto Filestore NFS and register it
 #   web.sh all           the 5 deploy subcommands above
 #   web.sh down          remove the release and the namespace (with the samples)
-# No secret is printed. The shared password is in $PASSWORD_FILE.
+# No secret is printed. OAuth credentials come from the environment or $OAUTH_ENV_FILE.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,8 +18,9 @@ REGION="${REGION:-us-central1}"
 AR_REPO="${AR_REPO:-singlomers}"
 NAMESPACE="${NAMESPACE:-singlomers-web}"
 WEB_HOST="${WEB_HOST:-${GATEWAY_HOST:-singlomers.com}}"
-WEB_USER="${WEB_USER:-singlomers}"
-PASSWORD_FILE="${PASSWORD_FILE:-$HOME/.cache/singlomer-gke/web-password}"
+OAUTH_ENV_FILE="${OAUTH_ENV_FILE:-$HOME/.cache/singlomer-gke/oauth.env}"
+ADMIN_EMAILS="${ADMIN_EMAILS:-}"
+ADMIN_GITHUB_LOGINS="${ADMIN_GITHUB_LOGINS:-jgornet}"
 S3_BUCKET="${S3_BUCKET:-singlomers-gke}"
 S3_ENDPOINT="${S3_ENDPOINT:-https://s3.wasabisys.com}"
 S3_REGION="${S3_REGION:-us-east-1}"
@@ -45,7 +46,17 @@ cmd_image() {
   gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
   # web/Dockerfile reads the private repository jgornet/singlomers through --mount=type=ssh. BUILD_SSH names the
   # agent (default) or a key file, as in default=$HOME/.ssh/id_ed25519. The key is in no layer of the image.
-  docker buildx build --ssh "${BUILD_SSH:-default}" --load \
+  local ssh_spec="${BUILD_SSH:-}"
+  if [[ -z "$ssh_spec" ]]; then
+    if ssh-add -l >/dev/null 2>&1; then
+      ssh_spec="default"
+    elif [[ -r "$HOME/.ssh/id_ed25519" ]]; then
+      ssh_spec="default=$HOME/.ssh/id_ed25519"
+    else
+      ssh_spec="default"
+    fi
+  fi
+  docker buildx build --ssh "$ssh_spec" --load \
     -f "$ROOT/web/Dockerfile" -t "${IMAGE_REPO}:${IMAGE_TAG}" "$ROOT"
   docker push "${IMAGE_REPO}:${IMAGE_TAG}"
   log "image: ${IMAGE_REPO}:${IMAGE_TAG}"
@@ -82,15 +93,39 @@ cmd_secrets() {
       --from-literal=INFERENCE_KEY="$(issue_key)" \
       --from-literal=credentials="$(kubectl -n cedana-inference get secret singlomers-s3 -o jsonpath='{.data.credentials}' | base64 -d)"
   fi
-  if kubectl -n "$NAMESPACE" get secret singlomers-web-auth >/dev/null 2>&1; then
-    log "Secret singlomers-web-auth exists: no new password"
-  else
-    mkdir -p "$(dirname "$PASSWORD_FILE")"
-    [[ -s "$PASSWORD_FILE" ]] || (umask 077; openssl rand -base64 24 | tr -d '/+=' >"$PASSWORD_FILE")
-    printf '%s:%s\n' "$WEB_USER" "$(openssl passwd -apr1 -in "$PASSWORD_FILE")" \
-      | kubectl -n "$NAMESPACE" create secret generic singlomers-web-auth --from-file=auth=/dev/stdin
-    log "user $WEB_USER, password in $PASSWORD_FILE"
-  fi
+
+  # Remove legacy HTTP Basic authentication secret if present.
+  kubectl -n "$NAMESPACE" delete secret singlomers-web-auth --ignore-not-found >/dev/null
+
+  (
+    if [[ -r "$OAUTH_ENV_FILE" ]]; then
+      set -a
+      # shellcheck disable=SC1090
+      . "$OAUTH_ENV_FILE"
+      set +a
+    fi
+    : "${GOOGLE_CLIENT_ID:?set GOOGLE_CLIENT_ID (in env or $OAUTH_ENV_FILE)}"
+    : "${GOOGLE_CLIENT_SECRET:?set GOOGLE_CLIENT_SECRET (in env or $OAUTH_ENV_FILE)}"
+    : "${GITHUB_CLIENT_ID:?set GITHUB_CLIENT_ID (in env or $OAUTH_ENV_FILE)}"
+    : "${GITHUB_CLIENT_SECRET:?set GITHUB_CLIENT_SECRET (in env or $OAUTH_ENV_FILE)}"
+
+    local_session="${SESSION_SECRET:-}"
+    if [[ -z "$local_session" ]] && kubectl -n "$NAMESPACE" get secret singlomers-web-oauth >/dev/null 2>&1; then
+      local_session="$(kubectl -n "$NAMESPACE" get secret singlomers-web-oauth -o jsonpath='{.data.SESSION_SECRET}' | base64 -d)"
+    fi
+    if [[ -z "$local_session" ]]; then
+      local_session="$(openssl rand -base64 48 | tr -d '\n')"
+    fi
+
+    kubectl -n "$NAMESPACE" create secret generic singlomers-web-oauth \
+      --from-literal=SESSION_SECRET="$local_session" \
+      --from-literal=GOOGLE_CLIENT_ID="$GOOGLE_CLIENT_ID" \
+      --from-literal=GOOGLE_CLIENT_SECRET="$GOOGLE_CLIENT_SECRET" \
+      --from-literal=GITHUB_CLIENT_ID="$GITHUB_CLIENT_ID" \
+      --from-literal=GITHUB_CLIENT_SECRET="$GITHUB_CLIENT_SECRET" \
+      --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  )
+  log "Secret singlomers-web-oauth configured (Google + GitHub OAuth)"
 }
 
 cmd_lifecycle() {
@@ -110,18 +145,39 @@ cmd_lifecycle() {
 cmd_deploy() {
   require_project
   local host="$WEB_HOST"
-  helm upgrade --install singlomers-web "$ROOT/deploy/helm/singlomers-web" -n "$NAMESPACE" \
-    -f "$DIR/singlomers-web.yaml" \
-    --set image.repository="$IMAGE_REPO" --set image.tag="$IMAGE_TAG" --set imagePullSecrets=null \
-    --set s3.bucket="$S3_BUCKET" --set s3.endpoint="$S3_ENDPOINT" --set s3.region="$S3_REGION" \
+  local extra_args=(
+    --set image.repository="$IMAGE_REPO"
+    --set image.tag="$IMAGE_TAG"
+    --set imagePullSecrets=null
+    --set gateway.host="$host"
+    --set auth.publicURL="https://${host}"
+    --set s3.bucket="$S3_BUCKET"
+    --set s3.endpoint="$S3_ENDPOINT"
+    --set s3.region="$S3_REGION"
     --set training.filestoreNfsServer="$FILESTORE_NFS_SERVER"
+  )
+  [[ -n "$ADMIN_EMAILS" ]] && extra_args+=(--set-string auth.adminEmails="$ADMIN_EMAILS")
+  [[ -n "$ADMIN_GITHUB_LOGINS" ]] && extra_args+=(--set-string auth.adminGitHubLogins="$ADMIN_GITHUB_LOGINS")
+
+  # Adopt pre-existing trainer Role/RoleBinding if created outside Helm before rbac-trainer.yaml existed.
+  for kind in role rolebinding; do
+    if kubectl -n cedana-inference get "$kind" singlomers-web-trainer >/dev/null 2>&1; then
+      kubectl -n cedana-inference label "$kind" singlomers-web-trainer app.kubernetes.io/managed-by=Helm --overwrite >/dev/null
+      kubectl -n cedana-inference annotate "$kind" singlomers-web-trainer \
+        meta.helm.sh/release-name=singlomers-web meta.helm.sh/release-namespace="$NAMESPACE" --overwrite >/dev/null
+    fi
+  done
+
+  helm upgrade --install singlomers-web "$ROOT/deploy/helm/singlomers-web" -n "$NAMESPACE" \
+    -f "$DIR/singlomers-web.yaml" "${extra_args[@]}"
   kubectl -n "$NAMESPACE" rollout status deploy/singlomers-web --timeout=10m
   local deadline=$(($(date +%s) + 1800))
-  until curl -fsS -o /dev/null -u "$WEB_USER:$(cat "$PASSWORD_FILE")" "https://${host}/api/config" 2>/dev/null; do
-    (( $(date +%s) <= deadline )) || die "timed out waiting for https://${host}/api/config"
-    sleep 20
+  until curl -fsS "https://${host}/api/auth/me" 2>/dev/null | jq -e '.auth_enabled == true' >/dev/null 2>&1 \
+    && [[ "$(curl -s -o /dev/null -w '%{http_code}' "https://${host}/api/config" 2>/dev/null)" == "401" ]]; do
+    (( $(date +%s) <= deadline )) || die "timed out waiting for OAuth endpoint https://${host}/api/auth/me"
+    sleep 15
   done
-  log "https://${host} answers (user $WEB_USER, password in $PASSWORD_FILE)"
+  log "https://${host} answers with Google + GitHub OAuth enabled"
 }
 
 cmd_stage_dataset() {
@@ -202,15 +258,10 @@ EOF
   printf '%s\n' "$job_yaml" | kubectl apply -f -
   kubectl -n cedana-inference wait --for=condition=complete "job/${job_name}" --timeout=60m
 
-  if [[ -r "$PASSWORD_FILE" ]]; then
-    curl -fsS -X POST -u "${WEB_USER}:$(cat "$PASSWORD_FILE")" \
-      -H "Content-Type: application/json" -H "X-Singlomers-Web: 1" \
-      -d "{\"id\":\"${ds_id}\",\"name\":\"${ds_name}\",\"s3_uri\":\"${s3_uri}\",\"nfs_subpath\":\"datasets/${ds_id}\",\"has_manifest\":${has_manifest},\"ready\":true}" \
-      "https://${WEB_HOST}/api/datasets" >/dev/null
-    log "staged and registered dataset ${ds_id}"
-  else
-    log "staged ${ds_id} to ${target_dir}; register via POST /api/datasets"
-  fi
+  local reg_args=(dataset register --id "$ds_id" --name "$ds_name" --s3-uri "$s3_uri" --nfs-path "${target_dir}" --ready)
+  [[ "$has_manifest" == "true" ]] && reg_args+=(--has-manifest)
+  kubectl -n "$NAMESPACE" exec deploy/singlomers-web -- singlomers-web "${reg_args[@]}" >/dev/null
+  log "staged and registered dataset ${ds_id}"
 }
 
 cmd_down() {
