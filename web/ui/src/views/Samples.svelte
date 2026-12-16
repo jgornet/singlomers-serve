@@ -1,16 +1,20 @@
 <script lang="ts">
-  import { AlertTriangle, CheckCircle2, Download, FolderOpen, Play, Trash2, Upload, XCircle } from 'lucide-svelte'
+  import { AlertTriangle, CheckCircle2, Download, FlaskConical, FolderOpen, Info, Play, Trash2, Upload, XCircle } from 'lucide-svelte'
   import { getJson, send, upload } from '../lib/api'
-  import type { Sample } from '../lib/types'
+  import { checksOf, hasErrors, needsPreprocess, preprocessSource } from '../lib/checks'
+  import type { ModelInfo, Sample } from '../lib/types'
   import { cn, formatBytes, formatTime } from '../lib/utils'
   import { xeniumTar } from '../lib/tar'
+  import PreprocessModal from './PreprocessModal.svelte'
 
   interface Props {
+    models?: ModelInfo[]
     onNewRun?: (sample: Sample) => void
     onChanged?: () => void
   }
 
-  let { onNewRun, onChanged }: Props = $props()
+  let { models = [], onNewRun, onChanged }: Props = $props()
+  let preprocessing = $state<Sample | null>(null) // the raw sample of an open Preprocess & QC dialog
 
   let samples = $state<Sample[]>([])
   let selected = $state<Sample | null>(null)
@@ -86,20 +90,34 @@
     if (file) chooseFile(file)
   }
 
-  function hasErrors(sample: Sample): boolean {
-    return sample.summary.checks.some((c) => c.level === 'error')
-  }
-
   function checkSummary(sample: Sample): { text: string; tone: 'ok' | 'warn' | 'err' } {
-    const errors = sample.summary.checks.filter((c) => c.level === 'error').length
-    const warnings = sample.summary.checks.filter((c) => c.level === 'warning').length
+    const errors = checksOf(sample).filter((c) => c.level === 'error').length
+    const warnings = checksOf(sample).filter((c) => c.level === 'warning').length
     if (errors > 0) return { text: `${errors} error${errors > 1 ? 's' : ''}`, tone: 'err' }
     if (warnings > 0) return { text: `${warnings} warning${warnings > 1 ? 's' : ''}`, tone: 'warn' }
-    return { text: '4 pass', tone: 'ok' }
+    return { text: 'pass', tone: 'ok' }
   }
 
-  function checkByName(sample: Sample, name: string) {
-    return sample.summary.checks.find((c) => c.check === name) ?? null
+  function openPreprocess(sample: Sample) {
+    const source = preprocessSource(sample, samples)
+    if (!source) {
+      error = 'The raw sample of this derived sample was deleted, so Preprocess & QC cannot run again.'
+      return
+    }
+    preprocessing = source
+  }
+
+  function onDerived(sample: Sample) {
+    preprocessing = null
+    samples = [sample, ...samples.filter((other) => other.id !== sample.id)]
+    selected = sample
+    onChanged?.()
+  }
+
+  function parentName(sample: Sample): string | null {
+    if (sample.source !== 'preprocessed') return null
+    const parent = samples.find((s) => s.id === sample.parent_sample_id)
+    return parent?.name ?? sample.preprocessing?.parent_name ?? null
   }
 
   function previewBounds(points: [number, number][]) {
@@ -243,7 +261,15 @@
                   onclick={() => (selected = sample)}
                 >
                   <td class="td">
-                    <div>{sample.name}</div>
+                    <div>
+                      {sample.name}
+                      {#if needsPreprocess(sample)}
+                        <span class="badge ml-1 bg-amber-100 font-semibold text-amber-900" data-testid="needs-qc">needs Preprocess &amp; QC</span>
+                      {/if}
+                    </div>
+                    {#if parentName(sample)}
+                      <div class="text-xs font-normal text-muted-foreground">1-hop from {parentName(sample)}</div>
+                    {/if}
                     {#if sample.conversion}
                       <div class="text-xs font-normal text-muted-foreground">
                         min_counts {sample.conversion.min_counts}: {sample.conversion.cells_before -
@@ -252,7 +278,9 @@
                       </div>
                     {/if}
                   </td>
-                  <td class="td">{sample.source === 'xenium' ? 'Xenium' : 'h5ad'}</td>
+                  <td class="td">
+                    {sample.source === 'xenium' ? 'Xenium' : sample.source === 'preprocessed' ? 'preprocessed' : 'h5ad'}
+                  </td>
                   <td class="td text-right tabular-nums">{sample.cells.toLocaleString()}</td>
                   <td class="td text-right tabular-nums">{sample.genes.toLocaleString()}</td>
                   <td class="td text-right tabular-nums whitespace-nowrap">{formatBytes(sample.bytes)}</td>
@@ -282,10 +310,6 @@
   <div class="lg:col-span-5">
     {#if selected}
       {@const s = selected}
-      {@const coordsCheck = checkByName(s, 'coordinates')}
-      {@const exprCheck = checkByName(s, 'expression')}
-      {@const normCheck = checkByName(s, 'normalization')}
-      {@const geneCheck = checkByName(s, 'gene_ids')}
       {@const bounds = previewBounds(s.summary.preview)}
       <div class="card space-y-4">
         <div>
@@ -296,51 +320,49 @@
           </p>
         </div>
 
-        <div class="divide-y divide-border/60 text-sm">
-          {#each [
-            {
-              label: 'Coordinates',
-              issue: coordsCheck,
-              ok: `obsm["${s.summary.coordinates[0] ?? 'spatial'}"] is ready.`,
-            },
-            {
-              label: 'Expression',
-              issue: exprCheck,
-              ok: `X has ${s.summary.nnz.toLocaleString()} non-zero values.`,
-            },
-            {
-              label: 'Normalization',
-              issue: normCheck,
-              ok: 'Values are not all whole numbers.',
-            },
-            {
-              label: 'Gene IDs',
-              issue: geneCheck,
-              ok: `Candidate ${s.summary.gene_key ?? 'index'} starts with ENS.`,
-            },
-          ] as item (item.label)}
+        <div class="divide-y divide-border/60 text-sm" data-testid="checks">
+          <div class="flex items-start gap-2.5 py-2">
+            <CheckCircle2 class="mt-0.5 h-4 w-4 shrink-0 text-slate-500" />
+            <div>
+              <span class="font-medium">Scale</span>
+              <span class="ml-1 font-mono text-xs">{s.summary.detected_scale ?? 'not scanned'}</span>
+              {#if s.summary.raw_layers?.length}
+                <span class="ml-1 text-muted-foreground">· layers of counts: {s.summary.raw_layers.join(', ')}</span>
+              {/if}
+              <span class="ml-1 text-muted-foreground">· X has {s.summary.nnz.toLocaleString()} stored values.</span>
+            </div>
+          </div>
+          {#if checksOf(s).length === 0}
             <div class="flex items-start gap-2.5 py-2">
-              {#if !item.issue}
-                <CheckCircle2 class="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
-                <div>
-                  <span class="font-medium text-emerald-700">Pass</span>
-                  <span class="ml-1.5 font-medium">{item.label}.</span>
-                  <span class="ml-1 text-muted-foreground">{item.ok}</span>
-                </div>
-              {:else if item.issue.level === 'warning'}
-                <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-                <div>
-                  <span class="font-medium text-amber-700">Warning</span>
-                  <span class="ml-1.5 font-medium">{item.label}.</span>
-                  <span class="ml-1 text-muted-foreground">{item.issue.message}</span>
-                </div>
-              {:else}
+              <CheckCircle2 class="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+              <span class="font-medium text-emerald-700">Each check passes.</span>
+            </div>
+          {/if}
+          {#each checksOf(s) as item, idx (idx)}
+            <div class="flex items-start gap-2.5 py-2">
+              {#if item.level === 'error'}
                 <XCircle class="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
-                <div>
-                  <span class="font-medium text-red-700">Error</span>
-                  <span class="ml-1.5 font-medium">{item.label}.</span>
-                  <span class="ml-1 text-muted-foreground">{item.issue.message}</span>
-                </div>
+              {:else if item.level === 'warning'}
+                <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+              {:else}
+                <Info class="mt-0.5 h-4 w-4 shrink-0 text-slate-500" />
+              {/if}
+              <div class="min-w-0 flex-1">
+                <span
+                  class={cn(
+                    'font-medium',
+                    item.level === 'error' && 'text-red-700',
+                    item.level === 'warning' && 'text-amber-700',
+                    item.level === 'info' && 'text-slate-600',
+                  )}
+                >
+                  {item.level === 'error' ? 'Error' : item.level === 'warning' ? 'Warning' : 'Note'}
+                </span>
+                <span class="ml-1.5 font-mono text-xs">{item.code}</span>
+                <span class="ml-1 text-muted-foreground">{item.message}</span>
+              </div>
+              {#if item.action === 'run_qc' || item.action === 'normalize'}
+                <button type="button" class="btn shrink-0 text-xs" onclick={() => openPreprocess(s)}>Preprocess &amp; QC</button>
               {/if}
             </div>
           {/each}
@@ -388,11 +410,15 @@
           <button
             type="button"
             class="btn btn-accent"
-            disabled={hasErrors(s)}
+            disabled={hasErrors(s) || needsPreprocess(s)}
             onclick={() => onNewRun?.(s)}
           >
             <Play class="h-4 w-4" />
             New run
+          </button>
+          <button type="button" class="btn" onclick={() => openPreprocess(s)} data-testid="open-preprocess">
+            <FlaskConical class="h-4 w-4" />
+            {s.source === 'preprocessed' ? 'Edit QC' : 'Preprocess & QC'}
           </button>
           <a class="btn" href={`/api/samples/${encodeURIComponent(s.id)}/file`} download>
             <Download class="h-4 w-4" />
@@ -400,7 +426,7 @@
           </a>
           <button type="button" class="btn" onclick={() => remove(s)}>
             <Trash2 class="h-4 w-4" />
-            Delete
+            {s.source === 'preprocessed' ? 'Delete' : 'Delete (keeps derived samples)'}
           </button>
         </div>
       </div>
@@ -409,3 +435,7 @@
     {/if}
   </div>
 </div>
+
+{#if preprocessing}
+  <PreprocessModal parentSample={preprocessing} {models} onCreated={onDerived} onClose={() => (preprocessing = null)} />
+{/if}

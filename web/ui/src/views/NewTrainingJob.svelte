@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { getJson } from '../lib/api'
+  import { getJson, send } from '../lib/api'
+  import { levelClass } from '../lib/checks'
   import { runState } from '../lib/runs.svelte'
   import {
     defaultBudgetSeconds,
@@ -8,7 +9,7 @@
     startTrainingJob,
     trainingState,
   } from '../lib/training.svelte'
-  import type { AppConfig, ModelInfo, Sample, TrainingJob, TrainingRecipe } from '../lib/types'
+  import type { AppConfig, ModelInfo, PreFlightCheckResponse, Sample, TrainingJob, TrainingRecipe } from '../lib/types'
 
   interface Props {
     config: AppConfig | null
@@ -40,6 +41,13 @@
   let maxGpuSeconds = $state(defaultBudgetSeconds('als-finetune'))
   let submitting = $state(false)
   let error = $state('')
+  // The columns of the samples. request_body() puts the chosen gene IDs into var.index of the upload.
+  let geneKey = $state('')
+  let sampleKey = $state('')
+  let preflight = $state<PreFlightCheckResponse | null>(null)
+  let preflightError = $state('')
+  const firstSample = $derived(samples.find((s) => selectedSamples.includes(s.id)) ?? null)
+  const cpuClassifier = $derived(recipe === 'classifier-fit' && embeddingRunId !== null)
 
   const maxCap = $derived(config?.max_gpu_seconds_cap ?? 43200)
   const callableModels = $derived(models.filter((m) => m.callable))
@@ -105,8 +113,63 @@
       : [...selectedSamples, id]
   }
 
+  function hyperparams() {
+    return {
+      epochs,
+      steps_per_epoch: typeof stepsPerEpoch === 'number' ? stepsPerEpoch : null,
+      batch_size: batchSize,
+      grad_accum_steps: gradAccumSteps,
+      learning_rate: learningRate,
+      precision,
+      preempt_mode: preemptMode,
+      max_gpu_seconds: maxGpuSeconds,
+      embedding_run_id: recipe === 'classifier-fit' ? embeddingRunId : null,
+      label_key: recipe === 'classifier-fit' ? labelKey.trim() : null,
+      classifier_algo: recipe === 'classifier-fit' ? classifierAlgo : undefined,
+      gene_key: geneKey || null,
+      sample_key: sampleKey || null,
+    }
+  }
+
+  // The check of the form, 300 ms after the last edit. The CPU classifier fit reads a finished embedding run.
+  $effect(() => {
+    const ready = isAlsRecipe ? Boolean(datasetId) : selectedSamples.length > 0
+    if (!ready || cpuClassifier) {
+      preflight = null
+      return
+    }
+    const payload = {
+      recipe,
+      base_model: recipe === 'als-pretrain' ? null : baseModel || null,
+      dataset_id: isAlsRecipe ? datasetId : null,
+      sample_ids: isAlsRecipe ? [] : [...selectedSamples],
+      hyperparams: hyperparams(),
+    }
+    let cancelled = false
+    const timer = setTimeout(() => {
+      send<PreFlightCheckResponse>('POST', '/training/check', payload)
+        .then((res) => {
+          if (!cancelled) {
+            preflight = res
+            preflightError = ''
+          }
+        })
+        .catch((cause) => {
+          if (!cancelled) {
+            preflight = null
+            preflightError = cause instanceof Error ? cause.message : String(cause)
+          }
+        })
+    }, 300)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  })
+
   const canSubmit = $derived.by(() => {
     if (submitting || !name.trim() || !baseModel || blocked1B) return false
+    if (preflight !== null && !preflight.passed) return false
     if (maxGpuSeconds <= 0 || maxGpuSeconds > maxCap) return false
     if (isAlsRecipe) return Boolean(selectedDataset?.ready)
     if (recipe === 'fine-tune') return selectedSamples.length > 0
@@ -127,19 +190,7 @@
         sample_ids: isAlsRecipe ? [] : selectedSamples,
         promote_checkpoint: promoteCheckpoint,
         run_als_eval: isAlsRecipe && Boolean(selectedDataset?.has_manifest) && runAlsEval,
-        hyperparams: {
-          epochs,
-          steps_per_epoch: typeof stepsPerEpoch === 'number' ? stepsPerEpoch : null,
-          batch_size: batchSize,
-          grad_accum_steps: gradAccumSteps,
-          learning_rate: learningRate,
-          precision,
-          preempt_mode: preemptMode,
-          max_gpu_seconds: maxGpuSeconds,
-          embedding_run_id: recipe === 'classifier-fit' ? embeddingRunId : null,
-          label_key: recipe === 'classifier-fit' ? labelKey.trim() : null,
-          classifier_algo: recipe === 'classifier-fit' ? classifierAlgo : undefined,
-        },
+        hyperparams: hyperparams(),
       })
       onStarted(job)
     } catch (err) {
@@ -252,6 +303,22 @@
             </label>
           {/each}
         </div>
+        <div class="mt-3 grid gap-3 sm:grid-cols-2">
+          <label class="block text-sm">
+            <span class="font-medium">Gene IDs</span>
+            <select bind:value={geneKey} class="mt-1 w-full rounded-md border border-border px-3 py-1.5 text-sm">
+              <option value="">the column with Ensembl IDs</option>
+              {#each firstSample?.summary.var ?? [] as v (v.name)}<option value={v.name}>{v.name}</option>{/each}
+            </select>
+          </label>
+          <label class="block text-sm">
+            <span class="font-medium">Sample column</span>
+            <select bind:value={sampleKey} class="mt-1 w-full rounded-md border border-border px-3 py-1.5 text-sm">
+              <option value="">none: 1 tissue for each file</option>
+              {#each firstSample?.summary.obs ?? [] as col (col.name)}<option value={col.name}>{col.name}</option>{/each}
+            </select>
+          </label>
+        </div>
       </div>
     {:else}
       <div class="grid gap-4 sm:grid-cols-2">
@@ -351,6 +418,24 @@
         </label>
       </div>
     </div>
+  {/if}
+
+  {#if preflight}
+    <div class="card space-y-1 text-xs" data-testid="training-preflight">
+      <p class={preflight.passed ? 'font-semibold text-emerald-700' : 'font-semibold text-red-700'}>
+        {preflight.passed ? 'The checks of the inputs pass.' : 'A check of the inputs has an error: the job cannot start.'}
+      </p>
+      {#each preflight.checks as item, idx (idx)}
+        <p>
+          <span class={'font-medium ' + levelClass(item.level)}>{item.code}</span>
+          {#if item.sample}<span class="ml-1 text-muted-foreground">[{item.sample}]</span>{/if}
+          <span class="ml-1 text-muted-foreground">{item.message}</span>
+          {#if item.action === 'run_qc'}<span class="ml-1">Run Preprocess &amp; QC on the Samples page.</span>{/if}
+        </p>
+      {/each}
+    </div>
+  {:else if preflightError}
+    <p class="text-xs text-muted-foreground">The check of the inputs did not run: {preflightError}</p>
   {/if}
 
   <div class="flex justify-end gap-2">

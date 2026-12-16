@@ -36,7 +36,8 @@ def free_port() -> int:
 def write_fixture_h5ad(path: Path) -> None:
     rng = np.random.default_rng(11)
     cells, genes = 48, 8
-    x = np.log1p(rng.uniform(0.2, 4.0, size=(cells, genes))).astype(np.float32)
+    linear = rng.uniform(0.2, 4.0, size=(cells, genes))
+    x = np.log1p(linear / linear.sum(axis=1, keepdims=True) * 1e4).astype(np.float32)  # CP10K log1p
     # Lay cells out in a 6x8 grid so every cell has neighbours within radius 20 and lasso hits cells reliably
     gx, gy = np.meshgrid(np.linspace(10, 80, 8), np.linspace(10, 60, 6))
     coords = np.column_stack([gx.ravel(), gy.ravel()]).astype(np.float32)

@@ -118,7 +118,8 @@ class _FakeCluster:
 
 def _make_sample_bytes(n_cells: int = 60) -> bytes:
     rng = np.random.default_rng(42)
-    x = rng.exponential(1.0, size=(n_cells, 12)).astype(np.float32)
+    linear = rng.exponential(1.0, size=(n_cells, 12))
+    x = np.log1p(linear / linear.sum(axis=1, keepdims=True) * 1e4).astype(np.float32)  # CP10K log1p
     labels = [["immune", "stroma", "tumour"][i % 3] for i in range(n_cells)]
     adata = anndata.AnnData(
         X=x,
@@ -310,6 +311,7 @@ async def _run_t26(tmp_path: Path) -> None:
                     "model": alias,
                     "task": "classification",
                     "classifier_id": cid,
+                    "arguments": {"min_cells_per_sample": 1},
                     "input": {"coordinates_key": "spatial", "gene_key": "index", "normalize": False},
                 },
                 headers=H,

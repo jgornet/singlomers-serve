@@ -1,8 +1,59 @@
+// 1 finding of singlomers.data.sanity. A row stored before the sanity checks has `check` in place of `code`;
+// the backend copies it into `code`.
 export interface SampleCheck {
-  check: string
-  level: 'error' | 'warning'
+  code: string
+  check?: string
+  level: 'error' | 'warning' | 'info'
   message: string
-  action?: string
+  action?: string | null // 'run_qc': Preprocess & QC repairs it
+  metric?: Record<string, unknown>
+  sample?: string | null
+}
+
+export type ScaleState =
+  | 'log1p_cp10k'
+  | 'log1p_cp10k_subset'
+  | 'raw_counts'
+  | 'linear_normalized'
+  | 'unnormalized_log1p'
+  | 'wrong_log_base'
+  | 'cpm_log1p'
+  | 'double_log1p'
+  | 'log1p_other_target'
+  | 'empty'
+
+// The scales that a run reads with no Preprocess & QC.
+export const CP10K_SCALES: ScaleState[] = ['log1p_cp10k', 'log1p_cp10k_subset']
+
+export interface SampleStats {
+  mt_genes_detected?: number
+  mt_genes_source?: string | null
+  mt_fraction_median?: number | null
+  median_1nn_dist?: number | null
+  [key: string]: unknown
+}
+
+export interface PreprocessingReport {
+  input_cells: number
+  output_cells: number
+  dropped_by_reason: Record<string, number>
+  input_genes: number
+  output_genes: number
+  deduplicated_genes: number
+  matched_genes: number | null
+  detected_scale: string
+  metrics_source: string
+  normalization_applied: string
+  coord_scale_factors: Record<string, number>
+  skipped_thresholds: string[]
+  stripped_gene_id_versions: number
+}
+
+export interface PreFlightCheckResponse {
+  passed: boolean
+  mode: string
+  detected_scale: string
+  checks: SampleCheck[]
 }
 
 export interface ObsSummary {
@@ -27,6 +78,9 @@ export interface SampleSummary {
   gene_key: string | null
   preview: [number, number][]
   checks: SampleCheck[]
+  stats?: SampleStats
+  detected_scale?: ScaleState
+  raw_layers?: string[]
 }
 
 export interface XeniumConversion {
@@ -39,7 +93,7 @@ export interface XeniumConversion {
 export interface Sample {
   id: string
   name: string
-  source: 'h5ad' | 'xenium'
+  source: 'h5ad' | 'xenium' | 'preprocessed'
   conversion: XeniumConversion | null
   bytes: number
   cells: number
@@ -47,6 +101,8 @@ export interface Sample {
   summary: SampleSummary
   created_at: string
   runs: number
+  parent_sample_id?: string | null
+  preprocessing?: { preset?: string; target_model?: string | null; report?: PreprocessingReport; parent_name?: string } | null
 }
 
 export interface ModelInfo {
@@ -193,13 +249,14 @@ export interface TrainingJob {
   error: string | null
   created_at: string
   finished_at: string | null
+  sanity_report?: { passed: boolean; checks: SampleCheck[] } | null
 }
 
 export interface RunInput {
   coordinates_key: string
   gene_key: string
   sample_key: string | null
-  normalize: boolean
+  normalize?: boolean // only runs of before Preprocess & QC have it
 }
 
 export type RunTask = 'embedding' | 'simulation' | 'classification'
@@ -238,6 +295,7 @@ export interface Run {
   derive_seconds: number | null
   created_at: string
   finished_at: string | null
+  sanity_report?: { passed: boolean; checks: SampleCheck[] | null } | null
 }
 
 export interface ViewColumn {

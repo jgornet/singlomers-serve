@@ -1,10 +1,12 @@
 <script lang="ts">
   import { Play, Upload } from 'lucide-svelte'
-  import { getJson, uploadClassifierSkops } from '../lib/api'
+  import { getJson, send, uploadClassifierSkops } from '../lib/api'
+  import { levelClass, needsPreprocess, preprocessSource } from '../lib/checks'
   import { defaultRadius } from '../lib/models'
   import { bodyEstimate, END_STATES, runState, startRun } from '../lib/runs.svelte'
-  import type { AppConfig, ClassifierInfo, ModelInfo, Run, RunTask, Sample } from '../lib/types'
+  import type { AppConfig, ClassifierInfo, ModelInfo, PreFlightCheckResponse, Run, RunTask, Sample } from '../lib/types'
   import { cn, formatBytes, statePillClass } from '../lib/utils'
+  import PreprocessModal from './PreprocessModal.svelte'
 
   interface Props {
     config: AppConfig | null
@@ -28,7 +30,12 @@
   let coordinatesKey = $state('spatial')
   let geneKey = $state('index')
   let sampleKey = $state('')
-  let normalize = $state(false)
+  // Preprocess & QC replaces the normalize toggle of a run (open question 12). The check of the form blocks a
+  // run on a scale that is not CP10K log1p (open question 29).
+  let preflight = $state<PreFlightCheckResponse | null>(null)
+  let preflightError = $state('')
+  let preprocessing = $state<Sample | null>(null)
+  const hasBlockingError = $derived(preflight !== null && !preflight.passed)
 
   let radius = $state('20')
   let knn = $state('')
@@ -48,9 +55,6 @@
   const callableModels = $derived(models.filter((m) => m.callable))
   const selectedModel = $derived(models.find((m) => m.name === model) ?? null)
 
-  const hasRawWarning = $derived(
-    selectedSample ? selectedSample.summary.checks.some((c) => c.action === 'normalize') : false,
-  )
   const estimate = $derived(selectedSample ? bodyEstimate(selectedSample, config) : null)
   const runsAhead = $derived(
     model ? runState.runs.filter((r) => r.model === model && !END_STATES.includes(r.state)).length : 0,
@@ -65,7 +69,6 @@
     coordinatesKey = sample.summary.coordinates[0] ?? 'spatial'
     geneKey = sample.summary.gene_key ?? sample.summary.var[0]?.name ?? 'index'
     sampleKey = ''
-    normalize = sample.summary.checks.some((c) => c.action === 'normalize')
   }
 
   $effect(() => {
@@ -87,7 +90,6 @@
           coordinatesKey = prefillRun.input.coordinates_key
           geneKey = prefillRun.input.gene_key
           sampleKey = prefillRun.input.sample_key ?? ''
-          normalize = prefillRun.input.normalize
           radius = prefillRun.arguments.radius ?? '20'
           knn = prefillRun.arguments.knn ?? ''
           knnRadius = prefillRun.arguments.knn_radius ?? ''
@@ -120,6 +122,78 @@
     if (radius.trim() === radiusDefault || radius.trim() === '') radius = next
     radiusDefault = next
   })
+
+  function formArguments(): Record<string, unknown> {
+    const args: Record<string, unknown> = {}
+    const rVal = parseOptionalFloat(radius)
+    if (rVal !== undefined) args.radius = rVal
+    const knnVal = parseOptionalInt(knn)
+    if (knnVal !== undefined) args.knn = knnVal
+    const krVal = parseOptionalInt(knnRadius)
+    if (krVal !== undefined) args.knn_radius = krVal
+    const mcVal = parseOptionalInt(minCellsPerSample)
+    if (mcVal !== undefined) args.min_cells_per_sample = mcVal
+    const nhVal = parseOptionalInt(numHops)
+    if (nhVal !== undefined) args.num_hops = nhVal
+    const cbVal = parseOptionalInt(cellsPerBatch)
+    if (cbVal !== undefined) args.cells_per_batch = cbVal
+    if (task === 'embedding') args.with_centre_cells = withCentreCells
+    return args
+  }
+
+  // The check of the form, 300 ms after the last edit. It reads no part of X and wakes no model.
+  $effect(() => {
+    if (!selectedSample || !model) {
+      preflight = null
+      return
+    }
+    let payload: Record<string, unknown>
+    try {
+      payload = {
+        sample_id: selectedSample.id,
+        model,
+        task,
+        arguments: formArguments(),
+        input: { coordinates_key: coordinatesKey, gene_key: geneKey, sample_key: sampleKey || null },
+      }
+    } catch {
+      preflight = null
+      return
+    }
+    let cancelled = false
+    const timer = setTimeout(() => {
+      send<PreFlightCheckResponse>('POST', '/runs/check', payload)
+        .then((res) => {
+          if (!cancelled) {
+            preflight = res
+            preflightError = ''
+          }
+        })
+        .catch((cause) => {
+          if (!cancelled) {
+            preflight = null
+            preflightError = cause instanceof Error ? cause.message : String(cause)
+          }
+        })
+    }, 300)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  })
+
+  function openPreprocess() {
+    if (!selectedSample) return
+    const source = preprocessSource(selectedSample, samples)
+    if (source) preprocessing = source
+  }
+
+  function onDerived(sample: Sample) {
+    preprocessing = null
+    samples = [sample, ...samples.filter((s) => s.id !== sample.id)]
+    sampleId = sample.id
+    syncSampleDefaults(sample)
+  }
 
   function parseOptionalInt(text: string): number | undefined {
     const t = text.trim()
@@ -158,7 +232,7 @@
 
   async function submit(event: SubmitEvent) {
     event.preventDefault()
-    if (!selectedSample || !model || estimate?.form === 'none') return
+    if (!selectedSample || !model || estimate?.form === 'none' || hasBlockingError) return
     if (task === 'classification' && !classifierId) {
       error = 'Select or upload a .skops classifier first.'
       return
@@ -166,20 +240,7 @@
     error = ''
     submitting = true
     try {
-      const args: Record<string, unknown> = {}
-      const rVal = parseOptionalFloat(radius)
-      if (rVal !== undefined) args.radius = rVal
-      const knnVal = parseOptionalInt(knn)
-      if (knnVal !== undefined) args.knn = knnVal
-      const krVal = parseOptionalInt(knnRadius)
-      if (krVal !== undefined) args.knn_radius = krVal
-      const mcVal = parseOptionalInt(minCellsPerSample)
-      if (mcVal !== undefined) args.min_cells_per_sample = mcVal
-      const nhVal = parseOptionalInt(numHops)
-      if (nhVal !== undefined) args.num_hops = nhVal
-      const cbVal = parseOptionalInt(cellsPerBatch)
-      if (cbVal !== undefined) args.cells_per_batch = cbVal
-      if (task === 'embedding') args.with_centre_cells = withCentreCells
+      const args = formArguments()
 
       const created = await startRun({
         sample_id: selectedSample.id,
@@ -191,7 +252,6 @@
           coordinates_key: coordinatesKey,
           gene_key: geneKey,
           sample_key: sampleKey || null,
-          normalize,
         },
       })
       onStarted(created)
@@ -366,15 +426,11 @@
         </div>
       </div>
 
-      {#if hasRawWarning}
+      {#if selectedSample && needsPreprocess(selectedSample)}
         <div class="rounded-md border border-amber-200 border-l-4 border-l-amber-500 bg-amber-50 p-3 text-xs text-amber-950">
-          <p class="font-semibold">Normalization. The values of X are whole numbers, which are raw counts.</p>
-          <label class="mt-1.5 flex items-center gap-2">
-            <input type="checkbox" bind:checked={normalize} />
-            <span>
-              Normalize the counts: log1p of the counts of a cell, normalized to 10,000. The stored file does not change.
-            </span>
-          </label>
+          <p class="font-semibold">The scale of X is {selectedSample.summary.detected_scale ?? 'not CP10K log1p'}.</p>
+          <p class="mt-1">A run reads log1p of counts normalized to 10,000. Make a sample with Preprocess &amp; QC.</p>
+          <button type="button" class="btn mt-1.5 text-xs" onclick={openPreprocess}>Preprocess &amp; QC</button>
         </div>
       {/if}
     </div>
@@ -509,6 +565,27 @@
         </div>
       {/if}
 
+      {#if preflight}
+        <div class="space-y-1 rounded-md border border-border p-3 text-xs" data-testid="preflight">
+          <p class={cn('font-semibold', preflight.passed ? 'text-emerald-700' : 'text-red-700')}>
+            {preflight.passed ? 'The checks pass.' : 'A check has an error: the run cannot start.'}
+          </p>
+          {#each preflight.checks as item, idx (idx)}
+            <div class="flex items-start justify-between gap-2">
+              <span>
+                <span class={cn('font-medium', levelClass(item.level))}>{item.code}</span>
+                <span class="ml-1 text-muted-foreground">{item.message}</span>
+              </span>
+              {#if item.action === 'run_qc'}
+                <button type="button" class="btn shrink-0 text-xs" onclick={openPreprocess}>Preprocess &amp; QC</button>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {:else if preflightError}
+        <p class="text-xs text-muted-foreground">The check of the form did not run: {preflightError}</p>
+      {/if}
+
       {#if error}
         <div class="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800" role="alert">
           {error}
@@ -520,7 +597,7 @@
           <button
             type="submit"
             class="btn btn-accent"
-            disabled={submitting || !selectedSample || !model}
+            disabled={submitting || !selectedSample || !model || hasBlockingError}
           >
             <Play class="h-4 w-4" />
             {submitting ? 'Starting…' : 'Start the run'}
@@ -531,3 +608,13 @@
     </div>
   </div>
 </form>
+
+{#if preprocessing}
+  <PreprocessModal
+    parentSample={preprocessing}
+    {models}
+    initialModel={model || null}
+    onCreated={onDerived}
+    onClose={() => (preprocessing = null)}
+  />
+{/if}
