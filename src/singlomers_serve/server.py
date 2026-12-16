@@ -27,11 +27,12 @@ WARM_UP_ARGUMENTS = {"radius": 20.0, "min_cells_per_sample": 1}
 
 
 class TaskError(Exception):
-    """A request that the pipeline refused. The message goes to the client."""
+    """A request that the pipeline refused. The message goes to the client, with the failed checks when there are."""
 
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, checks: list[dict] | None = None):
         super().__init__(message)
         self.status = status
+        self.checks = checks
 
 
 @dataclass
@@ -146,10 +147,13 @@ class Server:
         gene_key = arguments.pop("gene_key", None)
         if gene_key is not None:
             arguments["gene_vocabulary"] = _gene_ids(adata, gene_key)
+        self._check_input(adata, arguments, gene_key)
         try:
-            output = self._call(task, adata, arguments, classifier=classifier, pipe=pipe)
+            # The input check ran above, and the output check runs below (consideration 27).
+            output = self._call(task, adata, {**arguments, "sanity_mode": "off"}, classifier=classifier, pipe=pipe)
         except (ValueError, KeyError, IndexError) as error:
             raise TaskError(422, str(error)) from error
+        self._check_output(task, output)
         if task == "embedding":
             return Result(tissue.write_npy(output), tissue.NPY, adata.n_obs)
         if task == "simulation":
@@ -157,9 +161,52 @@ class Server:
         body = {"labels": [str(label) for label in output["labels"]], "scores": output["scores"].tolist()}
         return Result(json.dumps(body).encode(), "application/json", adata.n_obs)
 
+    def _check_input(self, adata, arguments: dict, gene_key: str | None) -> None:
+        """Raise `TaskError(422)` with the failed checks for an input that the model cannot read."""
+        from dataclasses import asdict
+
+        from singlomers.data.sanity import check_inference_inputs, scan_h5ad_stats
+
+        stats = scan_h5ad_stats(
+            adata,
+            coordinates_key=arguments.get("coordinates_key", "spatial"),
+            sample_key=arguments.get("sample_key"),
+            gene_key=gene_key or "index",
+            discover_layers=False,
+            scale_rows=50_000,
+        )
+        report = check_inference_inputs(
+            stats,
+            # With no gene_key the genes are in the order of the model, and no ID is compared.
+            target_vocabulary=self.model.config.gene_vocabulary if gene_key is not None else None,
+            min_cells_per_sample=arguments.get("min_cells_per_sample", 100),
+            radius=None if arguments.get("knn") or arguments.get("knn_radius") else arguments.get("radius", 20.0),
+        )
+        errors = [asdict(item) for item in report.checks if item.level == "error"]
+        if errors:
+            raise TaskError(422, "; ".join(item["message"] for item in errors), checks=errors)
+
+    @staticmethod
+    def _check_output(task: str, output) -> None:
+        """Raise `TaskError(500)` for an output that is not finite: a fault of the server, not of the input."""
+        from dataclasses import asdict
+
+        from singlomers.data.sanity import check_inference_outputs
+
+        values = output if task == "embedding" else output.X if task == "simulation" else None
+        if values is None:
+            return
+        bad = [asdict(item) for item in check_inference_outputs(task, values) if item.level == "error"]
+        if bad:
+            raise TaskError(500, "; ".join(item["message"] for item in bad), checks=bad)
+
     def _call(self, task: str, adata, arguments: dict, *, classifier=None, pipe=None):
         active_pipe = pipe or self.pipelines[task]
-        extra = {"classifier": classifier if classifier is not None else self.classifier} if task == "classification" else {}
+        extra = (
+            {"classifier": classifier if classifier is not None else self.classifier}
+            if task == "classification"
+            else {}
+        )
         try:
             # 0 workers: a DataLoader worker is a process, and a dump during a request would copy it.
             return active_pipe(adata, num_workers=0, **arguments, **extra)

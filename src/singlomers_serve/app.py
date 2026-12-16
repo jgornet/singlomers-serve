@@ -28,6 +28,11 @@ def create_app(server: Server, s3: S3Settings | None = None) -> FastAPI:
     def models():
         return {"object": "list", "data": [{"id": server.model_id, "object": "model", "owned_by": "singlomers"}]}
 
+    @app.get("/v1/vocabulary")
+    def vocabulary():
+        """The gene vocabulary of the model, so a client can check its genes before a run."""
+        return {"model": server.model_id, "gene_vocabulary": server.model.config.gene_vocabulary or []}
+
     @app.get("/live")
     def live():
         return {"status": "ok"}
@@ -56,7 +61,7 @@ def create_app(server: Server, s3: S3Settings | None = None) -> FastAPI:
             async with lock:
                 result = await run_in_threadpool(timed, server.metrics, task, function)
         except TaskError as error:
-            return _error(error.status, str(error))
+            return _error(error.status, str(error), error.checks)
         finally:
             with server.metrics.lock:
                 server.metrics.in_flight -= 1
@@ -72,5 +77,6 @@ def _json(data: bytes):
         raise TaskError(400, f"the body is not JSON: {error}") from error
 
 
-def _error(status: int, message: str) -> JSONResponse:
-    return JSONResponse({"error": message}, status_code=status)
+def _error(status: int, message: str, checks: list[dict] | None = None) -> JSONResponse:
+    body = {"error": message, "checks": checks} if checks else {"error": message}
+    return JSONResponse(body, status_code=status)

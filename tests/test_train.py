@@ -75,6 +75,11 @@ def _make_tiny_model_and_adata(tmp_path: Path, *, num_genes: int = 64, raw_count
     x = rng.exponential(scale=1.5, size=(n_cells, num_genes)).astype(np.float32)
     if raw_counts:
         x = np.round(np.expm1(x) * 3.0).astype(np.float32)
+    else:  # sparse CP10K log1p: the scale and the zeros that the training checks of singlomers need
+        x[rng.random(x.shape) < 0.4] = 0.0
+        x[:, 0] = np.maximum(x[:, 0], 0.5)  # no empty cell
+        linear = np.expm1(x.astype(np.float64))
+        x = np.log1p(linear / linear.sum(axis=1, keepdims=True) * 1e4).astype(np.float32)
     coords = rng.uniform(0, 100, size=(n_cells, 2)).astype(np.float32)
     if raw_counts:
         coords *= 10.0  # Visium pixel-scale coordinates

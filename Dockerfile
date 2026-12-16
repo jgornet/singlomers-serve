@@ -5,7 +5,8 @@
 #     --build-arg MODEL_REPO=jamesgornet/cifm-v1-100m-data-v1-23m \
 #     --build-arg MODEL_REVISION=a6409b6d9aa14e534d417a51ef983d9063fa5d1d \
 #     -t cr.jamesgornet.com/singlomers/singlomers-serve:cifm-v1-100m-data-v1-23m-<commit> .
-# Neither the key nor the token is in a layer of the image.
+# Neither the key nor the token is in a layer of the image. `uv lock --check` must pass before a build: the build
+# reads uv.lock, not pyproject.toml.
 
 FROM ubuntu:24.04 AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -19,12 +20,15 @@ RUN mkdir -p -m 0700 /root/.ssh && ssh-keyscan github.com >> /root/.ssh/known_ho
 WORKDIR /src
 COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
+# examples/ comes from the commit of singlomers that uv.lock pins, so the library and the scripts are 1 commit.
 RUN --mount=type=ssh --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-editable --python 3.12 && \
-    git clone --depth 1 https://github.com/jgornet/singlomers.git /opt/singlomers-src || \
-    git clone --depth 1 git@github.com:jgornet/singlomers.git /opt/singlomers-src && \
-    mkdir -p /opt/singlomers/examples && cp -a /opt/singlomers-src/examples/. /opt/singlomers/examples/ && \
-    rm -rf /opt/singlomers-src
+    ref="$(sed -n 's|.*jgornet/singlomers\.git?rev=[^#]*#\([0-9a-f]\{40\}\)".*|\1|p' uv.lock | head -n 1)" && \
+    test -n "$ref" && \
+    git init -q /opt/singlomers-src && cd /opt/singlomers-src && \
+    git fetch -q --depth 1 git@github.com:jgornet/singlomers.git "$ref" && git checkout -q FETCH_HEAD && \
+    mkdir -p /opt/singlomers/examples && cp -a examples/. /opt/singlomers/examples/ && \
+    cd /src && rm -rf /opt/singlomers-src
 
 FROM build AS weights
 ARG MODEL_REPO
