@@ -22,6 +22,8 @@ export GPU_POOL="${GPU_POOL:-a2-ultra-pool}"
 export GPU_ZONE="${GPU_ZONE:-$ZONE}"
 # true: the GPU node is a Spot VM (about 35% of the on-demand price; Google can reclaim it).
 export GPU_SPOT="${GPU_SPOT:-false}"
+# The most nodes the autoscaler adds to the GPU pool; it grows from and shrinks to 0 nodes.
+export GPU_MAX_NODES="${GPU_MAX_NODES:-1}"
 export MACHINE_TYPE="${MACHINE_TYPE:-a2-ultragpu-1g}"
 export ACCELERATOR="${ACCELERATOR:-nvidia-a100-80gb}"
 # The regional quota of the GPU and the list price per hour of the whole deploy with the GPU node up.
@@ -82,6 +84,9 @@ export SPOKE_TAG="${SPOKE_TAG:-}"
 export SWITCHYARD_TAG="${SWITCHYARD_TAG:-}"
 # The tag of the alpha build of cedana/cedana-helper-test. Only gke.sh cedana needs it.
 export CEDANA_HELPER_TAG="${CEDANA_HELPER_TAG:-}"
+# The commit tag of cedana/cedana-controller-test with the node-join ready sync and the GPU or TPU
+# gate (scale-to-zero.org step 37). Only gke.sh cedana needs it.
+export CEDANA_CONTROLLER_TAG="${CEDANA_CONTROLLER_TAG:-}"
 # The CSX image with the COS paths of cedana/csx feat/singlomer-tpu (step 8b of singlomer-tpu-gke.org):
 # cedana/cedana-csx-test, the only repository of the csx workflows. gke.sh cedana pins it by
 # CSX_IMAGE_DIGEST; the chart ignores the tag when the digest is set.

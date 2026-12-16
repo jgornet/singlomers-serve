@@ -8,21 +8,22 @@
 # Run the subcommands in this order (see deploy/gke/README.md):
 #   preflight  tools, login, project, GPU quota, charts, cost estimate
 #   probe      prints the first zone of REGION with GPU capacity (cluster runs it for GPU_ZONE=auto)
-#   cluster    APIs, GKE cluster, system pool, maintenance exclusion, GPU pool
+#   cluster    APIs, GKE cluster, system pool, maintenance exclusion, GPU pool (autoscaling from 0)
 #   filestore  1 TiB BASIC_HDD Filestore instance; prints IP:/share
-#   gpu        node-prep, GPU Operator; waits for 1 allocatable GPU
-#   check      node contract rows; PASS or FAIL per row
+#   gpu        node shell, GPU Operator; waits for 1 allocatable GPU
 #   image      Artifact Registry repository, image copy by digest
-#   cedana     cedana-token-factory then cedana-helm; waits for cedana-helper on the nodes that exist
+#   cedana     cedana-token-factory then cedana-helm with the scale-to-zero overlays; CSX mounts
+#              Filestore; waits for cedana-helper on the nodes that exist
+#   check      node contract rows; PASS or FAIL per row
 #   gateway    static IP, managed certificate, Gateway; waits for HTTPS /health
 #   store      Wasabi bucket and the singlomers-s3 Secret
 #   verify     [--uri] mint-model.sh over https://$GATEWAY_HOST
 #   tpu-probe  prints the first zone of REGION with capacity for TPU_MACHINE_TYPE
-#   tpu        TPU pool on COS, 0 nodes, autoscaling to 1, Spot when TPU_SPOT=true; node-prep
+#   tpu        TPU pool on COS, 0 nodes, autoscaling to 1, Spot when TPU_SPOT=true; node shell
 #   image-tpu  the TPU image (and SPOKE_SRC_IMAGE when set) copied by digest
 #   image-plugins  the alpha plugins image with the tpu files, built on hal, copied by digest
 #   check-tpu  TPU node contract rows; PASS or FAIL per row
-#   tpu-up     TPU pool to 1 node, waits for cedana.ai/ready (the planner does not grow an empty pool)
+#   tpu-up     TPU pool to 1 node, waits for cedana.ai/ready (a request also grows it: --grow-pools)
 #   verify-tpu [--uri] tpu-up, then mint-model.sh on the TPU Model over https://$GATEWAY_HOST
 #   park       GPU pool and TPU pool to 0 nodes; keeps cluster, Gateway and Filestore
 #   down       deletes every billed Google Cloud resource of this deploy
@@ -131,9 +132,33 @@ cmd_cluster() {
       --machine-type "$MACHINE_TYPE" --node-locations "$GPU_ZONE" \
       --accelerator "type=${ACCELERATOR},count=1,gpu-driver-version=disabled" \
       --image-type UBUNTU_CONTAINERD \
-      --node-labels gke-no-default-nvidia-gpu-device-plugin=true \
-      --disk-type pd-ssd --disk-size 200 --num-nodes 1
+      --node-labels "$GPU_POOL_LABELS" \
+      --disk-type pd-ssd --disk-size 200 \
+      --num-nodes 1 --enable-autoscaling --min-nodes 0 --max-nodes "$GPU_MAX_NODES"
+  else
+    pool_contract "$GPU_POOL" "$GPU_POOL_LABELS" --min-nodes 0 --max-nodes "$GPU_MAX_NODES"
   fi
+}
+
+# The labels of the pool contract: the autoscaler reads cedana.ai/ready=true while the pool has 0 nodes,
+# and the controller removes it from a new node until Cedana is ready there.
+GPU_POOL_LABELS="gke-no-default-nvidia-gpu-device-plugin=true,cedana.ai/ready=true"
+TPU_POOL_LABELS="cedana.ai/ready=true"
+
+# Brings an existing pool $1 to the pool contract: the labels $2, then autoscaling with the flags
+# after $2. --node-labels replaces the labels the user set on the pool, so $2 holds all of them.
+pool_contract() {
+  local pool="$1" labels="$2" have
+  shift 2
+  have="$(gcloud container node-pools describe "$pool" --project "$PROJECT" --cluster "$CLUSTER" --location "$ZONE" \
+    --format=json | jq -r '.config.labels // {} | to_entries | map("\(.key)=\(.value)") | sort | join(",")')"
+  if [[ "$have" != "$(tr ',' '\n' <<<"$labels" | sort | paste -sd,)" ]]; then
+    log "pool $pool: labels $labels (were ${have:-none})"
+    gcloud container node-pools update "$pool" --project "$PROJECT" --cluster "$CLUSTER" --location "$ZONE" \
+      --node-labels "$labels"
+  fi
+  gcloud container node-pools update "$pool" --project "$PROJECT" --cluster "$CLUSTER" --location "$ZONE" \
+    --enable-autoscaling "$@"
 }
 
 # Prints the first zone of REGION that has capacity for 1 MACHINE_TYPE now (Spot when GPU_SPOT=true).
@@ -205,19 +230,22 @@ cmd_filestore() {
   filestore_ip
 }
 
-# Applies node-prep with the Filestore export and waits for its pods on the nodes that exist.
-apply_node_prep() {
-  local fs_ip
-  fs_ip="$(filestore_ip)"
-  sed -e "s|__FILESTORE_EXPORT__|${fs_ip}:/${FILESTORE_SHARE}|g" \
-      -e "s|__CSX_MOUNT_PATH__|$CSX_MOUNT_PATH|g" "$DIR/node-prep.yaml" | kubectl apply -f -
-  kubectl -n kube-system rollout status ds/singlomers-node-prep --timeout=300s
+# Applies the node shell of gke.sh check and check-tpu, and waits for its pods on the nodes that exist.
+apply_node_shell() {
+  kubectl apply -f "$DIR/node-shell.yaml"
+  kubectl -n kube-system rollout status ds/singlomers-node-shell --timeout=300s
+}
+
+# The pod of the node shell on node $1, or nothing.
+node_shell_pod() {
+  kubectl -n kube-system get pod -l app=singlomers-node-shell --field-selector "spec.nodeName=$1" -o json \
+    | jq -r '.items[0].metadata.name // empty'
 }
 
 cmd_gpu() {
   kubectl create namespace gpu-operator --dry-run=client -o yaml | kubectl apply -f -
   kubectl apply -f "$DIR/gpu-operator-quota.yaml"
-  apply_node_prep
+  apply_node_shell
   helm repo add nvidia https://helm.ngc.nvidia.com/nvidia --force-update
   helm upgrade -i gpu-operator nvidia/gpu-operator -n gpu-operator --version v26.7.3 --wait \
     --timeout 15m -f "$DIR/gpu-operator-values.yaml"
@@ -255,10 +283,12 @@ cmd_tpu() {
       --machine-type "$TPU_MACHINE_TYPE" \
       --image-type COS_CONTAINERD \
       "${spot[@]}" \
+      --node-labels "$TPU_POOL_LABELS" \
       --num-nodes 0 --enable-autoscaling --total-min-nodes 0 --total-max-nodes 1 --location-policy ANY \
       --disk-type pd-balanced --disk-size 100
   fi
-  apply_node_prep
+  pool_contract "$TPU_POOL" "$TPU_POOL_LABELS" --total-min-nodes 0 --total-max-nodes 1 --location-policy ANY
+  apply_node_shell
 }
 
 # Checks the node contract rows that a shell on the GPU node can see (rows 1-4, 8-11).
@@ -272,9 +302,8 @@ cmd_check() {
   else
     echo "FAIL row11 no nvidia.com/gpu:NoSchedule taint on $node"; fail=1
   fi
-  pod="$(kubectl -n kube-system get pod -l app=singlomers-node-prep --field-selector "spec.nodeName=$node" \
-    -o jsonpath='{.items[0].metadata.name}')"
-  [[ -n "$pod" ]] || die "no singlomers-node-prep pod on $node (run gke.sh gpu)"
+  pod="$(node_shell_pod "$node")"
+  [[ -n "$pod" ]] || die "no singlomers-node-shell pod on $node (run gke.sh gpu)"
   # shellcheck disable=SC2016 # expanded on the node, not here
   kubectl -n kube-system exec "$pod" -- nsenter -t 1 -m -u -i -n -- env CSX="$CSX_MOUNT_PATH" bash -c '
     fail=0
@@ -315,7 +344,7 @@ cmd_check_tpu() {
   else
     echo "FAIL row5 no allocatable google.com/tpu on $node"; fail=1
   fi
-  for ns_sel in kube-system:app=singlomers-node-prep \
+  for ns_sel in kube-system:app=singlomers-node-shell \
       cedana-system:app.kubernetes.io/component=helper cedana-system:app.kubernetes.io/component=csx; do
     ns="${ns_sel%%:*}" sel="${ns_sel#*:}"
     phase="$(kubectl -n "$ns" get pod -l "$sel" --field-selector "spec.nodeName=$node" -o json \
@@ -335,13 +364,12 @@ cmd_check_tpu() {
 # Checks the rows of the TPU node contract that a shell on the host of node $1 sees: rows 2-5, 8 and 10.
 # Prints PASS or FAIL per row. Returns 1 when a row fails, or when the exec fails or passes 300 s.
 # Row 4 asks for a registered rpc.statd (RPC program 100024), not for the systemd unit: on GKE the
-# filestore-node pod of the Filestore CSI driver runs rpc.statd, and node-prep starts the unit only
-# when no rpc.statd is there.
+# filestore-node pod of the Filestore CSI driver runs rpc.statd, and the nfs-mount init container of
+# cedana-csx starts the unit only when no rpc.statd is there.
 check_tpu_host() {
   local node="$1" pod
-  pod="$(kubectl -n kube-system get pod -l app=singlomers-node-prep --field-selector "spec.nodeName=$node" -o json \
-    | jq -r '.items[0].metadata.name // empty')"
-  [[ -n "$pod" ]] || die "no singlomers-node-prep pod on $node (run gke.sh tpu)"
+  pod="$(node_shell_pod "$node")"
+  [[ -n "$pod" ]] || die "no singlomers-node-shell pod on $node (run gke.sh tpu)"
   # shellcheck disable=SC2016 # expanded on the node, not here
   timeout 300 kubectl -n kube-system exec "$pod" -- nsenter -t 1 -m -u -i -n -- \
       env CSX="$CSX_MOUNT_PATH" CEDANA_HOME=/home/kubernetes/bin/cedana bash -c '
@@ -386,6 +414,7 @@ cmd_cedana() {
   fi
   [[ -n "$SWITCHYARD_TAG" ]] || die "set SWITCHYARD_TAG to the cedana-switchyard-test commit tag"
   [[ -n "$CEDANA_HELPER_TAG" ]] || die "set CEDANA_HELPER_TAG to the tag of the alpha cedana/cedana-helper-test"
+  [[ -n "$CEDANA_CONTROLLER_TAG" ]] || die "set CEDANA_CONTROLLER_TAG to the commit tag of cedana/cedana-controller-test"
   [[ "$CSX_IMAGE_DIGEST" == sha256:* ]] || die "set CSX_IMAGE_DIGEST to the digest of cedana/cedana-csx-test with the COS paths"
   [[ "$PLUGINS_DIGEST" == sha256:* ]] || die "set PLUGINS_DIGEST to the digest that gke.sh image-plugins prints"
   local cid hub_args=()
@@ -404,12 +433,29 @@ cmd_cedana() {
   kubectl create namespace cedana-inference --dry-run=client -o yaml | kubectl apply -f -
   # Without Dynamo the spoke still watches DynamoGraphDeployment and exits when the CRD is absent.
   kubectl get crd dynamographdeployments.nvidia.com >/dev/null 2>&1 || kubectl apply -f "$DIR/dynamo-dgd-crd.yaml"
+  # 1 prepull DaemonSet for each pool. --set of 1 item of a list replaces the whole list, so the
+  # pools go in a file. The TPU pool gets one only when TPU_IMAGE_DIGEST is set.
+  local prepull="$WORKDIR/prepull-values.yaml" tpu_images="[]"
+  [[ -n "$TPU_IMAGE_DIGEST" ]] && tpu_images="[$TPU_AR_IMAGE]"
+  cat >"$prepull" <<PREPULL
+enginePrepull:
+  pools:
+    - name: gpu
+      images: [$AR_IMAGE]
+      nodeSelector: {cloud.google.com/gke-accelerator: $ACCELERATOR}
+      tolerations: [{key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}]
+    - name: tpu
+      images: $tpu_images
+      nodeSelector: {cloud.google.com/gke-tpu-accelerator: $TPU_ACCELERATOR}
+      tolerations: [{key: google.com/tpu, operator: Exists, effect: NoSchedule}]
+PREPULL
   helm upgrade -i cedana-token-factory "$CHARTS/cedana-token-factory" \
-    -n cedana-token-factory --create-namespace -f "$DIR/values-token-factory-gke.yaml" \
+    -n cedana-token-factory --create-namespace \
+    -f "$CHARTS/cedana-token-factory/values-scale-to-zero.yaml" -f "$DIR/values-token-factory-gke.yaml" \
+    -f "$prepull" \
     --set clusterId="$cid" --set agentToken="$CEDANA_AUTH_TOKEN" --set url="$CEDANA_URL" \
     "${spoke_args[@]}" --set switchyard.image.tag="$SWITCHYARD_TAG" \
-    --set spoke.singlomers.image="$AR_IMAGE" --set "enginePrepull.images={$AR_IMAGE}" \
-    --set "enginePrepull.nodeSelector.cloud\.google\.com/gke-accelerator=$ACCELERATOR" \
+    --set spoke.singlomers.image="$AR_IMAGE" \
     --set switchyard.publicURL="https://$GATEWAY_HOST" \
     "${hub_args[@]}"
   kubectl -n cedana-token-factory rollout status deploy/tokenfactory --timeout=300s
@@ -421,11 +467,15 @@ cmd_cedana() {
   kubectl -n cedana-system create secret docker-registry cedana-registry-gke --docker-server=registry.cedana.ai \
     --docker-username="$reg_user" --docker-password="$CEDANA_AUTH_TOKEN" --dry-run=client -o yaml \
     | kubectl apply -f - >/dev/null
+  # The overlay of the pool contract first, so the builds of values-cedana-gke.yaml replace its pins.
+  local fs_ip
+  fs_ip="$(filestore_ip)"
   local cedana_args=(-n cedana-system -f "$CHARTS/cedana-helm/values-token-factory.yaml" \
-    -f "$DIR/values-cedana-gke.yaml" \
+    -f "$CHARTS/cedana-helm/values-token-factory-scale-to-zero.yaml" -f "$DIR/values-cedana-gke.yaml" \
     --set config.clusterId="$cid" --set config.authToken="$CEDANA_AUTH_TOKEN" --set config.url="$CEDANA_URL" \
+    --set csx.nfsServer="${fs_ip}:/${FILESTORE_SHARE}" \
     --set csx.nfsPath="$CSX_MOUNT_PATH" --set csx.image.tag="$CSX_IMAGE_TAG" --set csx.image.digest="$CSX_IMAGE_DIGEST" \
-    --set daemonHelper.image.tag="$CEDANA_HELPER_TAG" \
+    --set daemonHelper.image.tag="$CEDANA_HELPER_TAG" --set controllerManager.manager.image.tag="$CEDANA_CONTROLLER_TAG" \
     --set config.pluginsImage.repository="${PLUGINS_AR_IMAGE%@*}" --set config.pluginsImage.digest="$PLUGINS_DIGEST")
   # Each image of the render comes from registry.cedana.ai or from Artifact Registry, and the plugins image is there.
   local render="$WORKDIR/cedana-render.yaml" bad
@@ -435,6 +485,11 @@ cmd_cedana() {
   [[ -z "$bad" ]] || die "cedana-helm renders images outside registry.cedana.ai and Artifact Registry: $bad"
   grep -F "image: $PLUGINS_AR_IMAGE" "$render" >/dev/null || die "the render has no plugins image $PLUGINS_AR_IMAGE"
   helm upgrade -i cedana "$CHARTS/cedana-helm" --create-namespace "${cedana_args[@]}"
+  # Before the pool contract, node-prep mounted Filestore on every node and the system node had
+  # cedana.ai/ready. The mounts stay, and the csx init container finds them mounted.
+  kubectl -n kube-system delete ds singlomers-node-prep --ignore-not-found
+  kubectl label nodes -l '!cloud.google.com/gke-accelerator,!cloud.google.com/gke-tpu-accelerator,cedana.ai/ready=true' \
+    cedana.ai/ready-
   kubectl -n cedana-system rollout status ds/cedana-helper --timeout=600s \
     || die "timed out after 600 s waiting for the cedana-helper DaemonSet on the nodes that exist"
   log "cedana-helper is ready on every node that exists"
@@ -693,8 +748,8 @@ verify_manifest() {
 cmd_verify() { verify_manifest singlomers-gke.yaml "$@"; }
 
 # Resizes the TPU pool to 1 node when it has none, and waits up to TPU_UP_TIMEOUT seconds (900)
-# for the node to have cedana.ai/ready=true. The planner denies a Model with no free node and does
-# not make the autoscaler add one (open question 56), so a wake from 0 TPU nodes needs this first.
+# for the node to have cedana.ai/ready=true. With --grow-pools a request wakes a Model at 0 TPU nodes
+# itself (scale-to-zero.org); this adds the node ahead of the request, so the wake skips the boot.
 cmd_tpu_up() {
   local start=$SECONDS deadline=$((SECONDS + ${TPU_UP_TIMEOUT:-900})) node_json
   if [[ -z "$(tpu_node_json)" ]]; then
