@@ -18,7 +18,13 @@ REGION="${REGION:-us-central1}"
 AR_REPO="${AR_REPO:-singlomers}"
 NAMESPACE="${NAMESPACE:-singlomers-web}"
 WEB_HOST="${WEB_HOST:-${GATEWAY_HOST:-singlomers.com}}"
-OAUTH_ENV_FILE="${OAUTH_ENV_FILE:-$HOME/.cache/singlomer-gke/oauth.env}"
+if [[ -z "${OAUTH_ENV_FILE:-}" ]]; then
+  if [[ -r "$HOME/.cache/singlomer-gke/oauth.env" ]]; then
+    OAUTH_ENV_FILE="$HOME/.cache/singlomer-gke/oauth.env"
+  else
+    OAUTH_ENV_FILE="$ROOT/.env"
+  fi
+fi
 ADMIN_EMAILS="${ADMIN_EMAILS:-}"
 ADMIN_GITHUB_LOGINS="${ADMIN_GITHUB_LOGINS:-jgornet}"
 S3_BUCKET="${S3_BUCKET:-singlomers-gke}"
@@ -144,6 +150,12 @@ cmd_lifecycle() {
 
 cmd_deploy() {
   require_project
+  if [[ -r "$OAUTH_ENV_FILE" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    . "$OAUTH_ENV_FILE"
+    set +a
+  fi
   local host="$WEB_HOST"
   local extra_args=(
     --set image.repository="$IMAGE_REPO"
