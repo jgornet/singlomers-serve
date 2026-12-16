@@ -21,6 +21,7 @@ import numpy as np
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from singlomers.data.vocabularies import resolve_known_vocabulary
 from starlette.background import BackgroundTask
 
 from singlomers_web.client import EndpointClient, RunFailed
@@ -29,10 +30,12 @@ from singlomers_web.runs import ARGUMENTS, TASK_ARGUMENTS, RunQueue, input_optio
 from singlomers_web.samples import (
     ARCHIVE_TYPES,
     BadSample,
+    DataFull,
     TooLarge,
     add_h5ad,
     format_sample,
     invalidate_used_bytes,
+    preprocess_sample,
     receive,
     sample_column,
     used_bytes,
@@ -161,10 +164,12 @@ async def put_sample(request: Request, name: str, min_counts: int = 20):
     except TooLarge as error:
         return fail(413, str(error))
     try:
-        if kind == "application/x-hdf5":
-            row = await asyncio.to_thread(add_h5ad, settings, store, path, sha, name)
-        else:
-            row = await asyncio.to_thread(add_xenium, settings, store, path, sha, name, min_counts)
+        # The column store reads all of X: 1 whole-matrix operation at a time (open question 47).
+        async with state.matrix_lock:
+            if kind == "application/x-hdf5":
+                row = await asyncio.to_thread(add_h5ad, settings, store, path, sha, name)
+            else:
+                row = await asyncio.to_thread(add_xenium, settings, store, path, sha, name, min_counts)
     except BadSample as error:
         return fail(400, str(error))
     except TooLarge as error:
@@ -232,7 +237,11 @@ async def delete_sample(request: Request, sample_id: str):
     )
     if active is not None:
         return fail(409, f"sample {sample_id!r} has an active run ({active['id']})")
+    if sample_id in request.app.state.preprocessing:
+        return fail(409, f"sample {sample_id!r} is the input of a preprocess call")
     runs = store.all("SELECT id FROM runs WHERE sample_id = ?", sample_id)
+    # The derived samples stay, with their provenance; they lose only the link (open question 23).
+    store.run("UPDATE samples SET parent_sample_id = NULL WHERE parent_sample_id = ?", sample_id)
     store.run("DELETE FROM runs WHERE sample_id = ?", sample_id)
     store.run("DELETE FROM samples WHERE id = ?", sample_id)
     for run in runs:
@@ -240,6 +249,38 @@ async def delete_sample(request: Request, sample_id: str):
     shutil.rmtree(settings.data_dir / "samples" / sample_id, ignore_errors=True)
     invalidate_used_bytes(settings.data_dir)
     return {"deleted": sample_id}
+
+
+@api_router.post("/samples/{sample_id}/preprocess")
+async def post_preprocess_sample(request: Request, sample_id: str):
+    """Preprocess & QC of a raw sample: a dry run gives the report, a run stores a 1-hop derived sample."""
+    state = request.app.state
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise ValueError("the body is a JSON object")
+        target_model = payload.get("target_model") or None
+        target_vocab = resolve_known_vocabulary(target_model) if target_model else None
+    except ValueError as error:
+        return fail(400, f"bad preprocess request: {error}")
+    if target_model is not None and target_vocab is None:
+        return fail(400, f"the gene vocabulary of {target_model!r} is not known; select a base model or no model")
+    async with state.matrix_lock:  # 1 whole-matrix operation at a time (open question 33, open question 47)
+        row = state.store.one("SELECT * FROM samples WHERE id = ?", sample_id)
+        if row is None:
+            return fail(404, f"unknown sample {sample_id!r}")
+        state.preprocessing.add(sample_id)
+        try:
+            result = await asyncio.to_thread(preprocess_sample, state.settings, state.store, row, payload, target_vocab)
+        except (BadSample, ValueError, KeyError, TypeError) as error:
+            return fail(400, str(error))
+        except TooLarge as error:
+            return fail(413, str(error))
+        except DataFull as error:
+            return fail(507, str(error))
+        finally:
+            state.preprocessing.discard(sample_id)
+    return result
 
 
 @api_router.post("/runs")
@@ -759,6 +800,8 @@ def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = 
             shutil.rmtree(item) if item.is_dir() else item.unlink()
         app.state.settings = settings
         app.state.store = Store(data / "web.db")
+        app.state.matrix_lock = asyncio.Lock()  # Preprocess & QC, its dry run, and the storing of an upload
+        app.state.preprocessing = set()  # the samples that a preprocess call reads
         app.state.http = httpx.AsyncClient(transport=transport, follow_redirects=False)
         app.state.client = EndpointClient(settings, app.state.http)
         app.state.queue = RunQueue(settings, app.state.store, app.state.client)

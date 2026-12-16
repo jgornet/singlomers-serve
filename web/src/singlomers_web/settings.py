@@ -40,6 +40,9 @@ class Settings:
     max_upload_bytes: int = 4 * 2**30
     max_uri_bytes: int = 8 * 2**30
     max_data_bytes: int = 50 * 2**30
+    # The most stored values of the matrix of 1 Preprocess & QC call. A call at 240,000,000 values had a peak of
+    # 8,001 MB; the chart sets the pod limit to 16 GiB with it (designs/qc-and-normalization.org).
+    max_preprocess_nnz: int = 240_000_000
     insecure_key: bool = False
     training_s3_prefix: str = "training"
     datasets_s3_prefix: str = "datasets"

@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import dataclasses
 import hashlib
 import json
 import math
 import os
 import secrets
 import shutil
+import sqlite3
 import time
+import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,6 +24,14 @@ import numpy as np
 import pandas as pd
 import scipy.sparse
 from scipy.sparse import csr_matrix
+from singlomers.data.preprocessing import (
+    QC_PRESETS,
+    NormalizationConfig,
+    QCConfig,
+    estimate_preprocess_impact,
+    preprocess_adata,
+    read_h5ad_slots,
+)
 from singlomers.data.sanity import check_common_inputs, public_stats, scan_h5ad_stats
 
 from singlomers_web.settings import Settings
@@ -35,6 +47,10 @@ class TooLarge(Exception):
 
 
 class BadSample(Exception):
+    pass
+
+
+class DataFull(Exception):
     pass
 
 
@@ -230,37 +246,57 @@ def store_sample_file(
     name: str,
     source: str,
     conversion: dict | None = None,
+    *,
+    parent_sample_id: str | None = None,
+    preprocessing: dict | None = None,
 ) -> dict:
-    """Validate, move `temp_h5ad` into `samples/<id>/sample.h5ad`, build CSC columns, and insert the row."""
+    """Validate `temp_h5ad`, build the sample in a temporary directory, rename it into place, and insert the row.
+
+    The id is the hash of the content, so 2 requests with 1 content build the same directory. The request that loses
+    the rename removes only its own temporary directory.
+    """
     existing = store.one("SELECT * FROM samples WHERE id = ?", sample_id)
     if existing is not None:
         return format_sample(store, existing)
     summary = summarize(temp_h5ad)
+    provenance = (summary.get("stats") or {}).get("preprocessing_provenance")
+    if source == "h5ad" and preprocessing is None and provenance is not None:
+        # A file that preprocess_adata() wrote, for example with the command line (open question 49).
+        source, preprocessing = "preprocessed", provenance
     size = temp_h5ad.stat().st_size
     sample_dir = settings.data_dir / "samples" / sample_id
-    sample_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    target = sample_dir / "sample.h5ad"
+    sample_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    build_dir = settings.data_dir / "tmp" / f"{sample_id}.{secrets.token_hex(8)}"
+    build_dir.mkdir(mode=0o700, parents=True)
     try:
+        target = build_dir / "sample.h5ad"
         shutil.move(str(temp_h5ad), str(target))
         os.chmod(target, 0o600)
-        _build_sample_csc(target, sample_dir)
+        _build_sample_csc(target, build_dir)
+        with contextlib.suppress(OSError):  # another request put the directory in place first; same content
+            os.rename(build_dir, sample_dir)
         created_at = datetime.now(UTC).isoformat(timespec="seconds")
-        store.run(
-            "INSERT INTO samples (id, name, source, conversion, bytes, cells, genes, summary, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            sample_id,
-            name,
-            source,
-            json.dumps(conversion) if conversion is not None else None,
-            size,
-            summary["cells"],
-            summary["genes"],
-            json.dumps(summary),
-            created_at,
-        )
-    except BaseException:
-        shutil.rmtree(sample_dir, ignore_errors=True)
-        raise
+        try:
+            store.run(
+                "INSERT INTO samples (id, name, source, conversion, bytes, cells, genes, summary, created_at, "
+                "parent_sample_id, preprocessing) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                sample_id,
+                name,
+                source,
+                json.dumps(conversion) if conversion is not None else None,
+                size,
+                summary["cells"],
+                summary["genes"],
+                json.dumps(summary),
+                created_at,
+                parent_sample_id,
+                json.dumps(preprocessing) if preprocessing is not None else None,
+            )
+        except sqlite3.IntegrityError:
+            if store.one("SELECT id FROM samples WHERE id = ?", sample_id) is None:
+                raise  # not a row that exists: for example, the parent row is gone
+    finally:
+        shutil.rmtree(build_dir, ignore_errors=True)  # only the directory of this request
     invalidate_used_bytes(settings.data_dir)
     row = store.one("SELECT * FROM samples WHERE id = ?", sample_id)
     assert row is not None
@@ -342,3 +378,116 @@ def request_body(
     body.write_h5ad(out)
     os.chmod(out, 0o600)
     return out.stat().st_size
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Preprocess & QC: a 1-hop derived sample
+# ---------------------------------------------------------------------------------------------------------------
+
+RAW_SOURCES = ("h5ad", "xenium")
+
+
+def _merge_config(base, fields: dict, kind: str):
+    """`dataclasses.replace()` with the fields of a payload. BadSample for a name that is not a field."""
+    names = {f.name for f in dataclasses.fields(base)}
+    unknown = sorted(set(fields) - names)
+    if unknown:
+        raise BadSample(f"unknown {kind} fields {unknown}")
+    return dataclasses.replace(base, **fields)
+
+
+def _stored_values(path: Path, layer: str | None) -> int:
+    """The stored values of X or of 1 layer, from the shape of its data. No value is read."""
+    with h5py.File(path, "r") as file:
+        node = file["layers"][layer] if layer else file["X"]
+        if isinstance(node, h5py.Group):
+            return int(node["data"].shape[0])
+        return int(np.prod(node.shape))
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def preprocess_sample(
+    settings: Settings, store: Store, parent_row: dict, payload: dict, target_vocab: list | None
+) -> dict:
+    """Run Preprocess & QC on a raw sample. A dry run returns the report; a run stores a derived sample.
+
+    Raises:
+        BadSample: The parent is not raw, or a field of the payload is not valid.
+        TooLarge: The matrix has more than `settings.max_preprocess_nnz` stored values.
+        DataFull: The data directory is at its limit.
+        ValueError: The pipeline refuses the input, for example when 0 cells pass.
+    """
+    if parent_row["source"] not in RAW_SOURCES:
+        raise BadSample("Preprocess & QC runs only on raw uploaded samples (h5ad or xenium)")
+    preset = payload.get("preset") or "custom"
+    if preset != "custom" and preset not in QC_PRESETS:
+        raise BadSample(f"unknown preset {preset!r}; the presets are {sorted(QC_PRESETS)} and custom")
+    qc = _merge_config(QC_PRESETS.get(preset, QCConfig()), payload.get("qc") or {}, "qc")
+    norm = _merge_config(NormalizationConfig(), payload.get("normalization") or {}, "normalization")
+    if norm.assume_scale is not None:
+        raise BadSample("assume_scale is a setting of the command line python -m singlomers.data.preprocessing")
+    summary = json.loads(parent_row["summary"])
+    coordinates_key = payload.get("coordinates_key") or "spatial"
+    if qc.layer is not None and qc.layer not in (summary.get("raw_layers") or []):
+        raise BadSample(f"unknown raw layer {qc.layer!r}; valid: {summary.get('raw_layers') or []}")
+    parent_path = settings.data_dir / "samples" / parent_row["id"] / "sample.h5ad"
+    nnz = _stored_values(parent_path, qc.layer)
+    if nnz > settings.max_preprocess_nnz:
+        raise TooLarge(
+            f"the matrix has {nnz} stored values, and the limit is {settings.max_preprocess_nnz}; "
+            "run `python -m singlomers.data.preprocessing` on the file and upload its output"
+        )
+    try:
+        adata = read_h5ad_slots(parent_path, layer=qc.layer, coordinates_key=coordinates_key)
+    except KeyError as error:
+        raise BadSample(str(error)) from error
+    arguments = {
+        "coordinates_key": coordinates_key,
+        "sample_key": payload.get("sample_key") or None,
+        "gene_id_column": payload.get("gene_key") or None,
+        "target_gene_vocabulary": target_vocab,
+        "target_model_name": payload.get("target_model") or None,
+    }
+    if payload.get("dry_run"):
+        return {"dry_run": True, "report": estimate_preprocess_impact(adata, qc, norm, **arguments).to_dict()}
+    if used_bytes(settings.data_dir) >= settings.max_data_bytes:
+        raise DataFull(f"the data directory is at its limit of {settings.max_data_bytes} bytes")
+    out_adata, report = preprocess_adata(adata, qc, norm, **arguments)
+    del adata
+    return _persist_derived_sample(settings, store, parent_row, payload, preset, qc, norm, out_adata, report)
+
+
+def _persist_derived_sample(settings, store, parent_row, payload, preset, qc, norm, out_adata, report) -> dict:
+    temp = settings.data_dir / "tmp" / f"{uuid.uuid4().hex}.h5ad"
+    temp.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        out_adata.write_h5ad(temp)
+        sample_id = _sha256_file(temp)[:16]
+        name = str(payload.get("name") or "").strip() or f"{Path(parent_row['name']).stem} ({preset})"
+        provenance = {
+            "preset": preset,
+            "qc": dataclasses.asdict(qc),
+            "normalization": dataclasses.asdict(norm),
+            "target_model": payload.get("target_model") or None,
+            "report": report.to_dict(),
+            "parent_name": parent_row["name"],
+        }
+        return store_sample_file(
+            settings,
+            store,
+            sample_id,
+            temp,
+            name,
+            "preprocessed",
+            parent_sample_id=parent_row["id"],
+            preprocessing=provenance,
+        )
+    finally:
+        temp.unlink(missing_ok=True)

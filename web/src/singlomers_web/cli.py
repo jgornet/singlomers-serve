@@ -37,6 +37,12 @@ def build_settings(argv: list[str] | None = None, env: dict[str, str] | None = N
     parser.add_argument("--max-upload-bytes", type=int, default=4 * 2**30)
     parser.add_argument("--max-uri-bytes", type=int, default=8 * 2**30)
     parser.add_argument("--max-data-bytes", type=int, default=50 * 2**30)
+    parser.add_argument(
+        "--max-preprocess-nnz",
+        type=int,
+        default=int(environ.get("MAX_PREPROCESS_NNZ", "240000000")),
+        help="the most stored values of the matrix of 1 Preprocess & QC call; set it with the memory limit",
+    )
     parser.add_argument("--insecure-key", action="store_true")
     parser.add_argument("--training-s3-prefix", default=environ.get("TRAINING_S3_PREFIX", "training"))
     parser.add_argument("--datasets-s3-prefix", default=environ.get("DATASETS_S3_PREFIX", "datasets"))
@@ -79,6 +85,7 @@ def build_settings(argv: list[str] | None = None, env: dict[str, str] | None = N
         max_upload_bytes=args.max_upload_bytes,
         max_uri_bytes=args.max_uri_bytes,
         max_data_bytes=args.max_data_bytes,
+        max_preprocess_nnz=args.max_preprocess_nnz,
         insecure_key=args.insecure_key,
         training_s3_prefix=args.training_s3_prefix.strip("/"),
         datasets_s3_prefix=args.datasets_s3_prefix.strip("/"),
