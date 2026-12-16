@@ -15,6 +15,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: astral-sh/setup-uv@v6
+      - uses: webfactory/ssh-agent@v0.9.0
+        with: {ssh-private-key: '${{ secrets.SINGLOMERS_DEPLOY_KEY }}'}
+      - run: cd web && uv lock --check
       - run: cd web && uv sync --frozen && uv run ruff check . && uv run ruff format --check . && uv run pytest
   ui:
     runs-on: singlomers-linux
@@ -31,6 +34,8 @@ jobs:
       - uses: actions/setup-node@v5
         with: {node-version: 22, cache: npm, cache-dependency-path: web/ui/package-lock.json}
       - run: cd web/ui && npm ci && npm run build
+      - uses: webfactory/ssh-agent@v0.9.0
+        with: {ssh-private-key: '${{ secrets.SINGLOMERS_DEPLOY_KEY }}'}
       - run: cd web && uv sync --frozen && cd e2e && npm ci && npx playwright install --with-deps chromium && npx playwright test
   chart:
     runs-on: singlomers-linux
@@ -54,10 +59,13 @@ jobs:
               http = true
       - uses: docker/login-action@v3
         with: {registry: cr.jamesgornet.com, username: '${{ secrets.HARBOR_USER }}', password: '${{ secrets.HARBOR_TOKEN }}'}
+      - uses: webfactory/ssh-agent@v0.9.0
+        with: {ssh-private-key: '${{ secrets.SINGLOMERS_DEPLOY_KEY }}'}
       - uses: docker/build-push-action@v6
         with:
           context: .
           file: web/Dockerfile
+          ssh: default
           push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           tags: ${{ env.IMAGE }}:${{ github.sha }}
   deploy:

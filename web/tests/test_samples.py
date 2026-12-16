@@ -4,42 +4,67 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import anndata
 import httpx
 import numpy as np
+from singlomers.data.scale import SCALE_STATES
 
 from singlomers_web.app import create_app
 from singlomers_web.samples import summarize
 from singlomers_web.settings import Settings
 from tests.conftest import make_h5ad
 
+SCALES = (*SCALE_STATES, "empty")
+
+
+def codes(summary: dict, level: str | None = None) -> set[str]:
+    return {c["code"] for c in summary["checks"] if level is None or c["level"] == level}
+
 
 def test_checks_on_synthetic_variants(tmp_path: Path) -> None:
     clean = summarize(make_h5ad(tmp_path / "clean.h5ad"))
-    assert clean["checks"] == []
+    assert codes(clean, "error") == set()
     assert clean["gene_key"] == "index"
     assert clean["coordinates"] == ["spatial"]
     assert len(clean["preview"]) == 24
+    assert clean["detected_scale"] in SCALES
+    assert "ids" not in clean["stats"]["gene_id_stats"]
+    assert clean["raw_layers"] == []
 
     no_coords = summarize(make_h5ad(tmp_path / "nocoords.h5ad", with_spatial=False))
-    assert any(c["check"] == "coordinates" and c["level"] == "error" for c in no_coords["checks"])
+    assert "coordinates_valid" in codes(no_coords, "error")
 
     raw = summarize(make_h5ad(tmp_path / "raw.h5ad", raw_counts=True))
-    assert any(c["check"] == "normalization" and c["action"] == "normalize" for c in raw["checks"])
+    assert raw["detected_scale"] == "raw_counts"
+    assert any(c["code"] == "normalization_scale" and c["action"] == "run_qc" for c in raw["checks"])
 
     symbols = summarize(make_h5ad(tmp_path / "sym.h5ad", ensembl_ids=False))
-    assert any(c["check"] == "gene_ids" and c["level"] == "warning" for c in symbols["checks"])
+    assert "gene_ids_ensembl" in codes(symbols, "warning")
     assert symbols["gene_key"] is None
 
     three_d = summarize(make_h5ad(tmp_path / "3d.h5ad", spatial_cols=3))
     assert three_d["coordinates"] == ["spatial"]
-    assert three_d["checks"] == []
+    assert codes(three_d, "error") == set()
 
     dense = summarize(make_h5ad(tmp_path / "dense.h5ad", dense=True))
-    assert dense["checks"] == []
+    assert codes(dense, "error") == set()
     assert dense["nnz"] > 0
 
     neg = summarize(make_h5ad(tmp_path / "neg.h5ad", negative=True))
-    assert any(c["check"] == "expression" and c["level"] == "error" for c in neg["checks"])
+    assert "expression_nonneg" in codes(neg, "error")
+
+
+def test_nan_and_raw_layers_are_found(tmp_path: Path) -> None:
+    """T15: NaN in X is an error, and a layer of counts is cached in raw_layers."""
+    path = make_h5ad(tmp_path / "nan.h5ad")
+    adata = anndata.read_h5ad(path)
+    adata.layers["counts"] = np.round(np.expm1(adata.X.toarray()) * 10).astype(np.float32)
+    adata.X.data[0] = np.nan
+    adata.write_h5ad(path)
+    summary = summarize(path)
+    assert "expression_finite" in codes(summary, "error")
+    assert summary["raw_layers"] == ["counts"]
+    assert summary["stats"]["nonfinite"] == 1
 
 
 async def test_upload_columns_and_delete_api(tmp_path: Path) -> None:

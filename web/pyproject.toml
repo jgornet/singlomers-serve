@@ -17,6 +17,8 @@ dependencies = [
     "scipy>=1.14",
     "skops>=0.11",
     "uvicorn>=0.34",
+    # The CPU-only QC, normalization and sanity checks. The same commit as the root project of this repository.
+    "singlomers[preprocess] @ git+ssh://git@github.com/jgornet/singlomers.git@3b1dcc2f8a7cd67615088493587579aae016d67d",
 ]
 
 [project.scripts]
@@ -29,6 +31,15 @@ dev = [
     "pytest-asyncio>=0.25",
     "ruff>=0.9",
 ]
+
+[tool.uv.config-settings-package]
+# The web image has no C++ compiler, so singlomers is built with no _spatial_grid extension. The web builds no
+# spatial graph. The setting is a part of the build, so uv keeps this wheel apart from the wheel with the extension
+# of the root project.
+singlomers = { "cmake.define.SINGLOMERS_BUILD_NATIVE" = "OFF" }
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [build-system]
 requires = ["hatchling"]

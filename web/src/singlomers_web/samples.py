@@ -19,7 +19,8 @@ import h5py
 import numpy as np
 import pandas as pd
 import scipy.sparse
-from scipy.sparse import csr_matrix, issparse
+from scipy.sparse import csr_matrix
+from singlomers.data.sanity import check_common_inputs, public_stats, scan_h5ad_stats
 
 from singlomers_web.settings import Settings
 from singlomers_web.store import Store
@@ -140,59 +141,6 @@ def obs_column(series: pd.Series) -> dict:
     return {"name": name, "kind": "category", "count": len(coded[1]), "categories": coded[1]}
 
 
-def checks(adata: anndata.AnnData, coordinates: list[str]) -> tuple[list[dict], int]:
-    """The 4 checks of Design, Samples, and the number of values of X that are not 0. `adata` is in backed mode."""
-    out = []
-    if not coordinates:
-        out.append(
-            {
-                "check": "coordinates",
-                "level": "error",
-                "message": "obsm has no key with 2 or 3 numeric columns and only finite values",
-            }
-        )
-    negative, positive, whole, stored = False, False, True, 0
-    if adata.X is None:
-        out.append({"check": "expression", "level": "error", "message": "the file has no X"})
-    else:
-        for start in range(0, adata.n_obs, ROWS):
-            block = adata.X[start : start + ROWS]
-            values = block.data if issparse(block) else np.asarray(block).ravel()
-            stored += int(np.count_nonzero(values))
-            if values.size:
-                negative |= bool((values < 0).any())
-                positive |= bool((values > 0).any())
-                whole &= bool(np.array_equal(values, np.floor(values)))
-        if negative or not positive:
-            reason = "X has a negative value" if negative else "X has no value above 0"
-            out.append({"check": "expression", "level": "error", "message": reason})
-        elif whole:
-            out.append(
-                {
-                    "check": "normalization",
-                    "level": "warning",
-                    "action": "normalize",
-                    "message": (
-                        "X has whole numbers only, which are raw counts. The model reads log1p of normalized counts"
-                    ),
-                }
-            )
-    ensembl = [
-        key
-        for key, values in gene_candidates(adata).items()
-        if values and all(v.startswith("ENS") for v in values[:100])
-    ]
-    if not ensembl:
-        out.append(
-            {
-                "check": "gene_ids",
-                "level": "warning",
-                "message": "no column of var and not its index has values that start with ENS",
-            }
-        )
-    return out, stored
-
-
 def summarize(path: Path) -> dict:
     try:
         adata = anndata.read_h5ad(path, backed="r")
@@ -212,25 +160,44 @@ def summarize(path: Path) -> dict:
         step = max(1, math.ceil(adata.n_obs / 20_000))
         preview = np.asarray(adata.obsm[coordinates[0]])[::step, :2].astype(np.float32) if coordinates else None
         genes = gene_candidates(adata)
-        found, stored = checks(adata, coordinates)
-        return {
+        summary = {
             "cells": int(adata.n_obs),
             "genes": int(adata.n_vars),
-            "nnz": stored,
             "coordinates": coordinates,
             "obs": [obs_column(adata.obs[name]) for name in adata.obs.columns],
             "var": [{"name": key, "first": values[:3]} for key, values in genes.items()],
             "gene_key": next((k for k, v in genes.items() if v and all(x.startswith("ENS") for x in v[:100])), None),
             "preview": preview.round(1).tolist() if preview is not None else [],
-            "checks": found,
         }
     finally:
         adata.file.close()
+    return {**summary, **scan_summary(path, summary["gene_key"])}
+
+
+def scan_summary(path: Path, gene_key: str | None) -> dict:
+    """The stats and the common checks of singlomers.data.sanity for a stored sample, as JSON-safe keys."""
+    try:
+        stats = scan_h5ad_stats(path, gene_key=gene_key or "index")
+    except (KeyError, ValueError, OSError) as error:
+        raise BadSample(f"the file cannot be scanned: {type(error).__name__}: {error}") from error
+    report = check_common_inputs(stats)
+    public = public_stats(stats)
+    return {
+        "nnz": int(stats["nnz"]),
+        "stats": public,
+        "detected_scale": stats["detected_scale"],
+        "raw_layers": stats["raw_layers"],
+        "checks": [item.to_dict() for item in report.checks],
+    }
 
 
 def format_sample(store: Store, row: dict) -> dict:
     """Hydrate JSON columns and run count for API responses."""
     counts = store.one("SELECT COUNT(*) AS n FROM runs WHERE sample_id = ?", row["id"])
+    summary = json.loads(row["summary"])
+    for check in summary.get("checks") or []:  # a row stored before the sanity checks uses the key "check"
+        check.setdefault("code", check.get("check"))
+    preprocessing = row.get("preprocessing")
     return {
         "id": row["id"],
         "name": row["name"],
@@ -239,9 +206,11 @@ def format_sample(store: Store, row: dict) -> dict:
         "bytes": row["bytes"],
         "cells": row["cells"],
         "genes": row["genes"],
-        "summary": json.loads(row["summary"]),
+        "summary": summary,
         "created_at": row["created_at"],
         "runs": int(counts["n"]) if counts else 0,
+        "parent_sample_id": row.get("parent_sample_id"),
+        "preprocessing": json.loads(preprocessing) if preprocessing else None,
     }
 
 

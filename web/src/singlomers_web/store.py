@@ -53,9 +53,18 @@ class Store:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA foreign_keys=ON")
             self.db.executescript(SCHEMA)
-            cols = {row["name"] for row in self.db.execute("PRAGMA table_info(runs)").fetchall()}
-            if "classifier_id" not in cols:
-                self.db.execute("ALTER TABLE runs ADD COLUMN classifier_id TEXT REFERENCES classifiers(id)")
+            # Columns added after the first release. Each ALTER runs 1 time, on a store that does not have it.
+            migrations = [
+                ("runs", "classifier_id", "TEXT REFERENCES classifiers(id)"),
+                ("samples", "parent_sample_id", "TEXT REFERENCES samples(id)"),
+                ("samples", "preprocessing", "TEXT"),
+                ("runs", "sanity_report", "TEXT"),
+                ("training_jobs", "sanity_report", "TEXT"),
+            ]
+            for table, column, spec in migrations:
+                existing = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})").fetchall()}
+                if column not in existing:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {spec}")
 
     def close(self) -> None:
         with self.lock:

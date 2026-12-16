@@ -56,7 +56,10 @@ async def test_xenium_three_archive_formats_dedup_and_clean_tmp(tmp_path: Path) 
                 "cells": 13,
                 "features_left_out": 2,
             }
-            assert any(c["check"] == "normalization" and c["action"] == "normalize" for c in s_zip["summary"]["checks"])
+            assert s_zip["summary"]["detected_scale"] == "raw_counts"
+            assert any(
+                c["code"] == "normalization_scale" and c["action"] == "run_qc" for c in s_zip["summary"]["checks"]
+            )
             assert list((data / "tmp").iterdir()) == []
 
             # Different min_counts produces a distinct sample ID

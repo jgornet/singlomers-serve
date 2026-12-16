@@ -1995,6 +1995,23 @@ wheels = [
 ]
 
 [[package]]
+name = "singlomers"
+version = "0.1.0.dev0"
+source = { git = "ssh://git@github.com/jgornet/singlomers.git?rev=3b1dcc2f8a7cd67615088493587579aae016d67d#3b1dcc2f8a7cd67615088493587579aae016d67d" }
+dependencies = [
+    { name = "numpy" },
+    { name = "scipy" },
+    { name = "tqdm" },
+]
+
+[package.optional-dependencies]
+preprocess = [
+    { name = "anndata" },
+    { name = "h5py" },
+    { name = "pandas" },
+]
+
+[[package]]
 name = "singlomers-web"
 version = "0.1.0"
 source = { editable = "." }
@@ -2010,6 +2027,7 @@ dependencies = [
     { name = "scanpy" },
     { name = "scikit-learn" },
     { name = "scipy" },
+    { name = "singlomers", extra = ["preprocess"] },
     { name = "skops" },
     { name = "uvicorn" },
 ]
@@ -2035,6 +2053,7 @@ requires-dist = [
     { name = "scanpy", specifier = ">=1.13,<1.14" },
     { name = "scikit-learn", specifier = ">=1.6" },
     { name = "scipy", specifier = ">=1.14" },
+    { name = "singlomers", extras = ["preprocess"], git = "ssh://git@github.com/jgornet/singlomers.git?rev=3b1dcc2f8a7cd67615088493587579aae016d67d" },
     { name = "skops", specifier = ">=0.11" },
     { name = "uvicorn", specifier = ">=0.34" },
 ]
