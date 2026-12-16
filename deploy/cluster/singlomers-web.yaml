@@ -31,6 +31,13 @@ storage:
   size: 50Gi
   storageClass: ""
 
+# The node of dispatcher.k8s was not measured, so this deployment keeps the memory limit of before Preprocess & QC
+# and the value limit that fits it (designs/qc-and-normalization.org, open question 64).
+maxPreprocessNnz: 60000000
+resources:
+  limits:
+    memory: 4Gi
+
 ingress:
   enabled: true
   className: nginx

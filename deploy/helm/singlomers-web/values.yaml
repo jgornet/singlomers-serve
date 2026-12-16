@@ -52,9 +52,13 @@ ingress:
   authRealm: "singlomers-web"
   annotations: {}
 
+# The most stored values of the matrix of 1 Preprocess & QC call. A call at 240,000,000 values had a peak of 8,001 MB
+# (designs/qc-and-normalization.org, Measurement, Memory spike). Change it together with resources.limits.memory.
+maxPreprocessNnz: 240000000
+
 resources:
   requests:
     cpu: 500m
     memory: 1Gi
   limits:
-    memory: 4Gi
+    memory: 16Gi

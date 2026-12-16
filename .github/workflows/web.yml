@@ -45,6 +45,7 @@ jobs:
       - run: helm lint deploy/helm/singlomers-web -f deploy/cluster/singlomers-web.yaml
       - run: helm template singlomers-web deploy/helm/singlomers-web -f deploy/cluster/singlomers-web.yaml | scripts/check-chart.sh
       - run: scripts/ci-deploy-test.sh
+      - run: scripts/check-chart-limits.sh
   image:
     runs-on: singlomers-linux
     steps:

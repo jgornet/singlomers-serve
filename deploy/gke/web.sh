@@ -43,7 +43,10 @@ cmd_image() {
   require_project
   git -C "$ROOT" diff --quiet HEAD -- web || die "web/ has changes that are not in a commit"
   gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
-  docker build -f "$ROOT/web/Dockerfile" -t "${IMAGE_REPO}:${IMAGE_TAG}" "$ROOT"
+  # web/Dockerfile reads the private repository jgornet/singlomers through --mount=type=ssh. BUILD_SSH names the
+  # agent (default) or a key file, as in default=$HOME/.ssh/id_ed25519. The key is in no layer of the image.
+  docker buildx build --ssh "${BUILD_SSH:-default}" --load \
+    -f "$ROOT/web/Dockerfile" -t "${IMAGE_REPO}:${IMAGE_TAG}" "$ROOT"
   docker push "${IMAGE_REPO}:${IMAGE_TAG}"
   log "image: ${IMAGE_REPO}:${IMAGE_TAG}"
 }

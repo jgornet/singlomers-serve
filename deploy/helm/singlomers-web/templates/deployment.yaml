@@ -30,6 +30,8 @@ spec:
             - {{ .Values.ingress.host | quote }}
             - "--allowed-host"
             - "localhost"
+            - "--max-preprocess-nnz"
+            - {{ .Values.maxPreprocessNnz | int64 | quote }}
             {{- if .Values.s3.bucket }}
             - "--s3-credentials"
             - "/var/run/s3/credentials"
