@@ -265,7 +265,7 @@ async def _run_t26(tmp_path: Path) -> None:
                     "sample_id": sid,
                     "model": alias,
                     "task": "embedding",
-                    "arguments": {"with_centre_cells": False},
+                    "arguments": {"with_centre_cells": False, "min_cells_per_sample": 1},
                     "input": {"coordinates_key": "spatial", "gene_key": "index", "normalize": False},
                 },
                 headers=H,

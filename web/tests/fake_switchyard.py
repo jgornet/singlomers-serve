@@ -24,6 +24,7 @@ def make_fake(
     """Stand-in for Switchyard and optionally the spoke API. `app.state.script` scripts refusals."""
     app = FastAPI()
     app.state.script = []  # e.g. [(503, {"retry-after": "1"}), (429, {})]
+    app.state.fail_with = None  # (status, JSON body): the error of singlomers-serve for the next task call
     app.state.requests = []  # what each pass-through request had: path, query, content type, size
     app.state.model_auth_headers = []
     app.state.spoke_token = spoke_token
@@ -67,6 +68,10 @@ def make_fake(
             status, headers = app.state.script.pop(0)
             code = "capacity_unavailable" if status == 503 else "rate_limit_exceeded" if status == 429 else "error"
             return refusal(status, code, "refused", headers)
+        if app.state.fail_with is not None:
+            status, error_body = app.state.fail_with
+            app.state.fail_with = None
+            return Response(json.dumps(error_body), status_code=status, media_type="application/json")
         return _run_task(app, body, path, request)
 
     @app.post("/v1/tissue/{task}")

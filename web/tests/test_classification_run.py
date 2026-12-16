@@ -28,7 +28,8 @@ H = {"X-Singlomers-Web": "1"}
 
 def _sample_bytes(n_cells: int = 30) -> bytes:
     rng = np.random.default_rng(7)
-    x = rng.exponential(1.0, size=(n_cells, 8)).astype(np.float32)
+    linear = rng.exponential(1.0, size=(n_cells, 8))
+    x = np.log1p(linear / linear.sum(axis=1, keepdims=True) * 1e4).astype(np.float32)  # CP10K log1p
     labels = ["tumour" if i % 3 == 0 else ("stroma" if i % 3 == 1 else "immune") for i in range(n_cells)]
     adata = anndata.AnnData(
         X=x,
@@ -134,6 +135,7 @@ async def _run_t23_t24(tmp_path: Path) -> None:
                     "model": "cifm-test",
                     "task": "classification",
                     "classifier_id": clf_id,
+                    "arguments": {"min_cells_per_sample": 1},
                     "input": {"coordinates_key": "spatial", "gene_key": "index", "normalize": False},
                 },
                 headers=H,

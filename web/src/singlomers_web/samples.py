@@ -32,7 +32,7 @@ from singlomers.data.preprocessing import (
     preprocess_adata,
     read_h5ad_slots,
 )
-from singlomers.data.sanity import check_common_inputs, public_stats, scan_h5ad_stats
+from singlomers.data.sanity import check_common_inputs, gene_id_stats, public_stats, read_column, scan_h5ad_stats
 
 from singlomers_web.settings import Settings
 from singlomers_web.store import Store
@@ -348,9 +348,14 @@ def request_body(
     coordinates_key: str,
     gene_key: str,
     sample_key: str | None,
-    normalized: bool,
+    normalized: bool = False,
+    *,
+    keep_obs_keys: list[str] | None = None,
 ) -> int:
-    """Write the h5ad body of a request to `out`. Return its size. BadSample for a key that is not there."""
+    """Write the h5ad body of a request to `out`. Return its size. BadSample for a key that is not there.
+
+    `keep_obs_keys` are more obs columns that the body keeps, for example the label column of a classifier fit.
+    """
     with h5py.File(sample, "r") as file:
         if coordinates_key not in file["obsm"]:
             raise BadSample(f"obsm has no key {coordinates_key!r}")
@@ -369,6 +374,10 @@ def request_body(
         if sample_key not in obs.columns:
             raise BadSample(f"obs has no column {sample_key!r}")
         columns[sample_key] = obs[sample_key].astype(str).to_numpy()
+    for key in keep_obs_keys or []:
+        if key not in obs.columns:
+            raise BadSample(f"obs has no column {key!r}")
+        columns[key] = obs[key].to_numpy()
     body = anndata.AnnData(
         X=normalize(x) if normalized else x,
         obs=pd.DataFrame(columns, index=obs.index.astype(str)),
@@ -378,6 +387,42 @@ def request_body(
     body.write_h5ad(out)
     os.chmod(out, 0o600)
     return out.stat().st_size
+
+
+def stats_for_chosen_keys(settings: Settings, store: Store, sample: dict, chosen: dict) -> dict:
+    """The stats of the checks for the keys that a form chose. It reads 1 or 2 columns and no part of X.
+
+    A row stored before the sanity checks has no stats: it is scanned 1 time, and the row keeps the result.
+    """
+    summary = json.loads(sample["summary"])
+    path = settings.data_dir / "samples" / sample["id"] / "sample.h5ad"
+    if "stats" not in summary:
+        fresh = scan_summary(path, summary.get("gene_key"))
+        summary.update({key: fresh[key] for key in ("stats", "detected_scale", "raw_layers", "checks", "nnz")})
+        store.run("UPDATE samples SET summary = ? WHERE id = ?", json.dumps(summary), sample["id"])
+    stats = dict(summary["stats"])
+    stats["name"] = sample["name"]
+    stats["coordinates_key"] = chosen.get("coordinates_key") or stats.get("coordinates_key")
+    with h5py.File(path, "r") as handle:
+        try:
+            stats["gene_id_stats"] = gene_id_stats(read_column(handle["var"], chosen.get("gene_key") or "index"))
+            if chosen.get("sample_key"):
+                names, counts = np.unique(read_column(handle["obs"], chosen["sample_key"]), return_counts=True)
+                stats["sample_counts"] = {str(name): int(n) for name, n in zip(names, counts, strict=True)}
+        except KeyError as error:
+            raise BadSample(str(error)) from error
+    if sample.get("preprocessing"):
+        stats["preprocessing_provenance"] = json.loads(sample["preprocessing"])
+    return stats
+
+
+def read_obs_labels(settings: Settings, sample_id: str, label_key: str) -> list:
+    """The values of 1 obs column of a stored sample, as strings or None for a missing value."""
+    with h5py.File(settings.data_dir / "samples" / sample_id / "sample.h5ad", "r") as handle:
+        if label_key not in handle["obs"]:
+            raise BadSample(f"obs has no column {label_key!r}")
+        values = pd.Series(anndata.io.read_elem(handle["obs"][label_key]))
+    return [None if pd.isna(v) else str(v) for v in values]
 
 
 # ---------------------------------------------------------------------------------------------------------------

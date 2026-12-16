@@ -14,12 +14,20 @@ from pathlib import Path
 
 import anndata
 import numpy as np
+from singlomers.data.sanity import (
+    SanityCheckItem,
+    SanityReport,
+    check_lmdb_cache_inputs,
+    check_training_inputs,
+    valid_label_mask,
+)
 
 from singlomers_web.client import EndpointClient, RunFailed
 from singlomers_web.objects import ObjectStore
-from singlomers_web.samples import request_body
+from singlomers_web.samples import read_obs_labels, request_body, stats_for_chosen_keys
 from singlomers_web.settings import Settings
 from singlomers_web.store import END_STATES, Store
+from singlomers_web.vocab import resolve_model_vocabulary
 
 RECIPES = ("fine-tune", "als-finetune", "als-pretrain", "classifier-fit")
 DEFAULT_BUDGET_SECONDS = {
@@ -77,8 +85,37 @@ def validate_skops_bytes(raw: bytes) -> tuple[int, list[str], str]:
     return n_features, classes, hashlib.sha256(raw).hexdigest()
 
 
+def default_hyperparams(recipe: str, hyper: dict) -> dict:
+    """The hyperparameters of a job with the defaults of its recipe. create_job() and the check read this 1 source."""
+    out = dict(hyper)
+    if recipe.startswith("als-"):
+        out.setdefault("batch_size", 256)
+        out.setdefault("grad_accum_steps", 8)
+        out.setdefault("steps_per_epoch", 250)
+        out.setdefault("learning_rate", 2.2e-4)
+        out.setdefault("optimizer", "muon")
+        out.setdefault("lr_schedule", "wsd")
+        out.setdefault("warmup_steps", 250)
+        out.setdefault("decay_steps", 1000)
+        out.setdefault("sampler_mode", "weighted")
+        out.setdefault("select_best_on", "holdout")
+        out.setdefault("max_nodes", 9000)
+        out.setdefault("max_edges", 60000)
+        out.setdefault("use_remat", True)
+    else:
+        out.setdefault("batch_size", 64)
+        out.setdefault("grad_accum_steps", 1)
+        out.setdefault("learning_rate", 1e-4)
+        out.setdefault("optimizer", "muon")
+        out.setdefault("lr_schedule", "wsd")
+        out.setdefault("sampler_mode", "shuffled")
+    out.setdefault("min_cells_per_sample", 100)
+    return out
+
+
 def format_training_job(row: dict) -> dict:
     out = dict(row)
+    out["sanity_report"] = json.loads(row["sanity_report"]) if row.get("sanity_report") else None
     out["sample_ids"] = json.loads(row["sample_ids"])
     out["hyperparams"] = json.loads(row["hyperparams"])
     out["progress"] = json.loads(row["progress"]) if row.get("progress") else None
@@ -151,26 +188,7 @@ class TrainingManager:
         hyper.setdefault("promote_checkpoint", body.get("promote_checkpoint") or "best_spearman")
         hyper.setdefault("run_als_eval", bool(body.get("run_als_eval", recipe.startswith("als-"))))
         hyper.setdefault("preempt_mode", self.settings.preempt_mode)
-        if recipe.startswith("als-"):
-            hyper.setdefault("batch_size", 256)
-            hyper.setdefault("grad_accum_steps", 8)
-            hyper.setdefault("steps_per_epoch", 250)
-            hyper.setdefault("learning_rate", 2.2e-4)
-            hyper.setdefault("optimizer", "muon")
-            hyper.setdefault("lr_schedule", "wsd")
-            hyper.setdefault("warmup_steps", 250)
-            hyper.setdefault("decay_steps", 1000)
-            hyper.setdefault("sampler_mode", "weighted")
-            hyper.setdefault("select_best_on", "holdout")
-            hyper.setdefault("max_nodes", 9000)
-            hyper.setdefault("max_edges", 60000)
-            hyper.setdefault("use_remat", True)
-        else:
-            hyper.setdefault("batch_size", 64)
-            hyper.setdefault("grad_accum_steps", 1)
-            hyper.setdefault("learning_rate", 1e-4)
-            hyper.setdefault("optimizer", "muon")
-            hyper.setdefault("lr_schedule", "wsd")
+        hyper = default_hyperparams(recipe, hyper)
 
         dataset_id = body.get("dataset_id") or None
         sample_ids = [str(s) for s in (body.get("sample_ids") or [])]
@@ -200,15 +218,25 @@ class TrainingManager:
             if not sample_ids:
                 raise TrainingError(400, "select at least 1 sample or a registered LMDB dataset")
             for sid in sample_ids:
-                sample = self.store.one("SELECT * FROM samples WHERE id = ?", sid)
-                if not sample:
+                if not self.store.one("SELECT id FROM samples WHERE id = ?", sid):
                     raise TrainingError(404, f"unknown sample {sid!r}")
-                summary = json.loads(sample["summary"])
-                if any(c.get("level") == "error" for c in summary.get("checks", [])):
-                    raise TrainingError(400, f"sample {sample['name']!r} failed validation checks")
             if recipe == "classifier-fit" and not hyper.get("label_key"):
                 raise TrainingError(400, "classifier-fit requires hyperparams.label_key")
 
+        report = None
+        if not is_cpu_cls:  # the CPU fit reads a finished embedding run, and checks its labels in the fit
+            report = await self.check_preflight(
+                {
+                    "recipe": recipe,
+                    "base_model": base_model or None,
+                    "dataset_id": dataset_id,
+                    "sample_ids": sample_ids,
+                    "hyperparams": hyper,
+                }
+            )
+            if not report.passed:
+                errors = "; ".join(c.message for c in report.checks if c.level == "error")
+                raise TrainingError(400, f"the training inputs failed the checks: {errors}")
         base_image = self._resolve_base_image(base_model)
         created = self._now()
         job_id = self.store.run(
@@ -227,8 +255,66 @@ class TrainingManager:
         )
         prefix = f"{self.settings.training_s3_prefix}/{job_id}"
         self.store.set_training_job(job_id, s3_prefix=prefix)
+        if report is not None:
+            self.store.set_training_job(job_id, sanity_report=json.dumps(report.to_dict(include_stats=False)))
         self._spawn(self.submit(job_id))
         return format_training_job(self.store.get_training_job(job_id))
+
+    async def check_preflight(self, payload: dict) -> SanityReport:
+        """The checks of a training form: the .h5ad samples, or the files of a registered NFS LMDB dataset."""
+        recipe = str(payload.get("recipe") or "")
+        if recipe not in RECIPES:
+            raise TrainingError(400, f"unknown recipe {recipe!r}. Allowed: {list(RECIPES)}")
+        hyper = default_hyperparams(recipe, payload.get("hyperparams") or {})
+        base_model = payload.get("base_model") or None  # als-pretrain has none
+        vocabulary = await resolve_model_vocabulary(self, base_model)
+        if payload.get("dataset_id"):
+            dataset = self.store.get_dataset(str(payload["dataset_id"]))
+            if not dataset:
+                raise TrainingError(404, f"unknown dataset {payload['dataset_id']!r}")
+            # nfs_path is the path in the training pod. The web pod sees the datasets under --datasets-nfs-dir.
+            nfs_dir = self.settings.datasets_nfs_dir
+            root = nfs_dir / dataset["id"] if nfs_dir is not None else None
+            if root is None or not root.is_dir():
+                message = "the web cannot read the dataset directory; the training job checks the cache at its start"
+                item = SanityCheckItem("dataset_unchecked", "warning", "training", message)
+                return SanityReport(True, "training", "unknown", [item], {"dataset_id": dataset["id"]})
+            return await asyncio.to_thread(
+                check_lmdb_cache_inputs,
+                root / "train",
+                vocabulary,
+                hyper["sampler_mode"],
+                root / "train_sample_weights.json",
+            )
+        sample_ids = [str(s) for s in payload.get("sample_ids") or []]
+        if not sample_ids:
+            raise TrainingError(400, "select at least 1 sample or a registered LMDB dataset")
+        return await asyncio.to_thread(self._check_samples, sample_ids, recipe, hyper, vocabulary, base_model)
+
+    def _check_samples(self, sample_ids, recipe, hyper, vocabulary, base_model) -> SanityReport:
+        stats_list, labels = [], []
+        for sid in sample_ids:
+            sample = self.store.one("SELECT * FROM samples WHERE id = ?", sid)
+            if not sample:
+                raise TrainingError(404, f"unknown sample {sid!r}")
+            chosen = {
+                "coordinates_key": hyper.get("coordinates_key"),
+                "gene_key": hyper.get("gene_key") or json.loads(sample["summary"]).get("gene_key") or "index",
+                "sample_key": hyper.get("sample_key"),
+            }
+            stats_list.append(stats_for_chosen_keys(self.settings, self.store, sample, chosen))
+            if recipe == "classifier-fit" and hyper.get("label_key"):
+                labels.append(read_obs_labels(self.settings, sid, str(hyper["label_key"])))
+        return check_training_inputs(
+            stats_list,
+            recipe=recipe,
+            normalize_raw_counts=False,
+            target_vocabulary=vocabulary,
+            vocabulary_known=vocabulary is not None or base_model is None,
+            target_model=base_model,
+            min_cells_per_sample=int(hyper.get("min_cells_per_sample", 100)),
+            labels_per_sample=labels if recipe == "classifier-fit" else None,
+        )
 
     def _resolve_base_image(self, base_model: str) -> str:
         state = self.client._states_cache.get(base_model) or {}
@@ -259,9 +345,7 @@ class TrainingManager:
                 spec = self._build_scavenger_spec(
                     job, sc_name, input_uris=input_uris, resume_uri=None, scheduling=base_spec
                 )
-                self.store.set_training_job(
-                    job_id, state="starting", scavenger_name=sc_name, started_at=self._now()
-                )
+                self.store.set_training_job(job_id, state="starting", scavenger_name=sc_name, started_at=self._now())
                 await self.client.create_scavenger(sc_name, spec)
             except Exception as error:
                 self.store.set_training_job(job_id, state="failed", error=str(error)[:500])
@@ -297,35 +381,29 @@ class TrainingManager:
             summary = json.loads(sample["summary"])
             req_path = self.settings.data_dir / "tmp" / f"train-{job['id']}-{sid}.h5ad"
             try:
-                if job["recipe"] == "classifier-fit":
-                    # Classifier-fit needs the obs label column too.
-                    src = self.settings.data_dir / "samples" / sid / "sample.h5ad"
-                    size = src.stat().st_size
-                    total_bytes += size
-                    if total_bytes > self.settings.max_uri_bytes:
-                        raise TrainingError(413, "total training input exceeds max_uri_bytes")
-                    key = f"{job['s3_prefix']}/inputs/{sid}.h5ad"
-                    await asyncio.to_thread(self.objects.put, src, key)
-                    uris.append(self.objects.uri_for(key))
-                else:
-                    req_in = {
-                        "coordinates_key": hyper.get("coordinates_key") or summary.get("coordinates_key") or "spatial",
-                        "gene_key": hyper.get("gene_key") or "index",
-                        "sample_key": hyper.get("sample_key"),
-                        "normalize": False,  # Flax trainer handles normalize_raw_counts after gene alignment
-                    }
-                    size = await asyncio.to_thread(
-                        request_body,
-                        self.settings.data_dir / "samples" / sid / "sample.h5ad",
-                        req_path,
-                        req_in,
-                    )
-                    total_bytes += size
-                    if total_bytes > self.settings.max_uri_bytes:
-                        raise TrainingError(413, "total training input exceeds max_uri_bytes")
-                    key = f"{job['s3_prefix']}/inputs/{sid}.h5ad"
-                    await asyncio.to_thread(self.objects.put, req_path, key)
-                    uris.append(self.objects.uri_for(key))
+                coords = summary.get("coordinates") or ["spatial"]
+                coord_key = hyper.get("coordinates_key") or coords[0]
+                gene_key = hyper.get("gene_key") or summary.get("gene_key") or "index"
+                sample_key = hyper.get("sample_key") or None
+                extra_obs = (
+                    [hyper["label_key"]] if job["recipe"] == "classifier-fit" and hyper.get("label_key") else None
+                )
+                size = await asyncio.to_thread(
+                    request_body,
+                    self.settings.data_dir / "samples" / sid / "sample.h5ad",
+                    req_path,
+                    coord_key,
+                    gene_key,
+                    sample_key,
+                    False,  # the sample is CP10K log1p: the pre-flight check blocked each other scale
+                    keep_obs_keys=extra_obs,
+                )
+                total_bytes += size
+                if total_bytes > self.settings.max_uri_bytes:
+                    raise TrainingError(413, "total training input exceeds max_uri_bytes")
+                key = f"{job['s3_prefix']}/inputs/{sid}.h5ad"
+                await asyncio.to_thread(self.objects.put, req_path, key)
+                uris.append(self.objects.uri_for(key))
             finally:
                 req_path.unlink(missing_ok=True)
         return uris
@@ -392,10 +470,11 @@ class TrainingManager:
             cmd_args.extend(["--sampler-mode", str(hyper["sampler_mode"])])
         if hyper.get("select_best_on"):
             cmd_args.extend(["--select-best-on", str(hyper["select_best_on"])])
-        if hyper.get("normalize_raw_counts"):
-            cmd_args.append("--normalize-raw-counts")
-        if hyper.get("coord_scale_pitch"):
-            cmd_args.extend(["--coord-scale-pitch", str(hyper["coord_scale_pitch"])])
+        if not json.loads(job["sample_ids"] or "[]"):  # an LMDB dataset; a sample is preprocessed in the web
+            if hyper.get("normalize_raw_counts"):
+                cmd_args.append("--normalize-raw-counts")
+            if hyper.get("coord_scale_pitch"):
+                cmd_args.extend(["--coord-scale-pitch", str(hyper["coord_scale_pitch"])])
         if hyper.get("label_key"):
             cmd_args.extend(["--label-key", str(hyper["label_key"])])
         if hyper.get("classifier_algo"):
@@ -499,9 +578,15 @@ class TrainingManager:
         adata = anndata.read_h5ad(self.settings.data_dir / "samples" / emb_run["sample_id"] / "sample.h5ad")
         if label_key not in adata.obs.columns:
             raise TrainingError(400, f"sample has no obs column {label_key!r}")
-        valid = adata.obs[label_key].notna().to_numpy()
+        if emb.shape[0] != adata.n_obs:
+            raise TrainingError(
+                400,
+                f"the embedding run {emb_run_id} has {emb.shape[0]} rows and the sample has {adata.n_obs} cells; "
+                "the run left out a small sample, so use the GPU classifier-fit or a run that keeps each cell",
+            )
+        valid = valid_label_mask(adata.obs[label_key])  # 1 definition of a valid label with train.py
         x = np.asarray(emb[valid], dtype=np.float32)
-        y = adata.obs[label_key].iloc[valid].astype(str).to_numpy()
+        y = adata.obs[label_key].astype(str).str.strip().to_numpy()[valid]
         classes, counts = np.unique(y, return_counts=True)
         if classes.size < 2 or int(counts.min()) < 2:
             raise TrainingError(400, "classifier-fit needs at least 2 classes with >= 2 cells each")

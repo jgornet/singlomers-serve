@@ -48,7 +48,7 @@ async def test_upload_both_tasks_and_all_downloads(tmp_path: Path) -> None:
                         "sample_id": sid,
                         "model": "cifm-test",
                         "task": task,
-                        "arguments": {"radius": 1000},
+                        "arguments": {"radius": 1000, "min_cells_per_sample": 1},
                         "input": {"coordinates_key": "spatial", "gene_key": "index", "normalize": False},
                     },
                 )

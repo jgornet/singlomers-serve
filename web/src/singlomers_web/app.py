@@ -21,12 +21,18 @@ import numpy as np
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from singlomers.data.vocabularies import resolve_known_vocabulary
 from starlette.background import BackgroundTask
 
 from singlomers_web.client import EndpointClient, RunFailed
 from singlomers_web.derive import annotated, clusters_again, compare_classification_obs, run_column
-from singlomers_web.runs import ARGUMENTS, TASK_ARGUMENTS, RunQueue, input_options, validate_arguments
+from singlomers_web.runs import (
+    ARGUMENTS,
+    TASK_ARGUMENTS,
+    RunQueue,
+    check_run_preflight,
+    input_options,
+    validate_arguments,
+)
 from singlomers_web.samples import (
     ARCHIVE_TYPES,
     BadSample,
@@ -49,11 +55,19 @@ from singlomers_web.training import (
     format_training_job,
     validate_skops_bytes,
 )
+from singlomers_web.vocab import resolve_model_vocabulary
 from singlomers_web.xenium import add_xenium
 
 api_router = APIRouter()
 BUSY_CLUSTERS: set[int] = set()  # the runs whose clusters are computed now
 STATE_TYPES = ("application/json", "application/x-hdf5", "application/zip", "application/x-tar", "application/gzip")
+
+
+def blocked(report) -> JSONResponse:
+    """HTTP 400 for a pre-flight check with an error: the messages of the errors and each check."""
+    errors = [c.message for c in report.checks if c.level == "error"]
+    body = {"error": "; ".join(errors), "checks": [c.to_dict() for c in report.checks]}
+    return JSONResponse(body, status_code=400)
 
 
 def fail(status: int, message: str) -> JSONResponse:
@@ -100,6 +114,7 @@ def format_run(row: dict, sample_name: str | None = None) -> dict:
     out = dict(row)
     out["arguments"] = json.loads(row["arguments"])
     out["input"] = json.loads(row["input"])
+    out["sanity_report"] = json.loads(row["sanity_report"]) if row.get("sanity_report") else None
     if sample_name is not None:
         out["sample_name"] = sample_name
     return out
@@ -260,7 +275,7 @@ async def post_preprocess_sample(request: Request, sample_id: str):
         if not isinstance(payload, dict):
             raise ValueError("the body is a JSON object")
         target_model = payload.get("target_model") or None
-        target_vocab = resolve_known_vocabulary(target_model) if target_model else None
+        target_vocab = await resolve_model_vocabulary(state.training, target_model)
     except ValueError as error:
         return fail(400, f"bad preprocess request: {error}")
     if target_model is not None and target_vocab is None:
@@ -307,8 +322,6 @@ async def post_run(request: Request):
     if sample is None:
         return fail(404, f"no sample {sample_id}")
     summary = json.loads(sample["summary"])
-    if any(check["level"] == "error" for check in summary["checks"]):
-        return fail(400, "the sample has a check with an error, so it cannot start a run")
     if state.client.list_error == "the model list was not read yet":
         await state.client.models()
     listed = {entry["name"]: entry for entry in state.client.listed}
@@ -316,8 +329,11 @@ async def post_run(request: Request):
         return fail(400, f"the model list has no model {model!r} that the application can call")
     try:
         chosen = input_options(summary, options)
-    except ValueError as error:
+        report = await check_run_preflight(state, payload)
+    except (ValueError, BadSample) as error:
         return fail(400, f"bad input: {error}")
+    if not report.passed:  # the run would fail on the GPU, or it would read raw counts (open question 29)
+        return blocked(report)
     if await asyncio.to_thread(used_bytes, state.settings.data_dir) >= state.settings.max_data_bytes:
         return fail(507, f"the data directory is at its limit of {state.settings.max_data_bytes} bytes")
     arguments["gene_key"] = "index"  # the gene IDs are in the index of the body
@@ -325,8 +341,8 @@ async def post_run(request: Request):
         arguments["sample_key"] = chosen["sample_key"]
     now = datetime.now(UTC).isoformat(timespec="seconds")
     run_id = state.store.run(
-        "INSERT INTO runs (sample_id, model, task, arguments, input, state, created_at, classifier_id) "
-        "VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)",
+        "INSERT INTO runs (sample_id, model, task, arguments, input, state, created_at, classifier_id, "
+        "sanity_report) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)",
         sample_id,
         model,
         task,
@@ -334,11 +350,27 @@ async def post_run(request: Request):
         json.dumps(chosen),
         now,
         classifier_id if task == "classification" else None,
+        json.dumps(report.to_dict(include_stats=False)),
     )
     state.queue.submit(model)
     row = state.store.one("SELECT * FROM runs WHERE id = ?", run_id)
     assert row is not None
     return JSONResponse(format_run(row, sample["name"]), status_code=201)
+
+
+@api_router.post("/runs/check")
+async def post_run_check(request: Request):
+    """The checks of a run form, before the run: no part of X is read and no model is woken."""
+    try:
+        payload = await request.json()
+        if payload.get("task") not in TASK_ARGUMENTS:
+            raise ValueError("the task is embedding, simulation, or classification")
+        report = await check_run_preflight(request.app.state, payload)
+    except LookupError as error:
+        return fail(404, str(error))
+    except (ValueError, KeyError, TypeError, AttributeError, BadSample) as error:
+        return fail(400, f"bad run: {error}")
+    return report.to_dict(include_stats=False)
 
 
 @api_router.get("/runs")
@@ -617,6 +649,22 @@ async def post_training_job(request: Request):
         return await tm.create_job(body)
     except TrainingError as error:
         return fail(error.status, str(error))
+
+
+@api_router.post("/training/check")
+async def post_training_check(request: Request):
+    """The checks of a training form, before the job: .h5ad samples, or the files of an NFS LMDB dataset."""
+    tm: TrainingManager = request.app.state.training
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("the body must be a JSON object")
+        report = await tm.check_preflight(body)
+    except TrainingError as error:
+        return fail(error.status, str(error))
+    except (ValueError, KeyError, TypeError, BadSample) as error:
+        return fail(400, f"bad training job: {error}")
+    return report.to_dict(include_stats=False)
 
 
 @api_router.get("/training/{job_id}")

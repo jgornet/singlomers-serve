@@ -31,9 +31,9 @@ def make_h5ad(
     elif raw_counts:
         arr = rng.integers(0, 12, size=(cells, genes)).astype(np.float32)
         arr[0, 0] = 5.0
-    else:
-        arr = np.log1p(rng.uniform(0.0, 5.0, size=(cells, genes))).astype(np.float32)
-        arr[0, 0] = 1.25
+    else:  # CP10K log1p, the scale that a run needs
+        linear = rng.uniform(0.0, 5.0, size=(cells, genes))
+        arr = np.log1p(linear / linear.sum(axis=1, keepdims=True) * 1e4).astype(np.float32)
     if negative:
         arr[0, 0] = -1.0
     matrix = arr if dense else scipy.sparse.csr_matrix(arr)

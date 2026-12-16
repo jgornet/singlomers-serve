@@ -52,7 +52,7 @@ async def test_embedding_three_groups_recluster_and_derive_again(tmp_path: Path)
                     "sample_id": sample["id"],
                     "model": "cifm-test",
                     "task": "embedding",
-                    "arguments": {"radius": 20},
+                    "arguments": {"radius": 20, "min_cells_per_sample": 1},
                     "input": {"coordinates_key": "spatial", "gene_key": "index", "normalize": False},
                 },
             )

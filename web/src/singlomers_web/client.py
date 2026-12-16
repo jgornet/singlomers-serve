@@ -39,9 +39,23 @@ def format_status_error(status: int, raw: str) -> str:
 
 
 class RunFailed(Exception):
-    def __init__(self, status: int | None, message: str):
+    def __init__(self, status: int | None, message: str, checks: list[dict] | None = None):
         super().__init__(message)
         self.status = status
+        self.checks = checks  # the failed checks of a singlomers-serve error body
+
+
+def parse_error_body(raw: bytes) -> tuple[str, list[dict] | None]:
+    """The message and the checks of an error body. A body that is not the JSON of singlomers-serve is text."""
+    text = raw.decode("utf-8", "replace")
+    try:
+        body = json.loads(text)
+    except ValueError:
+        return text[:500], None
+    if not isinstance(body, dict) or not isinstance(body.get("error"), str):
+        return text[:500], None
+    checks = body.get("checks")
+    return body["error"][:500], checks if isinstance(checks, list) else None
 
 
 @dataclass
@@ -236,8 +250,11 @@ class EndpointClient:
                             )
                             raise RunFailed(response.status_code, f"{what} {self.settings.request_timeout:.0f} s")
                     elif response.status_code != 200:
-                        text = (await response.aread()).decode("utf-8", "replace")[:500]
-                        raise RunFailed(response.status_code, format_status_error(response.status_code, text))
+                        raw = await response.aread()
+                        message, checks = parse_error_body(raw[: 1 << 20])  # the checks before the cut to 500
+                        raise RunFailed(
+                            response.status_code, format_status_error(response.status_code, message), checks
+                        )
                     elif out is None:
                         data = await response.aread()
                         return CallResult(None, len(data), json.loads(data))

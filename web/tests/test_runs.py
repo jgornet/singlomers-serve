@@ -77,7 +77,7 @@ async def test_run_lifecycle_queued_to_deriving_and_validation(tmp_path: Path) -
                     "sample_id": s_ok["id"],
                     "model": "cifm-test",
                     "task": "embedding",
-                    "arguments": {"radius": 20},
+                    "arguments": {"radius": 20, "min_cells_per_sample": 1},
                     "input": {"coordinates_key": "spatial", "gene_key": "index", "normalize": False},
                 },
             )
@@ -136,7 +136,7 @@ async def test_cancel_claim_race_recover_and_stop(tmp_path: Path) -> None:
                     "sample_id": sid,
                     "model": "cifm-test",
                     "task": "embedding",
-                    "arguments": {"radius": 20},
+                    "arguments": {"radius": 20, "min_cells_per_sample": 1},
                     "input": {"coordinates_key": "spatial", "gene_key": "index", "normalize": False},
                 },
             )
@@ -162,7 +162,7 @@ async def test_cancel_claim_race_recover_and_stop(tmp_path: Path) -> None:
                     "sample_id": sid,
                     "model": "cifm-test",
                     "task": "embedding",
-                    "arguments": {"radius": 20},
+                    "arguments": {"radius": 20, "min_cells_per_sample": 1},
                     "input": {"coordinates_key": "spatial", "gene_key": "index", "normalize": False},
                 },
             )

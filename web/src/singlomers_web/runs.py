@@ -10,12 +10,15 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from singlomers.data.sanity import SanityReport, check_inference_inputs
+
 from singlomers_web.client import CallResult, EndpointClient, RunFailed
 from singlomers_web.derive import derive as default_derive
 from singlomers_web.objects import ObjectStore
-from singlomers_web.samples import BadSample, request_body
+from singlomers_web.samples import BadSample, request_body, stats_for_chosen_keys
 from singlomers_web.settings import BODY_LIMIT, Settings
 from singlomers_web.store import Store
+from singlomers_web.vocab import resolve_model_vocabulary
 
 ARGUMENTS: dict[str, type] = {
     "radius": float,
@@ -63,7 +66,11 @@ def validate_arguments(task: str, given: dict) -> dict[str, str]:
 
 
 def input_options(summary: dict, options: dict) -> dict:
-    """Validate and normalize coordinates_key, gene_key, sample_key, and normalize against sample summary."""
+    """Validate coordinates_key, gene_key and sample_key against the sample summary.
+
+    A new run has `normalize: False`: Preprocess & QC replaces the per-run toggle (open question 12). A run that was
+    queued before keeps its flag, and `write_body()` still reads it.
+    """
     coords = summary.get("coordinates") or []
     coordinates_key = options.get("coordinates_key") or (coords[0] if coords else None)
     if coordinates_key not in coords:
@@ -80,19 +87,33 @@ def input_options(summary: dict, options: dict) -> dict:
         if sample_key not in obs_names:
             raise ValueError(f"unknown sample_key {sample_key!r}")
 
-    has_raw_warning = any(c.get("action") == "normalize" for c in summary.get("checks") or [])
-    normalize_flag = options.get("normalize")
-    if normalize_flag is None:
-        normalize_flag = has_raw_warning
-    if not isinstance(normalize_flag, bool):
-        raise ValueError("normalize must be a boolean")
-
     return {
         "coordinates_key": coordinates_key,
         "gene_key": gene_key,
         "sample_key": sample_key,
-        "normalize": normalize_flag,
+        "normalize": False,
     }
+
+
+async def check_run_preflight(state, payload: dict) -> SanityReport:
+    """The checks of a run before it is queued. It reads the stored scan and no part of X, and wakes no model."""
+    sample = state.store.one("SELECT * FROM samples WHERE id = ?", payload["sample_id"])
+    if sample is None:
+        raise LookupError(f"unknown sample {payload['sample_id']!r}")
+    chosen = input_options(json.loads(sample["summary"]), payload.get("input") or {})
+    stats = await asyncio.to_thread(stats_for_chosen_keys, state.settings, state.store, sample, chosen)
+    model = payload.get("model") or None
+    vocabulary = await resolve_model_vocabulary(state.training, model)
+    arguments = validate_arguments(payload["task"], payload.get("arguments") or {})
+    return check_inference_inputs(
+        stats,
+        target_vocabulary=vocabulary,
+        vocabulary_known=vocabulary is not None,
+        target_model=model,
+        min_cells_per_sample=int(arguments.get("min_cells_per_sample", 100)),
+        radius=None if arguments.get("knn") or arguments.get("knn_radius") else float(arguments.get("radius", 20.0)),
+        strict_scale=True,  # the web blocks a run on a scale that is not CP10K log1p (open question 29)
+    )
 
 
 def write_body(settings: Settings, store: Store, run: dict, out: Path) -> int:
@@ -267,7 +288,8 @@ class RunQueue:
                 await asyncio.to_thread(self.derive_fn, self.settings, self.store, rid, body)
                 self.store.set_run(rid, state="done", derive_seconds=time.monotonic() - started)
         except RunFailed as error:
-            self.store.set_run(rid, state="failed", status=error.status, error=str(error)[:500])
+            extra = {"sanity_report": json.dumps({"passed": False, "checks": error.checks})} if error.checks else {}
+            self.store.set_run(rid, state="failed", status=error.status, error=str(error)[:500], **extra)
         except asyncio.CancelledError:
             if not self.stopping:  # a stop of the backend leaves the state for recover()
                 self.store.set_run(rid, state="cancelled")
