@@ -1,0 +1,49 @@
+# Installs the host NFS client and mounts the Filestore share on every node,
+# before cedana-csx starts. gke.sh gpu replaces __FILESTORE_EXPORT__ and
+# __CSX_MOUNT_PATH__ and applies it.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: singlomers-node-prep
+  namespace: kube-system
+spec:
+  selector:
+    matchLabels:
+      app: singlomers-node-prep
+  template:
+    metadata:
+      labels:
+        app: singlomers-node-prep
+    spec:
+      hostPID: true
+      tolerations:
+        - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+        - {key: cedana.ai/not-ready, operator: Exists, effect: NoSchedule}
+      initContainers:
+        - name: mount-filestore
+          image: ubuntu:24.04
+          securityContext:
+            privileged: true
+          command: ["/bin/bash", "-ce"]
+          args:
+            - |
+              nsenter --target 1 --mount --uts --ipc --net -- /bin/bash -ce '
+                if [[ ! -x /sbin/mount.nfs ]]; then
+                  export DEBIAN_FRONTEND=noninteractive
+                  apt-get update -qq
+                  apt-get install -y --no-install-recommends nfs-common
+                fi
+                mkdir -p "__CSX_MOUNT_PATH__"
+                if ! mountpoint -q "__CSX_MOUNT_PATH__"; then
+                  mount -t nfs "__FILESTORE_EXPORT__" "__CSX_MOUNT_PATH__"
+                fi
+              '
+      containers:
+        # gke.sh check runs nsenter in this container, so it needs a shell (pause has none).
+        - name: shell
+          image: ubuntu:24.04
+          command: ["sleep", "infinity"]
+          securityContext:
+            privileged: true
+          resources:
+            requests: {cpu: 1m, memory: 8Mi}

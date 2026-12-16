@@ -1,0 +1,15 @@
+# Values of cedana-helm-charts/cedana-token-factory on GKE, on top of the chart's values.
+# gke.sh cedana sets the cluster id, the token, the image tags, the singlomers image,
+# the engine prepull image, Switchyard's public URL and hub.* on the command line.
+spoke:
+  image: {repository: cedana/cedana-token-factory-test}
+switchyard:
+  image: {repository: cedana/cedana-switchyard-test}
+# A singlomers Model renders a Deployment and a Service, not a DynamoGraphDeployment.
+dynamo:
+  enabled: false
+enginePrepull:
+  nodeSelector:
+    cloud.google.com/gke-accelerator: nvidia-a100-80gb
+  tolerations:
+    - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}

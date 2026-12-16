@@ -1,0 +1,50 @@
+# Switchyard on https://__GATEWAY_HOST__ through a Global external Application
+# Load Balancer. gke.sh gateway replaces the __NAMES__ and applies it. The spoke
+# (svc/tokenfactory) stays private: callers reach it with kubectl port-forward.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {name: switchyard-gateway, namespace: cedana-token-factory}
+spec:
+  gatewayClassName: gke-l7-global-external-managed
+  addresses:
+    - {type: NamedAddress, value: __GATEWAY_IP_NAME__}
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: "__GATEWAY_HOST__"
+      tls:
+        mode: Terminate
+        options:
+          networking.gke.io/pre-shared-certs: __GATEWAY_CERT_NAME__
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: switchyard-https, namespace: cedana-token-factory}
+spec:
+  parentRefs: [{name: switchyard-gateway}]
+  hostnames: ["__GATEWAY_HOST__"]
+  rules:
+    - backendRefs: [{name: switchyard, port: 4000}]
+---
+# A cold start or a CSX restore takes longer than the load balancer's 30 s default.
+apiVersion: networking.gke.io/v1
+kind: GCPBackendPolicy
+metadata: {name: switchyard-backend-policy, namespace: cedana-token-factory}
+spec:
+  targetRef: {group: "", kind: Service, name: switchyard}
+  default:
+    timeoutSec: 300
+---
+# Switchyard answers 200 on /health, not on /.
+apiVersion: networking.gke.io/v1
+kind: HealthCheckPolicy
+metadata: {name: switchyard-healthcheck, namespace: cedana-token-factory}
+spec:
+  targetRef: {group: "", kind: Service, name: switchyard}
+  default:
+    checkIntervalSec: 10
+    timeoutSec: 5
+    config:
+      type: HTTP
+      httpHealthCheck: {port: 4000, requestPath: /health}
