@@ -178,6 +178,23 @@ def validate_h5ad_gene_overlap(
     return counts
 
 
+def _flat_ids(vocabulary) -> list[str] | None:
+    """The gene IDs of a vocabulary of `config.json`: 1 list of IDs for each channel, or 1 ID for each channel."""
+    if not vocabulary:
+        return None
+    return [str(g) for entry in vocabulary for g in ([entry] if isinstance(entry, str) else entry)]
+
+
+def _scan_inputs(paths: list[Path], args: argparse.Namespace) -> list[dict]:
+    from singlomers.data.sanity import scan_h5ad_stats
+
+    key = args.gene_id_column or "index"
+    return [
+        {**scan_h5ad_stats(p, sample_key=args.sample_key, gene_key=key, discover_layers=False), "name": p.name}
+        for p in paths
+    ]
+
+
 def upload_epoch_atomic(
     s3_cfg: S3Settings,
     prefix_uri: str,
@@ -349,6 +366,7 @@ def build_flax_argv(
         argv.extend(["--num_hops", str(args.num_hops), "--min_cells_per_sample", str(args.min_cells_per_sample)])
     if post_epoch_cmd:
         argv.extend(["--post_epoch_cmd", post_epoch_cmd])
+    argv.extend(["--sanity_mode", "off"])  # run_flax_train() ran the checks before the trainer starts
     return argv
 
 
@@ -481,25 +499,52 @@ def run_classifier_fit(args: argparse.Namespace, s3_cfg: S3Settings, work: Path)
             p.write_bytes(s3.read(uri))
             local_paths.append(p)
 
-    device = args.device or ("cuda:0" if torch.cuda.is_available() else "cpu")
-    server = Server.load(str(base_dir), ["embedding"], device, model_id="base")
-    all_emb, all_labels = [], []
-    for p in local_paths:
-        adata = anndata.read_h5ad(p)
+    from singlomers.data.sanity import check_training_inputs, valid_label_mask
+    from singlomers.data.tissue_graph import build_tissue_graph
+
+    from .server import _gene_ids
+
+    base_cfg = json.loads((base_dir / "config.json").read_text(encoding="utf-8"))
+    base_vocab = base_cfg.get("gene_vocabulary") or base_cfg.get("gene_ids")
+    adatas = [anndata.read_h5ad(p) for p in local_paths]
+    for p, adata in zip(local_paths, adatas, strict=True):
         if args.label_key not in adata.obs.columns:
             raise ValueError(f"{p.name}: adata.obs has no column {args.label_key!r}")
-        valid = adata.obs[args.label_key].notna().to_numpy()
-        adata = adata[valid].copy()
-        embed_args = {"with_centre_cells": False, "num_hops": args.num_hops, "min_cells_per_sample": args.min_cells_per_sample}
-        if args.knn is not None:
-            embed_args["knn"] = args.knn
-        else:
-            embed_args["radius"] = args.radius
-        if args.sample_key:
-            embed_args["sample_key"] = args.sample_key
-        out = server.pipelines["embedding"](adata, num_workers=0, **embed_args)
-        all_emb.append(np.asarray(out, dtype=np.float32))
-        all_labels.extend(adata.obs[args.label_key].astype(str).tolist())
+    check_training_inputs(
+        _scan_inputs(local_paths, args),
+        recipe="classifier-fit",
+        target_vocabulary=base_vocab,
+        min_cells_per_sample=args.min_cells_per_sample,
+        labels_per_sample=[adata.obs[args.label_key].tolist() for adata in adatas],
+    ).raise_if_failed()
+
+    device = args.device or ("cuda:0" if torch.cuda.is_available() else "cpu")
+    server = Server.load(str(base_dir), ["embedding"], device, model_id="base")
+    base_vocab_of_model = server.model.config.gene_vocabulary
+    all_emb, all_labels = [], []
+    for adata in adatas:
+        # The whole tissue first: an unlabelled cell is a neighbour of a labelled cell (open question 25).
+        graph = build_tissue_graph(
+            adata,
+            sample_key=args.sample_key,
+            radius=None if args.knn is not None else args.radius,
+            knn=args.knn,
+            min_cells_per_sample=args.min_cells_per_sample,
+            sanity_mode="off",
+        )
+        emb = server.pipelines["embedding"](
+            graph,
+            num_workers=0,
+            with_centre_cells=False,
+            num_hops=args.num_hops,
+            # A model with no vocabulary reads the genes in its own order, as the pipeline does with no IDs.
+            gene_vocabulary=_gene_ids(adata, args.gene_id_column or "index") if base_vocab_of_model else None,
+            sanity_mode="off",
+        )
+        labels = adata.obs[args.label_key].iloc[graph.cells.numpy()]  # graph.cells holds input rows, in order
+        valid = valid_label_mask(labels)
+        all_emb.append(np.asarray(emb, dtype=np.float32)[valid])
+        all_labels.extend(labels.astype(str).str.strip().to_numpy()[valid].tolist())
 
     clf, metrics = fit_classifier_arrays(
         np.concatenate(all_emb, axis=0),
@@ -558,7 +603,7 @@ def run_flax_train(args: argparse.Namespace, s3_cfg: S3Settings, work: Path) -> 
     enforce_param_limit(base_dir, allow_large=args.allow_large_model)
 
     cfg = json.loads((base_dir / "config.json").read_text(encoding="utf-8"))
-    base_gene_ids = cfg.get("gene_ids")
+    base_vocab = cfg.get("gene_vocabulary") or cfg.get("gene_ids")  # CIFM configs hold gene_vocabulary
 
     local_inputs: list[Path] = []
     if not args.dataset_dir:
@@ -571,7 +616,23 @@ def run_flax_train(args: argparse.Namespace, s3_cfg: S3Settings, work: Path) -> 
                 p = in_dir / f"input_{idx}.h5ad"
                 p.write_bytes(s3.read(uri))
                 local_inputs.append(p)
-        validate_h5ad_gene_overlap(local_inputs, base_gene_ids, args.gene_id_column)
+        from singlomers.data.sanity import check_training_inputs
+
+        check_training_inputs(
+            _scan_inputs(local_inputs, args),
+            recipe=args.recipe,
+            normalize_raw_counts=args.normalize_raw_counts,
+            target_vocabulary=base_vocab,
+            min_cells_per_sample=args.min_cells_per_sample,
+        ).raise_if_failed()
+        validate_h5ad_gene_overlap(local_inputs, _flat_ids(base_vocab), args.gene_id_column)
+    else:
+        from singlomers.data.sanity import check_lmdb_cache_inputs
+
+        dataset = Path(args.dataset_dir)
+        check_lmdb_cache_inputs(
+            dataset / "train", base_vocab, args.sampler_mode, dataset / "train_sample_weights.json"
+        ).raise_if_failed()
 
     out_dir = work / "out"
     out_dir.mkdir(parents=True, exist_ok=True)

@@ -201,12 +201,26 @@ def test_t12_atomic_epoch_upload_pruning_and_resume(tmp_path, monkeypatch):
     assert (restored / "optimizer.safetensors").read_bytes() == b"opt-3"
 
 
+def _write_cache_files(directory: Path, gene_ids: list[str]) -> None:
+    """The files that check_lmdb_cache_inputs() reads, for a CP10K log1p cache of 2 samples."""
+    directory.mkdir(parents=True)
+    (directory / "data.lmdb").mkdir()
+    for name in ("indices.npy", "indptr.npy"):
+        np.save(directory / name, np.zeros(1, dtype=np.int64))
+    np.save(directory / "shape.npy", np.array([10, len(gene_ids)]))
+    for name in ("coordinates.pt", "sample_batch.pt", "gene_masks.pt", "gene_stds.pt", "edge_ptr.pt", "edge_dst.pt"):
+        (directory / name).write_bytes(b"x")
+    meta = {"sample_names": ["s0", "s1"], "gene_ids": gene_ids, "detected_scale": "log1p_cp10k", "radius": 20.0}
+    (directory / "tissue_graph.json").write_text(json.dumps(meta))
+
+
 def test_t13_als_eval_hook_attached_to_metrics(tmp_path, monkeypatch):
     mem = _MemoryS3Store().patch(monkeypatch)
-    model_dir, adata_path, _ = _make_tiny_model_and_adata(tmp_path, num_genes=64)
+    model_dir, adata_path, gene_ids = _make_tiny_model_and_adata(tmp_path, num_genes=64)
     ds_dir = tmp_path / "als_ds"
     ds_dir.mkdir()
     (ds_dir / "als_manifest.csv").write_text("donor_id,condition\nd1,als\n")
+    _write_cache_files(ds_dir / "train", gene_ids)
 
     # Stub Flax training + evaluate_als subprocess to verify orchestration and metrics wiring.
     fake_out = tmp_path / "work" / "out"
