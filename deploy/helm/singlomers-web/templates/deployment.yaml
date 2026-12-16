@@ -1,0 +1,156 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "sw.name" . }}
+  labels: {{- include "sw.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {{- include "sw.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "sw.selector" . | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: server
+          image: {{ include "sw.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "--allowed-host"
+            - {{ .Values.ingress.host | quote }}
+            - "--allowed-host"
+            - "localhost"
+            - "--max-preprocess-nnz"
+            - {{ .Values.maxPreprocessNnz | int64 | quote }}
+            {{- if .Values.s3.bucket }}
+            - "--s3-credentials"
+            - "/var/run/s3/credentials"
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: SINGLOMERS_WEB_DATA
+              value: "/data"
+            - name: NUMBA_CACHE_DIR
+              value: "/data/cache/numba"
+            - name: SWITCHYARD_URL
+              value: {{ .Values.switchyardURL | quote }}
+            {{- if .Values.spokeURL }}
+            - name: SPOKE_URL
+              value: {{ .Values.spokeURL | quote }}
+            - name: SPOKE_NAMESPACE
+              value: {{ .Values.spokeNamespace | quote }}
+            {{- end }}
+            {{- if .Values.spokeTokenFile }}
+            - name: SPOKE_TOKEN_FILE
+              value: {{ .Values.spokeTokenFile | quote }}
+            {{- end }}
+            - name: SINGLOMERS_TRAINING_ENABLED
+              value: {{ .Values.training.enabled | quote }}
+            {{- if .Values.training.enabled }}
+            {{- if .Values.training.trainImage }}
+            - name: SINGLOMERS_TRAIN_IMAGE
+              value: {{ .Values.training.trainImage | quote }}
+            {{- end }}
+            - name: SINGLOMERS_TRAINING_S3_PREFIX
+              value: {{ .Values.training.s3Prefix | default "training" | quote }}
+            - name: SINGLOMERS_CLASSIFIERS_S3_PREFIX
+              value: {{ .Values.training.classifiersPrefix | default "classifiers" | quote }}
+            - name: SINGLOMERS_MAX_GPU_SECONDS_CAP
+              value: {{ .Values.training.maxGpuSecondsCap | default 43200 | quote }}
+            - name: SINGLOMERS_PREEMPT_MODE
+              value: {{ .Values.training.preemptMode | default "criu" | quote }}
+            - name: SINGLOMERS_XLA_CACHE_DIR
+              value: {{ .Values.training.xlaCacheDir | default "/mnt/cedana-csx/xla-cache" | quote }}
+            {{- if .Values.training.filestoreNfsServer }}
+            - name: SINGLOMERS_FILESTORE_NFS_SERVER
+              value: {{ .Values.training.filestoreNfsServer | quote }}
+            - name: SINGLOMERS_FILESTORE_NFS_PATH
+              value: {{ .Values.training.filestoreNfsPath | quote }}
+            - name: SINGLOMERS_FILESTORE_MOUNT_PATH
+              value: {{ .Values.training.filestoreMountPath | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.s3.bucket }}
+            - name: S3_BUCKET
+              value: {{ .Values.s3.bucket | quote }}
+            - name: S3_PREFIX
+              value: {{ .Values.s3.prefix | default "runs" | quote }}
+            {{- if .Values.s3.endpoint }}
+            - name: S3_ENDPOINT
+              value: {{ .Values.s3.endpoint | quote }}
+            {{- end }}
+            {{- if .Values.s3.region }}
+            - name: S3_REGION
+              value: {{ .Values.s3.region | quote }}
+            {{- end }}
+            {{- end }}
+            - name: INFERENCE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secret.existingSecret }}
+                  key: INFERENCE_KEY
+          livenessProbe:
+            httpGet:
+              path: /live
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: localhost
+            periodSeconds: 20
+            failureThreshold: 6
+          readinessProbe:
+            httpGet:
+              path: /live
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: localhost
+            periodSeconds: 10
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            {{- if .Values.s3.bucket }}
+            - name: s3-credentials
+              mountPath: /var/run/s3
+              readOnly: true
+            {{- end }}
+            {{- if and .Values.training.enabled .Values.training.filestoreNfsServer }}
+            - name: filestore-datasets
+              mountPath: {{ .Values.training.datasetsPrefix | default "/mnt/cedana-csx/datasets" }}
+              subPath: datasets
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "sw.name" . }}-data
+        {{- if .Values.s3.bucket }}
+        - name: s3-credentials
+          secret:
+            secretName: {{ .Values.secret.existingSecret }}
+            items:
+              - key: credentials
+                path: credentials
+        {{- end }}
+        {{- if and .Values.training.enabled .Values.training.filestoreNfsServer }}
+        - name: filestore-datasets
+          nfs:
+            server: {{ .Values.training.filestoreNfsServer | quote }}
+            path: {{ .Values.training.filestoreNfsPath | quote }}
+            readOnly: true
+        {{- end }}

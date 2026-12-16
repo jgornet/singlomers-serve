@@ -1,0 +1,441 @@
+<script lang="ts">
+  import { AlertTriangle, CheckCircle2, Download, FlaskConical, FolderOpen, Info, Play, Trash2, Upload, XCircle } from 'lucide-svelte'
+  import { getJson, send, upload } from '../lib/api'
+  import { checksOf, hasErrors, needsPreprocess, preprocessSource } from '../lib/checks'
+  import type { ModelInfo, Sample } from '../lib/types'
+  import { cn, formatBytes, formatTime } from '../lib/utils'
+  import { xeniumTar } from '../lib/tar'
+  import PreprocessModal from './PreprocessModal.svelte'
+
+  interface Props {
+    models?: ModelInfo[]
+    onNewRun?: (sample: Sample) => void
+    onChanged?: () => void
+  }
+
+  let { models = [], onNewRun, onChanged }: Props = $props()
+  let preprocessing = $state<Sample | null>(null) // the raw sample of an open Preprocess & QC dialog
+
+  let samples = $state<Sample[]>([])
+  let selected = $state<Sample | null>(null)
+  let progress = $state<number | null>(null) // null: no upload runs
+  let error = $state('')
+  let minCounts = $state(20)
+  let dragging = $state(false)
+
+  let fileInput: HTMLInputElement | undefined
+  let dirInput: HTMLInputElement | undefined
+
+  const TYPES: [string, string][] = [
+    ['.h5ad', 'application/x-hdf5'],
+    ['.zip', 'application/zip'],
+    ['.tar', 'application/x-tar'],
+    ['.tar.gz', 'application/gzip'],
+    ['.tgz', 'application/gzip'],
+  ]
+
+  async function sendUpload(name: string, body: Blob, type: string, archive: boolean) {
+    error = ''
+    progress = 0
+    try {
+      const sample = await upload(name, body, type, archive ? minCounts : null, (fraction) => (progress = fraction))
+      samples = [sample, ...samples.filter((other) => other.id !== sample.id)]
+      selected = sample
+      onChanged?.()
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : String(cause) // shown as text, never as HTML
+    } finally {
+      progress = null
+    }
+  }
+
+  // <input type="file">: 1 h5ad file or 1 archive.
+  function chooseFile(file: File) {
+    const match = TYPES.filter(([suffix]) => file.name.toLowerCase().endsWith(suffix)).pop()
+    if (!match) {
+      error = 'Choose an .h5ad file, or a .zip, .tar or .tar.gz archive of a Xenium directory'
+      return
+    }
+    return sendUpload(file.name, file, match[1], match[1] !== 'application/x-hdf5')
+  }
+
+  // <input type="file" webkitdirectory>: the browser lists each file, and the page reads only 2 of them.
+  function chooseDirectory(list: FileList) {
+    const files = Array.from(list)
+    if (!files.length) return
+    try {
+      const directory = files[0]?.webkitRelativePath.split('/')[0] || 'xenium'
+      return sendUpload(`${directory}.tar`, xeniumTar(files), 'application/x-tar', true)
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : String(cause)
+    }
+  }
+
+  async function remove(sample: Sample) {
+    error = ''
+    try {
+      await send('DELETE', `/samples/${sample.id}`)
+      samples = samples.filter((other) => other.id !== sample.id)
+      if (selected?.id === sample.id) selected = samples[0] ?? null
+      onChanged?.()
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : String(cause) // 409 while a run of the sample is active
+    }
+  }
+
+  function onDrop(event: DragEvent) {
+    event.preventDefault()
+    dragging = false
+    const file = event.dataTransfer?.files?.[0]
+    if (file) chooseFile(file)
+  }
+
+  function checkSummary(sample: Sample): { text: string; tone: 'ok' | 'warn' | 'err' } {
+    const errors = checksOf(sample).filter((c) => c.level === 'error').length
+    const warnings = checksOf(sample).filter((c) => c.level === 'warning').length
+    if (errors > 0) return { text: `${errors} error${errors > 1 ? 's' : ''}`, tone: 'err' }
+    if (warnings > 0) return { text: `${warnings} warning${warnings > 1 ? 's' : ''}`, tone: 'warn' }
+    return { text: 'pass', tone: 'ok' }
+  }
+
+  function openPreprocess(sample: Sample) {
+    const source = preprocessSource(sample, samples)
+    if (!source) {
+      error = 'The raw sample of this derived sample was deleted, so Preprocess & QC cannot run again.'
+      return
+    }
+    preprocessing = source
+  }
+
+  function onDerived(sample: Sample) {
+    preprocessing = null
+    samples = [sample, ...samples.filter((other) => other.id !== sample.id)]
+    selected = sample
+    onChanged?.()
+  }
+
+  function parentName(sample: Sample): string | null {
+    if (sample.source !== 'preprocessed') return null
+    const parent = samples.find((s) => s.id === sample.parent_sample_id)
+    return parent?.name ?? sample.preprocessing?.parent_name ?? null
+  }
+
+  function previewBounds(points: [number, number][]) {
+    if (!points.length) return null
+    let minX = Infinity
+    let maxX = -Infinity
+    let minY = Infinity
+    let maxY = -Infinity
+    for (const [x, y] of points) {
+      if (x < minX) minX = x
+      if (x > maxX) maxX = x
+      if (y < minY) minY = y
+      if (y > maxY) maxY = y
+    }
+    const dx = Math.max(maxX - minX, 1e-6)
+    const dy = Math.max(maxY - minY, 1e-6)
+    return { minX, minY, dx, dy }
+  }
+
+  $effect(() => {
+    getJson<Sample[]>('/samples')
+      .then((list) => {
+        samples = list
+        if (!selected && list.length) selected = list[0]
+      })
+      .catch((cause) => (error = cause instanceof Error ? cause.message : String(cause)))
+  })
+</script>
+
+<div class="grid grid-cols-1 gap-5 lg:grid-cols-12">
+  <div class="space-y-4 lg:col-span-7">
+    <div
+      role="region"
+      aria-label="Upload sample"
+      class={cn(
+        'rounded-lg border-2 border-dashed p-5 text-center transition-colors',
+        dragging ? 'border-accent bg-accent/5' : 'border-border bg-muted/40',
+      )}
+      ondragover={(e) => {
+        e.preventDefault()
+        dragging = true
+      }}
+      ondragleave={() => (dragging = false)}
+      ondrop={onDrop}
+    >
+      <p class="font-medium text-foreground">Put an h5ad file or a Xenium archive here</p>
+      <div class="mt-2 flex flex-wrap items-center justify-center gap-3 text-sm">
+        <button type="button" class="btn" onclick={() => fileInput?.click()}>
+          <Upload class="h-4 w-4 text-accent" />
+          Choose a file
+        </button>
+        <span class="text-muted-foreground">or</span>
+        <button type="button" class="btn" onclick={() => dirInput?.click()}>
+          <FolderOpen class="h-4 w-4 text-accent" />
+          Choose a Xenium directory
+        </button>
+      </div>
+      <div class="mt-3 flex flex-wrap items-center justify-center gap-3 text-xs text-muted-foreground">
+        <span>4 GiB at most. Xenium directories send only cell_feature_matrix.h5 and cells.csv.gz.</span>
+        <label class="inline-flex items-center gap-1.5">
+          <span>Xenium min_counts:</span>
+          <input
+            type="number"
+            min="0"
+            max="1000000"
+            bind:value={minCounts}
+            class="w-20 rounded border border-border bg-white px-2 py-0.5 text-xs text-foreground"
+          />
+        </label>
+      </div>
+      <input
+        bind:this={fileInput}
+        type="file"
+        accept=".h5ad,.zip,.tar,.gz,.tgz"
+        class="hidden"
+        data-testid="file-input"
+        onchange={(e) => {
+          const f = (e.currentTarget as HTMLInputElement).files?.[0]
+          if (f) chooseFile(f)
+          ;(e.currentTarget as HTMLInputElement).value = ''
+        }}
+      />
+      <input
+        bind:this={dirInput}
+        type="file"
+        webkitdirectory
+        multiple
+        class="hidden"
+        data-testid="dir-input"
+        onchange={(e) => {
+          const list = (e.currentTarget as HTMLInputElement).files
+          if (list) chooseDirectory(list)
+          ;(e.currentTarget as HTMLInputElement).value = ''
+        }}
+      />
+      {#if progress !== null}
+        <div class="mx-auto mt-3 max-w-md">
+          <div class="h-2 w-full overflow-hidden rounded-full bg-border">
+            <div class="h-full bg-accent transition-all" style:width="{Math.round(progress * 100)}%"></div>
+          </div>
+          <p class="mt-1 text-xs text-muted-foreground">Uploading {Math.round(progress * 100)}%</p>
+        </div>
+      {/if}
+    </div>
+
+    {#if error}
+      <div class="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800" role="alert">
+        {error}
+      </div>
+    {/if}
+
+    <div class="card overflow-hidden p-0">
+      <div class="border-b border-border px-4 py-3">
+        <h2 class="text-sm font-semibold">Samples</h2>
+      </div>
+      {#if samples.length === 0}
+        <p class="px-4 py-6 text-sm text-muted-foreground">No samples uploaded yet.</p>
+      {:else}
+        <div class="overflow-x-auto">
+          <table class="w-full border-collapse">
+            <thead class="border-b border-border bg-muted/50">
+              <tr>
+                <th class="th">Name</th>
+                <th class="th">Source</th>
+                <th class="th text-right">Cells</th>
+                <th class="th text-right">Genes</th>
+                <th class="th text-right">Size</th>
+                <th class="th">Uploaded</th>
+                <th class="th text-right">Runs</th>
+                <th class="th">Checks</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each samples as sample (sample.id)}
+                {@const status = checkSummary(sample)}
+                <tr
+                  class={cn(
+                    'cursor-pointer border-b border-border last:border-0 hover:bg-muted/30',
+                    selected?.id === sample.id && 'diff',
+                  )}
+                  onclick={() => (selected = sample)}
+                >
+                  <td class="td">
+                    <div>
+                      {sample.name}
+                      {#if needsPreprocess(sample)}
+                        <span class="badge ml-1 bg-amber-100 font-semibold text-amber-900" data-testid="needs-qc">needs Preprocess &amp; QC</span>
+                      {/if}
+                    </div>
+                    {#if parentName(sample)}
+                      <div class="text-xs font-normal text-muted-foreground">1-hop from {parentName(sample)}</div>
+                    {/if}
+                    {#if sample.conversion}
+                      <div class="text-xs font-normal text-muted-foreground">
+                        min_counts {sample.conversion.min_counts}: {sample.conversion.cells_before -
+                          sample.conversion.cells} of {sample.conversion.cells_before} cells left out · {sample
+                          .conversion.features_left_out} control probes left out
+                      </div>
+                    {/if}
+                  </td>
+                  <td class="td">
+                    {sample.source === 'xenium' ? 'Xenium' : sample.source === 'preprocessed' ? 'preprocessed' : 'h5ad'}
+                  </td>
+                  <td class="td text-right tabular-nums">{sample.cells.toLocaleString()}</td>
+                  <td class="td text-right tabular-nums">{sample.genes.toLocaleString()}</td>
+                  <td class="td text-right tabular-nums whitespace-nowrap">{formatBytes(sample.bytes)}</td>
+                  <td class="td whitespace-nowrap text-muted-foreground">{formatTime(sample.created_at)}</td>
+                  <td class="td text-right tabular-nums">{sample.runs}</td>
+                  <td class="td whitespace-nowrap">
+                    <span
+                      class={cn(
+                        'font-medium',
+                        status.tone === 'ok' && 'text-emerald-700',
+                        status.tone === 'warn' && 'text-amber-700',
+                        status.tone === 'err' && 'text-red-700',
+                      )}
+                    >
+                      {status.text}
+                    </span>
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+    </div>
+  </div>
+
+  <div class="lg:col-span-5">
+    {#if selected}
+      {@const s = selected}
+      {@const bounds = previewBounds(s.summary.preview)}
+      <div class="card space-y-4">
+        <div>
+          <h2 class="text-base font-semibold">{s.name}</h2>
+          <p class="mt-0.5 text-xs text-muted-foreground">
+            Sample <span class="font-mono">{s.id}</span> · {s.cells.toLocaleString()} cells · {s.genes.toLocaleString()}
+            genes · {formatBytes(s.bytes)}
+          </p>
+        </div>
+
+        <div class="divide-y divide-border/60 text-sm" data-testid="checks">
+          <div class="flex items-start gap-2.5 py-2">
+            <CheckCircle2 class="mt-0.5 h-4 w-4 shrink-0 text-slate-500" />
+            <div>
+              <span class="font-medium">Scale</span>
+              <span class="ml-1 font-mono text-xs">{s.summary.detected_scale ?? 'not scanned'}</span>
+              {#if s.summary.raw_layers?.length}
+                <span class="ml-1 text-muted-foreground">· layers of counts: {s.summary.raw_layers.join(', ')}</span>
+              {/if}
+              <span class="ml-1 text-muted-foreground">· X has {s.summary.nnz.toLocaleString()} stored values.</span>
+            </div>
+          </div>
+          {#if checksOf(s).length === 0}
+            <div class="flex items-start gap-2.5 py-2">
+              <CheckCircle2 class="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+              <span class="font-medium text-emerald-700">Each check passes.</span>
+            </div>
+          {/if}
+          {#each checksOf(s) as item, idx (idx)}
+            <div class="flex items-start gap-2.5 py-2">
+              {#if item.level === 'error'}
+                <XCircle class="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+              {:else if item.level === 'warning'}
+                <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+              {:else}
+                <Info class="mt-0.5 h-4 w-4 shrink-0 text-slate-500" />
+              {/if}
+              <div class="min-w-0 flex-1">
+                <span
+                  class={cn(
+                    'font-medium',
+                    item.level === 'error' && 'text-red-700',
+                    item.level === 'warning' && 'text-amber-700',
+                    item.level === 'info' && 'text-slate-600',
+                  )}
+                >
+                  {item.level === 'error' ? 'Error' : item.level === 'warning' ? 'Warning' : 'Note'}
+                </span>
+                <span class="ml-1.5 font-mono text-xs">{item.code}</span>
+                <span class="ml-1 text-muted-foreground">{item.message}</span>
+              </div>
+              {#if item.action === 'run_qc' || item.action === 'normalize'}
+                <button type="button" class="btn shrink-0 text-xs" onclick={() => openPreprocess(s)}>Preprocess &amp; QC</button>
+              {/if}
+            </div>
+          {/each}
+        </div>
+
+        <div class="text-sm">
+          <span class="font-medium">Columns of obs:</span>
+          {#if s.summary.obs.length === 0}
+            <span class="ml-1 text-muted-foreground">none</span>
+          {:else}
+            <span class="ml-1 text-muted-foreground">
+              {#each s.summary.obs as col, idx (col.name)}
+                {#if idx > 0}, {/if}<code class="font-mono text-foreground">{col.name}</code> ({col.kind}{#if col.kind === 'category' && col.count != null}, {col.count} values{/if})
+              {/each}
+            </span>
+          {/if}
+        </div>
+
+        <div class="relative h-60 overflow-hidden rounded-lg border border-border bg-muted/40">
+          <span
+            class="absolute left-2 top-2 rounded border border-border bg-white/90 px-2 py-0.5 text-xs font-medium"
+          >
+            Positions, {s.cells.toLocaleString()} cells
+          </span>
+          {#if bounds}
+            <svg viewBox="0 0 400 240" class="h-full w-full">
+              {#each s.summary.preview.slice(0, 4000) as pt, idx (idx)}
+                <circle
+                  cx={16 + ((pt[0] - bounds.minX) / bounds.dx) * 368}
+                  cy={16 + ((pt[1] - bounds.minY) / bounds.dy) * 208}
+                  r="1.6"
+                  fill="#64748b"
+                  opacity="0.7"
+                />
+              {/each}
+            </svg>
+          {:else}
+            <div class="flex h-full items-center justify-center text-xs text-muted-foreground">
+              No valid coordinates to preview
+            </div>
+          {/if}
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2 pt-1">
+          <button
+            type="button"
+            class="btn btn-accent"
+            disabled={hasErrors(s) || needsPreprocess(s)}
+            onclick={() => onNewRun?.(s)}
+          >
+            <Play class="h-4 w-4" />
+            New run
+          </button>
+          <button type="button" class="btn" onclick={() => openPreprocess(s)} data-testid="open-preprocess">
+            <FlaskConical class="h-4 w-4" />
+            {s.source === 'preprocessed' ? 'Edit QC' : 'Preprocess & QC'}
+          </button>
+          <a class="btn" href={`/api/samples/${encodeURIComponent(s.id)}/file`} download>
+            <Download class="h-4 w-4" />
+            Download the file
+          </a>
+          <button type="button" class="btn" onclick={() => remove(s)}>
+            <Trash2 class="h-4 w-4" />
+            {s.source === 'preprocessed' ? 'Delete' : 'Delete (keeps derived samples)'}
+          </button>
+        </div>
+      </div>
+    {:else}
+      <div class="card text-sm text-muted-foreground">Select a sample to view its summary, checks, and preview.</div>
+    {/if}
+  </div>
+</div>
+
+{#if preprocessing}
+  <PreprocessModal parentSample={preprocessing} {models} onCreated={onDerived} onClose={() => (preprocessing = null)} />
+{/if}

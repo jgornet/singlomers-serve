@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+node_modules/
+test-results/
+web/src/singlomers_web/static/

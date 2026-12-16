@@ -1,0 +1,6 @@
+apiVersion: v2
+name: singlomers-web
+description: Web application for sending tissue samples to singlomers models on the Cedana Token Factory.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

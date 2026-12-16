@@ -1,0 +1,498 @@
+"""Embedding and simulation derivation, Leiden clustering, and view column I/O."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import anndata
+import h5py
+import numpy as np
+import pandas as pd
+import scipy.sparse
+from scipy.spatial import cKDTree
+
+from singlomers_web.client import RunFailed
+from singlomers_web.samples import gene_slice, sample_column, write_csc
+from singlomers_web.settings import Settings
+from singlomers_web.store import Store
+
+SEED = 0
+ROWS = 50_000
+FIT_CELLS = 200_000
+
+
+def write_column(folder: Path, name: str, values, dtype: str) -> None:
+    """Write 1 value for each cell as little-endian bytes. The file replaces an older one in 1 step."""
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = folder / (name.replace(":", "_") + ".bin")  # the names of this package have no other special character
+    temporary = target.with_suffix(".tmp")
+    np.ascontiguousarray(values, dtype=dtype).tofile(temporary)
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, target)
+
+
+def write_json(path: Path, value: dict) -> None:
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value))
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+
+
+def leiden(graph: scipy.sparse.csr_matrix, resolution: float) -> np.ndarray:
+    """The Leiden clusters of a neighbour graph as uint16 codes, with the largest cluster as 0."""
+    import scanpy as sc
+
+    holder = anndata.AnnData(np.zeros((graph.shape[0], 1), dtype=np.float32))
+    holder.obsp["connectivities"] = graph
+    sc.tl.leiden(
+        holder,
+        resolution=resolution,
+        flavor="igraph",
+        n_iterations=2,
+        directed=False,
+        use="obsp.connectivities",
+        rng=SEED,
+    )
+    labels = holder.obs["leiden"].astype(int).to_numpy()
+    if labels.max() >= 65_535:
+        raise RunFailed(None, "the resolution gives more than 65,535 clusters")
+    order = np.argsort(-np.bincount(labels), kind="stable")  # the old label of each new label
+    rank = np.empty_like(order)
+    rank[order] = np.arange(order.size)
+    return rank[labels].astype("<u2")
+
+
+def derive_embedding(folder: Path, cells: int, resolution: float = 1.0) -> dict:
+    """Write the columns of an embedding into `folder/columns`. Return the part of view.json for them."""
+    import scanpy as sc  # the import compiles nothing, and the first call compiles with numba
+    from sklearn.decomposition import PCA
+
+    output = np.load(folder / "output.npy", mmap_mode="r")
+    if output.ndim != 2 or output.shape[0] != cells:
+        raise RunFailed(None, f"the output has the shape {output.shape}, and the sample has {cells} cells")
+    if cells < 3 or output.shape[1] < 2:
+        raise RunFailed(None, "the views of an embedding need 3 cells or more and 2 values or more for each cell")
+    for start in range(0, cells, ROWS):
+        if not np.isfinite(output[start : start + ROWS]).all():
+            raise RunFailed(None, "the output has a value that is not finite")
+    rng = np.random.default_rng(SEED)
+    fit = output if cells <= FIT_CELLS else output[np.sort(rng.choice(cells, FIT_CELLS, replace=False))]
+    count = min(50, output.shape[1], cells - 1)
+    pca = PCA(n_components=count, svd_solver="randomized", random_state=SEED).fit(np.asarray(fit, dtype=np.float32))
+    components = np.concatenate(
+        [pca.transform(np.asarray(output[start : start + ROWS], dtype=np.float32)) for start in range(0, cells, ROWS)]
+    ).astype(np.float32)
+    holder = anndata.AnnData(np.zeros((cells, 1), dtype=np.float32))
+    holder.obsm["X_pca"] = components
+    # scanpy 1.13: `use="obsm.X_pca"` (period-separated anndata accessor) and `rng` avoid FutureWarning.
+    sc.pp.neighbors(holder, n_neighbors=min(15, cells - 1), use="obsm.X_pca", rng=SEED)
+    sc.tl.umap(holder, rng=SEED)
+    graph = holder.obsp["connectivities"].tocsr()
+    scipy.sparse.save_npz(folder / "graph.npz", graph)
+    np.save(folder / "pca.npy", components)  # the annotated download reads it
+    np.save(folder / "umap.npy", holder.obsm["X_umap"].astype(np.float32))
+    columns = folder / "columns"
+    write_column(columns, "umap_1", holder.obsm["X_umap"][:, 0], "<f4")
+    write_column(columns, "umap_2", holder.obsm["X_umap"][:, 1], "<f4")
+    write_column(columns, "pca_1", components[:, 0], "<f4")
+    write_column(columns, "pca_2", components[:, 1], "<f4")
+    labels = leiden(graph, resolution)
+    write_column(columns, "cluster", labels, "<u2")
+    n_clusters = int(labels.max()) + 1
+    return {
+        "layouts": ["tissue", "umap", "pca"],
+        "clusters": {"method": "leiden", "flavor": "igraph", "resolution": resolution, "count": n_clusters},
+        "columns": [
+            {"name": name, "kind": "number", "dtype": "float32"} for name in ("umap_1", "umap_2", "pca_1", "pca_2")
+        ]
+        + [
+            {
+                "name": "cluster",
+                "kind": "category",
+                "dtype": "uint16",
+                "categories": [str(i) for i in range(n_clusters)],
+            }
+        ],
+    }
+
+
+def clusters_again(folder: Path, resolution: float) -> dict:
+    """Compute the column `cluster` again from graph.npz, and write the new part of view.json."""
+    labels = leiden(scipy.sparse.load_npz(folder / "graph.npz"), resolution)
+    write_column(folder / "columns", "cluster", labels, "<u2")
+    view = json.loads((folder / "view.json").read_text())
+    count = int(labels.max()) + 1
+    view["clusters"] = {"method": "leiden", "flavor": "igraph", "resolution": resolution, "count": count}
+    for column in view["columns"]:
+        if column["name"] == "cluster":
+            column["categories"] = [str(i) for i in range(count)]
+    write_json(folder / "view.json", view)  # a write to a temporary file, then os.replace
+    return view["clusters"]
+
+
+def dense(matrix, start: int, stop: int) -> np.ndarray:
+    """Rows of a sparse or dense matrix as a dense float64 array."""
+    block = matrix[start:stop]
+    return np.asarray(block.toarray() if scipy.sparse.issparse(block) else block, dtype=np.float64)
+
+
+def pearson_rows(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """The Pearson r of each row of `a` with the same row of `b`. NaN for a row with no variance."""
+    a = a - a.mean(axis=1, keepdims=True)
+    b = b - b.mean(axis=1, keepdims=True)
+    denominator = np.sqrt((a * a).sum(axis=1) * (b * b).sum(axis=1))
+    return np.divide((a * b).sum(axis=1), denominator, out=np.full(a.shape[0], np.nan), where=denominator > 0)
+
+
+class Moments:
+    """The sums for the Pearson r of each gene over the cells, added 1 block of cells at a time."""
+
+    def __init__(self, genes: int):
+        self.n = 0
+        self.x, self.y, self.xx, self.yy, self.xy = (np.zeros(genes) for _ in range(5))
+
+    def add(self, predicted: np.ndarray, measured: np.ndarray) -> None:
+        self.n += predicted.shape[0]
+        self.x += predicted.sum(axis=0)
+        self.y += measured.sum(axis=0)
+        self.xx += (predicted * predicted).sum(axis=0)
+        self.yy += (measured * measured).sum(axis=0)
+        self.xy += (predicted * measured).sum(axis=0)
+
+    def r(self) -> np.ndarray:
+        """The r of each gene. NaN for a gene with no variance, or with fewer than 2 cells."""
+        if self.n < 2:
+            return np.full(self.x.shape, np.nan)
+        covariance = self.xy - self.x * self.y / self.n
+        variance = (self.xx - self.x * self.x / self.n) * (self.yy - self.y * self.y / self.n)
+        return np.divide(
+            covariance,
+            np.sqrt(np.maximum(variance, 0)),
+            out=np.full(self.x.shape, np.nan),
+            where=variance > 1e-12,
+        )
+
+
+def derive_simulation(folder: Path, body: Path, radius: float) -> dict:
+    """Write the columns of a simulation into `folder/columns`. Return the part of view.json for them."""
+    with h5py.File(body, "r") as file:
+        measured = scipy.sparse.csr_matrix(anndata.io.read_elem(file["X"]), dtype=np.float32)
+        positions = np.asarray(file["obsm"]["spatial"][:], dtype=np.float64)
+        ids = [str(value) for value in anndata.io.read_elem(file["var"]).index]
+    output = anndata.read_h5ad(folder / "output.h5ad", backed="r")
+    try:
+        cells, genes = measured.shape
+        if output.n_obs != cells or [str(value) for value in output.var_names] != ids:
+            raise RunFailed(
+                None,
+                f"the output has {output.n_obs} cells and {output.n_vars} genes, "
+                f"and the request has {cells} and {genes}",
+            )
+        pairs = cKDTree(positions).query_pairs(radius, output_type="ndarray")
+        rows = np.r_[pairs[:, 0], pairs[:, 1]] if pairs.size else np.empty(0, dtype=np.int64)
+        columns = np.r_[pairs[:, 1], pairs[:, 0]] if pairs.size else np.empty(0, dtype=np.int64)
+        graph = scipy.sparse.coo_matrix((np.ones(rows.size, np.float32), (rows, columns)), shape=(cells, cells)).tocsr()
+        number = np.asarray(graph.sum(axis=1)).ravel()
+        scored = number > 0  # a cell with no neighbour has nothing to be predicted from
+        counts = measured.astype(np.float64)
+        with np.errstate(over="ignore"):
+            counts.data = np.expm1(counts.data)  # the baseline of demo_tasks.py: the mean of the counts
+        model, baseline = Moments(genes), Moments(genes)
+        cell_r, baseline_cell_r = np.full(cells, np.nan, np.float32), np.full(cells, np.nan, np.float32)
+        simulated_blocks = []
+        for start in range(0, cells, ROWS):
+            stop = min(start + ROWS, cells)
+            keep = scored[start:stop]
+            truth, predicted = dense(measured, start, stop), dense(output.X, start, stop)
+            if not np.isfinite(predicted).all():
+                raise RunFailed(None, "the output has a value that is not finite")
+            mean = np.log1p((graph[start:stop] @ counts).toarray() / np.maximum(number[start:stop], 1)[:, None])
+            if keep.any():
+                model.add(predicted[keep], truth[keep])
+                cell_r[start:stop][keep] = pearson_rows(predicted[keep], truth[keep])
+                if np.isfinite(mean[keep]).all():  # raw counts in the body give values that are not finite
+                    baseline.add(mean[keep], truth[keep])
+                    baseline_cell_r[start:stop][keep] = pearson_rows(mean[keep], truth[keep])
+            simulated_blocks.append(scipy.sparse.csr_matrix(predicted.astype(np.float32)))
+    finally:
+        output.file.close()
+    write_csc(folder / "columns" / "sim.csc", scipy.sparse.vstack(simulated_blocks).tocsc())
+    write_column(folder / "columns", "cell_r", cell_r, "<f4")
+    write_column(folder / "columns", "neighbours", np.minimum(number, 65_535), "<u2")
+    gene_r, baseline_gene_r = model.r(), baseline.r()
+    gene_mean = np.asarray(measured.mean(axis=0)).ravel()
+    np.save(folder / "gene_r.npy", np.stack([gene_r, baseline_gene_r]).astype(np.float32))
+
+    def median(values: np.ndarray) -> float | None:
+        return float(np.nanmedian(values)) if np.isfinite(values).any() else None
+
+    return {
+        "scores": {
+            "cells": int(scored.sum()),
+            "model": {"gene_r": median(gene_r), "cell_r": median(cell_r)},
+            "baseline": {"gene_r": median(baseline_gene_r), "cell_r": median(baseline_cell_r)},
+        },
+        "columns": [
+            {"name": "cell_r", "kind": "number", "dtype": "float32"},
+            {"name": "neighbours", "kind": "number", "dtype": "uint16"},
+        ],
+        "gene_r": {
+            "model": [None if np.isnan(v) else round(float(v), 4) for v in gene_r],
+            "baseline": [None if np.isnan(v) else round(float(v), 4) for v in baseline_gene_r],
+            "mean": [round(float(v), 4) for v in gene_mean],
+        },
+    }
+
+
+def derive_classification(folder: Path, cells: int) -> dict:
+    """Write classification columns into `folder/columns` from output.npz. Return view.json fragment."""
+    npz_path = folder / "output.npz"
+    if not npz_path.is_file():
+        # Support inline JSON response saved to output.npz when body form is used with a baked classifier.
+        raise RunFailed(None, "classification output.npz is missing")
+    try:
+        with np.load(npz_path, allow_pickle=False) as data:
+            scores = np.asarray(data["scores"], dtype=np.float32)
+            labels = [str(x) for x in data["labels"].tolist()]
+    except Exception:
+        # Fallback: parse inline JSON written to output.npz when body-form classification was used.
+        raw = json.loads(npz_path.read_text(encoding="utf-8"))
+        scores = np.asarray(raw["scores"], dtype=np.float32)
+        labels = [str(x) for x in raw["labels"]]
+        np.savez(npz_path, scores=scores, labels=np.asarray(labels))
+    if scores.ndim != 2 or scores.shape[0] != cells or scores.shape[1] < 1:
+        raise RunFailed(None, f"the classification output has shape {scores.shape}, expected ({cells}, K>=1)")
+    if len(labels) != scores.shape[1]:
+        raise RunFailed(None, f"classification labels ({len(labels)}) do not match scores width ({scores.shape[1]})")
+    if not np.isfinite(scores).all():
+        raise RunFailed(None, "the classification output has a value that is not finite")
+    if len(labels) >= 65_535:
+        raise RunFailed(None, "the classifier has more than 65,534 classes")
+    pred = np.argmax(scores, axis=1).astype("<u2")
+    conf = np.max(scores, axis=1).astype("<f4")
+    if scores.shape[1] >= 2:
+        part = np.partition(scores, -2, axis=1)
+        margin = (part[:, -1] - part[:, -2]).astype("<f4")
+    else:
+        margin = conf.copy()
+    cols_dir = folder / "columns"
+    write_column(cols_dir, "pred_class", pred, "<u2")
+    write_column(cols_dir, "confidence", conf, "<f4")
+    write_column(cols_dir, "margin", margin, "<f4")
+    columns: list[dict] = [
+        {"name": "pred_class", "kind": "category", "dtype": "uint16", "categories": labels},
+        {"name": "confidence", "kind": "number", "dtype": "float32"},
+        {"name": "margin", "kind": "number", "dtype": "float32"},
+    ]
+    for idx, label in enumerate(labels):
+        write_column(cols_dir, f"prob:{idx}", scores[:, idx], "<f4")
+        columns.append({"name": f"prob:{idx}", "label": label, "kind": "number", "dtype": "float32"})
+    counts = np.bincount(pred, minlength=len(labels)).tolist()
+    return {
+        "layouts": ["tissue"],
+        "columns": columns,
+        "classification": {
+            "labels": labels,
+            "counts": [int(c) for c in counts],
+            "mean_confidence": float(conf.mean()) if conf.size else 0.0,
+        },
+    }
+
+
+def compare_classification_obs(settings: Settings, run: dict, sample: dict, obs_col: str) -> dict:
+    """Compare predicted classes against a ground-truth sample obs column."""
+    folder = settings.data_dir / "runs" / str(run["id"])
+    view = json.loads((folder / "view.json").read_text())
+    pred_labels = list(view["classification"]["labels"])
+    pred_idx = np.fromfile(folder / "columns" / "pred_class.bin", dtype="<u2")
+    with h5py.File(settings.data_dir / "samples" / sample["id"] / "sample.h5ad", "r") as h5:
+        obs = anndata.io.read_elem(h5["obs"])
+    if obs_col not in obs.columns:
+        raise KeyError(obs_col)
+    truth_vals = [str(v) for v in obs[obs_col].tolist()]
+    pred_vals = [pred_labels[int(i)] for i in pred_idx.tolist()]
+    if len(truth_vals) != len(pred_vals):
+        raise ValueError("obs length does not match prediction length")
+    labels = sorted(set(truth_vals) | set(pred_vals))
+    idx_map = {lbl: i for i, lbl in enumerate(labels)}
+    n = len(labels)
+    matrix = [[0] * n for _ in range(n)]
+    correct = 0
+    for t, p in zip(truth_vals, pred_vals, strict=True):
+        ti, pi = idx_map[t], idx_map[p]
+        matrix[ti][pi] += 1
+        if ti == pi:
+            correct += 1
+    total = len(truth_vals)
+    accuracy = float(correct / total) if total else 0.0
+    per_class: list[dict] = []
+    f1s: list[float] = []
+    for i, lbl in enumerate(labels):
+        tp = matrix[i][i]
+        row_sum = sum(matrix[i])
+        col_sum = sum(matrix[r][i] for r in range(n))
+        prec = float(tp / col_sum) if col_sum else 0.0
+        rec = float(tp / row_sum) if row_sum else 0.0
+        f1 = float(2 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+        if row_sum > 0:
+            f1s.append(f1)
+        per_class.append(
+            {
+                "label": lbl,
+                "precision": round(prec, 4),
+                "recall": round(rec, 4),
+                "f1": round(f1, 4),
+                "support": int(row_sum),
+            }
+        )
+    macro_f1 = float(sum(f1s) / len(f1s)) if f1s else 0.0
+    return {
+        "obs": obs_col,
+        "cells": total,
+        "labels": labels,
+        "matrix": matrix,
+        "accuracy": round(accuracy, 4),
+        "macro_f1": round(macro_f1, 4),
+        "per_class": per_class,
+    }
+
+
+def view_obs_columns(summary: dict) -> list[dict]:
+    """Column entries for each obs column of summary with <= 65,535 categories."""
+    out: list[dict] = []
+    for col in summary.get("obs") or []:
+        if col["kind"] == "number":
+            out.append({"name": f"obs:{col['name']}", "kind": "number", "dtype": "float32"})
+        elif "categories" in col and len(col["categories"]) <= 65_535:
+            out.append(
+                {
+                    "name": f"obs:{col['name']}",
+                    "kind": "category",
+                    "dtype": "uint16",
+                    "categories": col["categories"],
+                }
+            )
+    return out
+
+
+def gene_symbols(sample_h5ad: Path, gene_key: str) -> dict[str, str]:
+    """Map gene IDs (from `gene_key`) to `var['symbol']` when present."""
+    with h5py.File(sample_h5ad, "r") as file:
+        var = anndata.io.read_elem(file["var"])
+    if "symbol" not in var.columns:
+        return {}
+    ids = var.index if gene_key == "index" else var[gene_key]
+    return {str(gid): str(sym) for gid, sym in zip(ids, var["symbol"], strict=True)}
+
+
+def derive(settings: Settings, store: Store, run_id: int, body: Path) -> None:
+    """The derive step of a run. It runs in a worker thread. RunFailed fails the run."""
+    run = store.one("SELECT * FROM runs WHERE id = ?", run_id)
+    assert run is not None
+    sample = store.one("SELECT * FROM samples WHERE id = ?", run["sample_id"])
+    assert sample is not None
+    folder = settings.data_dir / "runs" / str(run_id)
+    with h5py.File(body, "r") as file:
+        request = scipy.sparse.csc_matrix(anndata.io.read_elem(file["X"]), dtype=np.float32)
+        ids = [str(value) for value in anndata.io.read_elem(file["var"]).index]
+    write_csc(folder / "columns" / "X.csc", request)  # the gene columns of the view: X of the request
+    arguments = json.loads(run["arguments"])
+    if run["task"] == "embedding":
+        part = derive_embedding(folder, sample["cells"])
+    elif run["task"] == "classification":
+        part = derive_classification(folder, sample["cells"])
+    else:
+        part = derive_simulation(folder, body, float(arguments.get("radius", 20.0)))
+    summary = json.loads(sample["summary"])
+    symbols = gene_symbols(
+        settings.data_dir / "samples" / sample["id"] / "sample.h5ad",
+        json.loads(run["input"])["gene_key"],
+    )
+    view = {
+        "cells": sample["cells"],
+        "task": run["task"],
+        "layouts": part.get("layouts", ["tissue"]),
+        "columns": [
+            {"name": "x", "kind": "number", "dtype": "float32"},
+            {"name": "y", "kind": "number", "dtype": "float32"},
+        ]
+        + view_obs_columns(summary)
+        + part["columns"],
+        "genes": [{"id": gene, "symbol": symbols.get(gene)} for gene in ids],
+        **{key: part[key] for key in ("clusters", "scores", "gene_r", "classification") if key in part},
+    }
+    write_json(folder / "view.json", view)
+
+
+def run_column(settings: Settings, run: dict, name: str) -> bytes:
+    """Read a derived column, gene slice (`gene:<id>`, `sim:<id>`), or sample column (`x`, `y`, `obs:<name>`)."""
+    folder = settings.data_dir / "runs" / str(run["id"])
+    sample_dir = settings.data_dir / "samples" / run["sample_id"]
+    if name in ("x", "y") or name.startswith("obs:"):
+        coords_key = json.loads(run["input"]).get("coordinates_key")
+        return sample_column(sample_dir, name, coords_key)
+    kind, sep, rest = name.partition(":")
+    if sep and kind in ("gene", "sim"):
+        view = json.loads((folder / "view.json").read_text())
+        ids = [g["id"] for g in view["genes"]]
+        idx = ids.index(rest)
+        csc_dir = folder / "columns" / ("X.csc" if kind == "gene" else "sim.csc")
+        if not csc_dir.is_dir():
+            raise KeyError(name)
+        return gene_slice(csc_dir, idx).tobytes()
+    # Derived binary column (umap_1, umap_2, pca_1, pca_2, cluster, cell_r, neighbours)
+    if "/" in name or "\\" in name or ".." in name:
+        raise KeyError(name)
+    col_file = folder / "columns" / f"{name.replace(':', '_')}.bin"
+    if not col_file.is_file():
+        raise KeyError(name)
+    return col_file.read_bytes()
+
+
+def annotated(settings: Settings, run: dict, sample: dict, target: Path) -> None:
+    """Write the uploaded sample with the result of a run in it."""
+    folder = settings.data_dir / "runs" / str(run["id"])
+    adata = anndata.read_h5ad(settings.data_dir / "samples" / sample["id"] / "sample.h5ad")
+    view = json.loads((folder / "view.json").read_text())
+    record = {
+        "model": run["model"],
+        "task": run["task"],
+        "arguments": run["arguments"],
+        "input": run["input"],
+        "request_seconds": run["request_seconds"],
+        "derive_seconds": run["derive_seconds"],
+    }
+    if run["task"] == "embedding":
+        adata.obsm["X_singlomers"] = np.load(folder / "output.npy")
+        adata.obsm["X_singlomers_pca"] = np.load(folder / "pca.npy")
+        adata.obsm["X_singlomers_umap"] = np.load(folder / "umap.npy")
+        adata.obsp["singlomers_connectivities"] = scipy.sparse.load_npz(folder / "graph.npz")
+        labels = np.fromfile(folder / "columns" / "cluster.bin", dtype="<u2")
+        cluster_col = next(c for c in view["columns"] if c["name"] == "cluster")
+        adata.obs["singlomers_leiden"] = pd.Categorical(labels.astype(str), categories=cluster_col["categories"])
+        record["resolution"] = view["clusters"]["resolution"]
+    elif run["task"] == "classification":
+        with np.load(folder / "output.npz", allow_pickle=False) as data:
+            scores = np.asarray(data["scores"], dtype=np.float32)
+            labels = [str(x) for x in data["labels"].tolist()]
+        pred = np.fromfile(folder / "columns" / "pred_class.bin", dtype="<u2")
+        conf = np.fromfile(folder / "columns" / "confidence.bin", dtype="<f4")
+        margin = np.fromfile(folder / "columns" / "margin.bin", dtype="<f4")
+        adata.obs["singlomers_class"] = pd.Categorical.from_codes(pred.astype(np.int64), categories=labels)
+        adata.obs["singlomers_confidence"] = conf
+        adata.obs["singlomers_margin"] = margin
+        adata.obsm["X_singlomers_probs"] = scores
+        record["labels"] = labels
+        if run.get("classifier_id"):
+            record["classifier_id"] = run["classifier_id"]
+    else:
+        # The genes of the request are the genes of the sample in its order, so the layer has the shape of X.
+        adata.layers["singlomers_simulation"] = scipy.sparse.csr_matrix(anndata.read_h5ad(folder / "output.h5ad").X)
+        gene_r = np.load(folder / "gene_r.npy")
+        adata.var["singlomers_gene_r"], adata.var["singlomers_baseline_gene_r"] = gene_r[0], gene_r[1]
+        adata.obs["singlomers_cell_r"] = np.fromfile(folder / "columns" / "cell_r.bin", dtype="<f4")
+    adata.uns["singlomers_run"] = {key: ("" if value is None else value) for key, value in record.items()}
+    adata.write_h5ad(target)
+    os.chmod(target, 0o600)

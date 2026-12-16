@@ -1,0 +1,21 @@
+apiVersion: tokenfactory.cedana.ai/v1alpha1
+kind: Workload
+metadata:
+  name: singlomers-web
+  namespace: cedana-inference
+spec:
+  dataClass: restricted
+  # The Model of singlomer-gke.org, then the weights of CIFM/CIFM (deploy/token-factory/weights.tsv
+  # of feat/cifm-weights). A run on a model that is not here gets 403.
+  aliases:
+    - cifm-v1-100m-data-v1-23m
+    - cifm-v2-100m-data-v1-23m-finetuned-ibd
+    - cifm-v2-100m-data-v1-23m-finetuned-prostate
+    - cifm-visiumspot-v1-100m-data-v1-23m-finetuned-parkinsons
+    - cifm-v2-100m-data-v1-23m
+    - cifm-v2-100m-data-v2-33m
+    - cifm-visiumspot-v1-100m-data-v1-23m-finetuned-pnet
+    - cifm-visiumspot-v1-100m-data-v1-23m-finetuned-sinet
+    - cifm-visiumspot-v1-100m-data-v1-23m
+    - cifm-v2-1b-data-v2-33m
+    - "ft-*"

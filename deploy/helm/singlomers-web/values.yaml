@@ -1,0 +1,64 @@
+image:
+  repository: cr.jamesgornet.com/singlomers/singlomers-web
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# 1 replica only: this process owns SQLite web.db and the run queue on the RWO volume.
+replicaCount: 1
+
+switchyardURL: "https://switchyard.example.com"
+spokeURL: ""
+spokeNamespace: "cedana-inference"
+spokeTokenFile: ""
+
+serviceAccount:
+  name: "default"
+
+training:
+  enabled: true
+  trainImage: ""
+  s3Prefix: "training"
+  classifiersPrefix: "classifiers"
+  filestoreNfsServer: ""
+  filestoreNfsPath: "/cedana_csx"
+  filestoreMountPath: "/mnt/cedana-csx"
+  datasetsPrefix: "/mnt/cedana-csx/datasets"
+  xlaCacheDir: "/mnt/cedana-csx/xla-cache"
+  maxGpuSecondsCap: 43200
+  preemptMode: "criu"
+
+s3:
+  bucket: ""
+  prefix: "runs"
+  endpoint: ""
+  region: ""
+
+secret:
+  # The chart makes no Secret. Create this Secret with kubectl before deploying.
+  existingSecret: "singlomers-web-secrets"
+
+storage:
+  size: 50Gi
+  storageClass: ""
+
+ingress:
+  enabled: true
+  className: nginx
+  host: singlomers.example.com
+  clusterIssuer: letsencrypt
+  authSecret: "singlomers-web-auth"
+  authRealm: "singlomers-web"
+  annotations: {}
+
+# The most stored values of the matrix of 1 Preprocess & QC call. A call at 240,000,000 values had a peak of 8,001 MB
+# (designs/qc-and-normalization.org, Measurement, Memory spike). Change it together with resources.limits.memory.
+maxPreprocessNnz: 240000000
+
+resources:
+  requests:
+    cpu: 500m
+    memory: 1Gi
+  limits:
+    memory: 16Gi
