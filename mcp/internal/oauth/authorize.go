@@ -47,6 +47,15 @@ func (s *Server) setCookie(w http.ResponseWriter, value string, maxAge int) {
 	http.SetCookie(w, &http.Cookie{Name: s.cookie, Value: value, Path: "/", MaxAge: maxAge, HttpOnly: true, Secure: s.secure, SameSite: http.SameSiteLaxMode})
 }
 
+// originOf is scheme://host[:port] of a checked redirect URI.
+func originOf(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
 func hostOf(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -132,7 +141,7 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 	}
 	s.setCookie(w, browser, 600)
 	d := pages.Consent{
-		Host: s.host(), ClientName: c.Name, RedirectHost: hostOf(redirect), RedirectURI: redirect,
+		Host: s.host(), ClientName: c.Name, RedirectHost: hostOf(redirect), RedirectURI: redirect, RedirectOrigin: originOf(redirect),
 		ShowWrite: slices.Contains(asked, ScopeWrite), WriteChecked: true,
 		UserLogin: me.User.Login, UserProvider: providerName(me.User.Provider),
 		RequestID: req.ID, CSRF: s.mac("csrf", req.ID, browser),
