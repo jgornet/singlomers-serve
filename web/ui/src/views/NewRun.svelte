@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Play, Plus, Upload, X } from 'lucide-svelte'
   import { getJson, send, uploadClassifierSkops } from '../lib/api'
-  import { levelClass, needsPreprocess, preprocessSource } from '../lib/checks'
+  import { levelClass, needsPreprocess, preprocessSource, preprocessTargets, replaceSelection } from '../lib/checks'
   import {
     buildClampSpec,
     MAX_SIMULATION_STEPS,
@@ -10,9 +10,24 @@
     type ClampRow,
   } from '../lib/clamps'
   import { defaultRadius } from '../lib/models'
-  import { bodyEstimate, END_STATES, runState, startRun } from '../lib/runs.svelte'
+  import {
+    batchSampleIds,
+    bodyEstimate,
+    checkBatch,
+    classifierNote,
+    commonKeys,
+    debouncedCheck,
+    END_STATES,
+    removeBlocked,
+    runState,
+    startBatch,
+    startRun,
+  } from '../lib/runs.svelte'
   import type {
     AppConfig,
+    Batch,
+    BatchCheckRequest,
+    BatchCheckResponse,
     ClassifierInfo,
     ModelInfo,
     PreFlightCheckResponse,
@@ -22,19 +37,21 @@
     SampleGenesResponse,
     ViewGene,
   } from '../lib/types'
-  import { cn, formatBytes, statePillClass } from '../lib/utils'
+  import { cn, formatBytes, formatGiB, statePillClass } from '../lib/utils'
   import PreprocessModal from './PreprocessModal.svelte'
 
   interface Props {
     config: AppConfig | null
     models: ModelInfo[]
-    initialSampleId?: string | null
+    initialSampleIds?: string[] // from Samples.svelte: 2 or more IDs open Batch mode (open question 2)
     prefillRun?: Run | null
-    onStarted: (run: Run) => void
+    prefillBatch?: Batch | null // Run again on a batch row (open question 15)
+    onStarted: (started: Run | Batch) => void
     onCancel: () => void
   }
 
-  let { config, models, initialSampleId = null, prefillRun = null, onStarted, onCancel }: Props = $props()
+  let { config, models, initialSampleIds = [], prefillRun = null, prefillBatch = null, onStarted, onCancel }: Props =
+    $props()
 
   let samples = $state<Sample[]>([])
   let classifiers = $state<ClassifierInfo[]>([])
@@ -102,6 +119,37 @@
     }
   })
 
+  let mode = $state<'single' | 'batch'>('single')
+  let batchIds = $state<string[]>([])
+  let batchName = $state('')
+  let batchFilter = $state('')
+  let missingFromPrefill = $state(0)
+  // Batch mode resolves the input keys of each sample: "auto", or 1 key that each sample has (open question 8).
+  let coordinatesPolicy = $state('auto')
+  let genePolicy = $state('auto')
+  let sampleKeyPolicy = $state('')
+  let batchCheck = $state<BatchCheckResponse | null>(null)
+  let batchCheckError = $state('')
+  let batchPreprocess = $state<Sample[] | null>(null)
+
+  const batchSamples = $derived(batchIds.flatMap((id) => samples.filter((s) => s.id === id)))
+  const defaultBatchName = $derived(`${task} · ${batchIds.length} samples`)
+  const listedSamples = $derived(samples.filter((s) => s.name.toLowerCase().includes(batchFilter.trim().toLowerCase())))
+  const policyKeys = $derived({
+    coordinates: commonKeys(batchSamples, (s) => s.summary.coordinates),
+    genes: commonKeys(batchSamples, (s) => s.summary.var.map((v) => v.name)),
+    obs: commonKeys(batchSamples, (s) => s.summary.obs.map((c) => c.name)),
+  })
+  const blockedItems = $derived(batchCheck?.items.filter((item) => !item.passed) ?? [])
+  const qcIds = $derived(blockedItems.filter((item) => item.action === 'run_qc').map((item) => item.sample_id))
+  const removable = $derived(removeBlocked(batchIds, batchCheck))
+  // The checks that annotate the classifier selector: the checks of the batch, or the check of 1 run.
+  const formChecks = $derived(
+    mode === 'batch' && batchCheck
+      ? [...batchCheck.totals.checks, ...batchCheck.items.flatMap((item) => item.checks)]
+      : (preflight?.checks ?? []),
+  )
+
   function addClampRow() {
     const id = nextClampId++
     clampRows = [...clampRows, { id, gene: '', mode: 'knockdown', customValue: '' }]
@@ -127,6 +175,46 @@
     sampleKey = ''
   }
 
+  // The arguments of a run or a batch of before, into the fields of the form.
+  function applyArguments(args: Record<string, string>) {
+    radius = args.radius ?? '20'
+    knn = args.knn ?? ''
+    knnRadius = args.knn_radius ?? ''
+    minCellsPerSample = args.min_cells_per_sample ?? '1'
+    numHops = args.num_hops ?? ''
+    cellsPerBatch = args.cells_per_batch ?? ''
+    withCentreCells = args.with_centre_cells !== 'false'
+    numSteps = args.num_steps ?? '1'
+    clampRows = parseClampSpec(args.clamps ?? '', 1)
+    nextClampId = clampRows.length + 1
+  }
+
+  // Batch mode from Run again on a batch row, or from 2 or more samples checked on the Samples page.
+  // The finished batch does not change: the form makes a new batch (open question 15).
+  function applyPrefill(list: Sample[]): boolean {
+    const known = (ids: string[]) => ids.filter((id) => list.some((s) => s.id === id))
+    if (prefillBatch) {
+      const ids = batchSampleIds(prefillBatch)
+      mode = 'batch'
+      batchIds = known(ids)
+      missingFromPrefill = ids.length - batchIds.length
+      model = prefillBatch.model
+      task = prefillBatch.task
+      classifierId = prefillBatch.classifier_id ?? ''
+      coordinatesPolicy = prefillBatch.input_policy.coordinates_key
+      genePolicy = prefillBatch.input_policy.gene_key
+      sampleKeyPolicy = prefillBatch.input_policy.sample_key ?? ''
+      applyArguments(prefillBatch.arguments)
+      return true
+    }
+    if (initialSampleIds.length >= 2) {
+      mode = 'batch'
+      batchIds = known(initialSampleIds).slice(0, 64)
+      return true
+    }
+    return false
+  }
+
   $effect(() => {
     getJson<{ classifiers: ClassifierInfo[] }>('/classifiers')
       .then((res) => {
@@ -138,6 +226,7 @@
       .then((list) => {
         samples = list
         const valid = list.filter((s) => !s.summary.checks.some((c) => c.level === 'error'))
+        if (applyPrefill(list)) return
         if (prefillRun) {
           sampleId = prefillRun.sample_id
           model = prefillRun.model
@@ -146,19 +235,10 @@
           coordinatesKey = prefillRun.input.coordinates_key
           geneKey = prefillRun.input.gene_key
           sampleKey = prefillRun.input.sample_key ?? ''
-          radius = prefillRun.arguments.radius ?? '20'
-          knn = prefillRun.arguments.knn ?? ''
-          knnRadius = prefillRun.arguments.knn_radius ?? ''
-          minCellsPerSample = prefillRun.arguments.min_cells_per_sample ?? '1'
-          numHops = prefillRun.arguments.num_hops ?? ''
-          cellsPerBatch = prefillRun.arguments.cells_per_batch ?? ''
-          withCentreCells = prefillRun.arguments.with_centre_cells !== 'false'
-          numSteps = prefillRun.arguments.num_steps ?? '1'
-          clampRows = parseClampSpec(prefillRun.arguments.clamps ?? '', 1)
-          nextClampId = clampRows.length + 1
+          applyArguments(prefillRun.arguments)
           return
         }
-        const preferred = valid.find((s) => s.id === initialSampleId) ?? valid[0]
+        const preferred = valid.find((s) => s.id === initialSampleIds[0]) ?? valid[0]
         if (preferred && !sampleId) {
           sampleId = preferred.id
           syncSampleDefaults(preferred)
@@ -183,10 +263,13 @@
   })
 
   $effect(() => {
-    if (task !== 'simulation' || !selectedSample) {
+    const geneSample = mode === 'batch' ? (batchSamples[0] ?? null) : selectedSample
+    const geneSampleKey =
+      mode !== 'batch' ? geneKey : genePolicy !== 'auto' ? genePolicy : (geneSample?.summary.gene_key ?? 'index')
+    if (task !== 'simulation' || !geneSample) {
       return
     }
-    const cacheKey = `${selectedSample.id}:${geneKey}`
+    const cacheKey = `${geneSample.id}:${geneSampleKey}`
     const cached = geneCache.get(cacheKey)
     if (cached) {
       sampleGenes = cached
@@ -194,7 +277,7 @@
     }
     let cancelled = false
     genesLoading = true
-    getJson<SampleGenesResponse>(`/samples/${selectedSample.id}/genes?gene_key=${encodeURIComponent(geneKey)}`)
+    getJson<SampleGenesResponse>(`/samples/${geneSample.id}/genes?gene_key=${encodeURIComponent(geneSampleKey)}`)
       .then((res) => {
         if (!cancelled) {
           geneCache.set(cacheKey, res.genes)
@@ -238,7 +321,7 @@
 
   // The check of the form, 300 ms after the last edit. It reads no part of X and wakes no model.
   $effect(() => {
-    if (!selectedSample || !model) {
+    if (mode !== 'single' || !selectedSample || !model) {
       preflight = null
       return
     }
@@ -276,6 +359,83 @@
       clearTimeout(timer)
     }
   })
+
+  function batchRequest(): BatchCheckRequest {
+    return {
+      sample_ids: [...batchIds],
+      model,
+      task,
+      classifier_id: task === 'classification' ? classifierId || null : null,
+      arguments: formArguments(),
+      input_policy: { coordinates_key: coordinatesPolicy, gene_key: genePolicy, sample_key: sampleKeyPolicy || null },
+    }
+  }
+
+  // The check of the batch, 300 ms after the last edit. It reads no part of X and wakes no model.
+  $effect(() => {
+    if (mode !== 'batch' || !model || batchIds.length < 2 || batchIds.length > 64) {
+      batchCheck = null
+      return
+    }
+    let request: BatchCheckRequest
+    try {
+      request = batchRequest() // formArguments() throws on a bad number: no check until the field is valid
+    } catch {
+      batchCheck = null
+      return
+    }
+    return debouncedCheck(
+      300,
+      () => checkBatch(request),
+      (result, message) => {
+        batchCheck = result
+        batchCheckError = message
+      },
+    )
+  })
+
+  function setMode(next: 'single' | 'batch') {
+    mode = next
+    if (next === 'batch' && batchIds.length === 0 && sampleId) batchIds = [sampleId]
+    if (next === 'single' && validSamples.some((s) => s.id === batchIds[0])) sampleId = batchIds[0]
+  }
+
+  function toggleBatchSample(id: string) {
+    if (batchIds.includes(id)) batchIds = batchIds.filter((x) => x !== id)
+    else if (batchIds.length < 64) batchIds = [...batchIds, id]
+  }
+
+  // Preprocess & QC (B): batch PreprocessModal over the raw sources of the blocked samples with action run_qc.
+  function openBatchQc() {
+    const { targets } = preprocessTargets(
+      samples.filter((s) => qcIds.includes(s.id)),
+      samples,
+    )
+    if (targets.length) batchPreprocess = targets
+  }
+
+  function onDerivedMany(created: Sample[], replaced: Record<string, string>) {
+    batchPreprocess = null
+    batchIds = replaceSelection(batchIds, samples, replaced)
+    samples = [...created, ...samples.filter((s) => !created.some((c) => c.id === s.id))]
+  }
+
+  async function submitBatch() {
+    if (submitting || !batchCheck?.passed) return
+    if (task === 'classification' && !classifierId) {
+      error = 'Select or upload a .skops classifier first.'
+      return
+    }
+    error = ''
+    submitting = true
+    try {
+      onStarted(await startBatch({ ...batchRequest(), name: batchName.trim() || defaultBatchName }))
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : String(cause) // 400: a failed check. 507: the data directory is full.
+    } finally {
+      submitting = false
+    }
+  }
 
   function openPreprocess() {
     if (!selectedSample) return
@@ -327,6 +487,7 @@
 
   async function submit(event: SubmitEvent) {
     event.preventDefault()
+    if (mode === 'batch') return void submitBatch()
     if (!selectedSample || !model || estimate?.form === 'none' || hasBlockingError) return
     if (task === 'classification' && !classifierId) {
       error = 'Select or upload a .skops classifier first.'
@@ -361,29 +522,93 @@
 <form class="grid grid-cols-1 gap-5 lg:grid-cols-12" onsubmit={submit}>
   <div class="space-y-4 lg:col-span-7">
     <div class="card space-y-3">
-      <h2 class="text-sm font-semibold">New run</h2>
-
-      <div class="grid grid-cols-1 items-center gap-2 sm:grid-cols-12">
-        <label for="run-sample" class="text-sm text-muted-foreground sm:col-span-3">Sample</label>
-        <div class="sm:col-span-9">
-          <select
-            id="run-sample"
-            bind:value={sampleId}
-            onchange={() => {
-              const s = validSamples.find((x) => x.id === sampleId)
-              if (s) syncSampleDefaults(s)
-            }}
-            class="w-full rounded-md border border-border bg-white px-3 py-1.5 text-sm"
-          >
-            {#if validSamples.length === 0}
-              <option value="">No eligible samples</option>
-            {/if}
-            {#each validSamples as s (s.id)}
-              <option value={s.id}>{s.name} ({s.cells.toLocaleString()} cells)</option>
-            {/each}
-          </select>
+      <div class="flex items-center justify-between">
+        <h2 class="text-sm font-semibold">New run</h2>
+        <div class="inline-flex overflow-hidden rounded-md border border-border bg-white" role="radiogroup" aria-label="Mode">
+          {#each [['single', '1 sample'], ['batch', mode === 'batch' ? `Batch (${batchIds.length} samples)` : 'Batch (2 to 64 samples)']] as [id, label] (id)}
+            <button
+              type="button"
+              role="radio"
+              aria-checked={mode === id}
+              onclick={() => setMode(id as 'single' | 'batch')}
+              class={cn(
+                'border-r border-border px-3 py-1 text-xs font-medium last:border-r-0',
+                mode === id ? 'bg-accent text-white' : 'text-muted-foreground hover:bg-muted',
+              )}
+            >
+              {label}
+            </button>
+          {/each}
         </div>
       </div>
+
+      {#if mode === 'batch'}
+        <label class="grid grid-cols-1 items-center gap-2 sm:grid-cols-12">
+          <span class="text-sm text-muted-foreground sm:col-span-3">Batch name</span>
+          <input
+            class="rounded-md border border-border px-3 py-1.5 text-sm sm:col-span-9"
+            bind:value={batchName}
+            placeholder={defaultBatchName}
+            data-testid="batch-name"
+          />
+        </label>
+        <div class="space-y-1.5" data-testid="batch-samples">
+          <div class="flex items-center gap-2 text-sm">
+            <span class="text-muted-foreground">Cohort samples ({batchIds.length} of {samples.length} selected · max 64)</span>
+            <input
+              class="ml-auto w-44 rounded-md border border-border px-2 py-1 text-xs"
+              bind:value={batchFilter}
+              placeholder="Filter samples..."
+            />
+          </div>
+          {#if missingFromPrefill > 0}
+            <p class="text-xs text-amber-800">
+              {missingFromPrefill} samples of the batch were deleted. The form leaves them out.
+            </p>
+          {/if}
+          <div class="max-h-56 space-y-1 overflow-y-auto rounded-md border border-border p-2 text-xs">
+            {#each listedSamples as s (s.id)}
+              {@const est = bodyEstimate(s, config)}
+              <label class={cn('flex items-center gap-2', blockedItems.some((i) => i.sample_id === s.id) && 'text-red-700')}>
+                <input
+                  type="checkbox"
+                  data-testid="batch-sample-check"
+                  checked={batchIds.includes(s.id)}
+                  onchange={() => toggleBatchSample(s.id)}
+                />
+                <span class="min-w-0 flex-1 truncate">{s.name}</span>
+                <span class="tabular-nums text-muted-foreground">
+                  {s.cells.toLocaleString()} cells · {s.genes.toLocaleString()} genes
+                </span>
+                <span class="badge">{s.summary.detected_scale ?? 'not scanned'}</span>
+                <span class="text-muted-foreground">{est.form} · {formatBytes(est.bytes)}</span>
+              </label>
+            {/each}
+          </div>
+        </div>
+      {:else}
+        <div class="grid grid-cols-1 items-center gap-2 sm:grid-cols-12">
+          <label for="run-sample" class="text-sm text-muted-foreground sm:col-span-3">Sample</label>
+          <div class="sm:col-span-9">
+            <select
+              id="run-sample"
+              bind:value={sampleId}
+              onchange={() => {
+                const s = validSamples.find((x) => x.id === sampleId)
+                if (s) syncSampleDefaults(s)
+              }}
+              class="w-full rounded-md border border-border bg-white px-3 py-1.5 text-sm"
+            >
+              {#if validSamples.length === 0}
+                <option value="">No eligible samples</option>
+              {/if}
+              {#each validSamples as s (s.id)}
+                <option value={s.id}>{s.name} ({s.cells.toLocaleString()} cells)</option>
+              {/each}
+            </select>
+          </div>
+        </div>
+      {/if}
 
       <div class="grid grid-cols-1 items-center gap-2 sm:grid-cols-12">
         <label for="run-model" class="text-sm text-muted-foreground sm:col-span-3">Model</label>
@@ -498,7 +723,7 @@
                                 class="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs hover:bg-muted"
                                 onmousedown={(e) => {
                                   e.preventDefault()
-                                  row.gene = g.id
+                                  row.gene = mode === 'batch' ? (g.symbol ?? g.id) : g.id
                                   activeGeneDropdown = null
                                 }}
                               >
@@ -586,7 +811,10 @@
                 {/if}
                 {#each classifiers as c (c.id)}
                   <option value={c.id}>
-                    {c.name} ({c.classes.length} classes{c.hidden_size ? `, dim ${c.hidden_size}` : ''})
+                    {c.name} ({c.classes.length} classes{c.hidden_size ? `, dim ${c.hidden_size}` : ''}){classifierNote(
+                      c,
+                      formChecks,
+                    )}
                   </option>
                 {/each}
               </select>
@@ -610,66 +838,110 @@
     <div class="card space-y-3">
       <h2 class="text-sm font-semibold">Input</h2>
 
-      <div class="grid grid-cols-1 items-center gap-2 sm:grid-cols-12">
-        <label for="run-coords" class="text-sm text-muted-foreground sm:col-span-3">Coordinates</label>
-        <div class="flex items-center gap-2 sm:col-span-9">
-          <select
-            id="run-coords"
-            bind:value={coordinatesKey}
-            class="rounded-md border border-border bg-white px-3 py-1.5 font-mono text-sm"
-          >
-            {#each selectedSample?.summary.coordinates ?? ['spatial'] as key (key)}
-              <option value={key}>obsm["{key}"]</option>
-            {/each}
-          </select>
-          <span class="text-xs text-muted-foreground">in micrometres</span>
+      {#if mode === 'batch'}
+        <div class="grid grid-cols-1 items-center gap-2 sm:grid-cols-12">
+          <label for="run-coords" class="text-sm text-muted-foreground sm:col-span-3">Coordinates</label>
+          <div class="flex items-center gap-2 sm:col-span-9">
+            <select
+              id="run-coords"
+              bind:value={coordinatesPolicy}
+              class="rounded-md border border-border bg-white px-3 py-1.5 font-mono text-sm"
+            >
+              <option value="auto">auto (spatial first)</option>
+              {#each policyKeys.coordinates as key (key)}<option value={key}>obsm["{key}"]</option>{/each}
+            </select>
+            <span class="text-xs text-muted-foreground">in micrometres</span>
+          </div>
         </div>
-      </div>
 
-      <div class="grid grid-cols-1 items-center gap-2 sm:grid-cols-12">
-        <label for="run-genes" class="text-sm text-muted-foreground sm:col-span-3">Gene IDs</label>
-        <div class="flex flex-wrap items-center gap-2 sm:col-span-9">
-          <select
-            id="run-genes"
-            bind:value={geneKey}
-            class="rounded-md border border-border bg-white px-3 py-1.5 text-sm"
-          >
-            {#each selectedSample?.summary.var ?? [{ name: 'index', first: [] }] as v (v.name)}
-              <option value={v.name}>{v.name === 'index' ? 'index of var' : `var["${v.name}"]`}</option>
-            {/each}
-          </select>
-          {#if selectedSample}
-            {@const currentVar = selectedSample.summary.var.find((v) => v.name === geneKey)}
-            {#if currentVar && currentVar.first.length}
-              <span class="font-mono text-xs text-muted-foreground">{currentVar.first.join(', ')}</span>
+        <div class="grid grid-cols-1 items-center gap-2 sm:grid-cols-12">
+          <label for="run-genes" class="text-sm text-muted-foreground sm:col-span-3">Gene IDs</label>
+          <div class="flex flex-wrap items-center gap-2 sm:col-span-9">
+            <select id="run-genes" bind:value={genePolicy} class="rounded-md border border-border bg-white px-3 py-1.5 text-sm">
+              <option value="auto">auto (gene_key or var.index)</option>
+              {#each policyKeys.genes as name (name)}
+                <option value={name}>{name === 'index' ? 'index of var' : `var["${name}"]`}</option>
+              {/each}
+            </select>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 items-center gap-2 sm:grid-cols-12">
+          <label for="run-skey" class="text-sm text-muted-foreground sm:col-span-3">Sample key</label>
+          <div class="flex flex-wrap items-center gap-2 sm:col-span-9">
+            <select
+              id="run-skey"
+              bind:value={sampleKeyPolicy}
+              class="rounded-md border border-border bg-white px-3 py-1.5 text-sm"
+            >
+              <option value="">none: 1 tissue per sample file</option>
+              {#each policyKeys.obs as name (name)}<option value={name}>{name}</option>{/each}
+            </select>
+            <span class="text-xs text-muted-foreground">a column of obs that each checked sample has</span>
+          </div>
+        </div>
+      {:else}
+        <div class="grid grid-cols-1 items-center gap-2 sm:grid-cols-12">
+          <label for="run-coords" class="text-sm text-muted-foreground sm:col-span-3">Coordinates</label>
+          <div class="flex items-center gap-2 sm:col-span-9">
+            <select
+              id="run-coords"
+              bind:value={coordinatesKey}
+              class="rounded-md border border-border bg-white px-3 py-1.5 font-mono text-sm"
+            >
+              {#each selectedSample?.summary.coordinates ?? ['spatial'] as key (key)}
+                <option value={key}>obsm["{key}"]</option>
+              {/each}
+            </select>
+            <span class="text-xs text-muted-foreground">in micrometres</span>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 items-center gap-2 sm:grid-cols-12">
+          <label for="run-genes" class="text-sm text-muted-foreground sm:col-span-3">Gene IDs</label>
+          <div class="flex flex-wrap items-center gap-2 sm:col-span-9">
+            <select
+              id="run-genes"
+              bind:value={geneKey}
+              class="rounded-md border border-border bg-white px-3 py-1.5 text-sm"
+            >
+              {#each selectedSample?.summary.var ?? [{ name: 'index', first: [] }] as v (v.name)}
+                <option value={v.name}>{v.name === 'index' ? 'index of var' : `var["${v.name}"]`}</option>
+              {/each}
+            </select>
+            {#if selectedSample}
+              {@const currentVar = selectedSample.summary.var.find((v) => v.name === geneKey)}
+              {#if currentVar && currentVar.first.length}
+                <span class="font-mono text-xs text-muted-foreground">{currentVar.first.join(', ')}</span>
+              {/if}
             {/if}
-          {/if}
+          </div>
         </div>
-      </div>
 
-      <div class="grid grid-cols-1 items-center gap-2 sm:grid-cols-12">
-        <label for="run-skey" class="text-sm text-muted-foreground sm:col-span-3">Sample key</label>
-        <div class="flex flex-wrap items-center gap-2 sm:col-span-9">
-          <select
-            id="run-skey"
-            bind:value={sampleKey}
-            class="rounded-md border border-border bg-white px-3 py-1.5 text-sm"
-          >
-            <option value="">none: 1 tissue</option>
-            {#each selectedSample?.summary.obs ?? [] as col (col.name)}
-              <option value={col.name}>{col.name}</option>
-            {/each}
-          </select>
-          <span class="text-xs text-muted-foreground">a column of obs that names the tissue of each cell</span>
+        <div class="grid grid-cols-1 items-center gap-2 sm:grid-cols-12">
+          <label for="run-skey" class="text-sm text-muted-foreground sm:col-span-3">Sample key</label>
+          <div class="flex flex-wrap items-center gap-2 sm:col-span-9">
+            <select
+              id="run-skey"
+              bind:value={sampleKey}
+              class="rounded-md border border-border bg-white px-3 py-1.5 text-sm"
+            >
+              <option value="">none: 1 tissue</option>
+              {#each selectedSample?.summary.obs ?? [] as col (col.name)}
+                <option value={col.name}>{col.name}</option>
+              {/each}
+            </select>
+            <span class="text-xs text-muted-foreground">a column of obs that names the tissue of each cell</span>
+          </div>
         </div>
-      </div>
 
-      {#if selectedSample && needsPreprocess(selectedSample)}
-        <div class="rounded-md border border-amber-200 border-l-4 border-l-amber-500 bg-amber-50 p-3 text-xs text-amber-950">
-          <p class="font-semibold">The scale of X is {selectedSample.summary.detected_scale ?? 'not CP10K log1p'}.</p>
-          <p class="mt-1">A run reads log1p of counts normalized to 10,000. Make a sample with Preprocess &amp; QC.</p>
-          <button type="button" class="btn mt-1.5 text-xs" onclick={openPreprocess}>Preprocess &amp; QC</button>
-        </div>
+        {#if selectedSample && needsPreprocess(selectedSample)}
+          <div class="rounded-md border border-amber-200 border-l-4 border-l-amber-500 bg-amber-50 p-3 text-xs text-amber-950">
+            <p class="font-semibold">The scale of X is {selectedSample.summary.detected_scale ?? 'not CP10K log1p'}.</p>
+            <p class="mt-1">A run reads log1p of counts normalized to 10,000. Make a sample with Preprocess &amp; QC.</p>
+            <button type="button" class="btn mt-1.5 text-xs" onclick={openPreprocess}>Preprocess &amp; QC</button>
+          </div>
+        {/if}
       {/if}
     </div>
 
@@ -743,130 +1015,224 @@
   </div>
 
   <div class="lg:col-span-5">
-    <div class="card space-y-3">
-      <h2 class="text-sm font-semibold">The request</h2>
-
-      {#if selectedSample && estimate}
-        <table class="w-full border-collapse text-sm">
-          <tbody>
-            <tr class="border-b border-border">
-              <td class="py-2 text-muted-foreground">Cells</td>
-              <td class="py-2 text-right tabular-nums">{selectedSample.cells.toLocaleString()}</td>
-            </tr>
-            <tr class="border-b border-border">
-              <td class="py-2 text-muted-foreground">Genes</td>
-              <td class="py-2 text-right tabular-nums">{selectedSample.genes.toLocaleString()}</td>
-            </tr>
-            <tr class="border-b border-border">
-              <td class="py-2 text-muted-foreground">Body</td>
-              <td class="py-2 text-right tabular-nums">about {formatBytes(estimate.bytes)}</td>
-            </tr>
-            <tr class="border-b border-border">
-              <td class="py-2 text-muted-foreground">Form</td>
-              <td class="py-2 text-right">
-                {#if estimate.form === 'body'}
-                  body: under the limit of 256 MiB
-                {:else if estimate.form === 'uri'}
-                  uri: through S3 bucket
-                {:else}
-                  <span class="font-medium text-red-700">
-                    above limit ({formatBytes(estimate.bytes)} vs {formatBytes(config?.body_limit ?? 256 * 2 ** 20)})
-                  </span>
-                {/if}
-              </td>
-            </tr>
-            <tr class="border-b border-border">
-              <td class="py-2 text-muted-foreground">In the body</td>
-              <td class="py-2 text-right">
-                X, gene IDs, coordinates{sampleKey ? `, obs: ${sampleKey}` : ''}
-              </td>
-            </tr>
-            <tr class="border-b border-border">
-              <td class="py-2 text-muted-foreground">Not in the body</td>
-              <td class="py-2 text-right text-muted-foreground">
-                {excludedObs.length ? `obs: ${excludedObs.join(', ')}` : 'none'}
-              </td>
-            </tr>
-            {#if task === 'simulation'}
+    {#if mode === 'batch'}
+      <div class="card space-y-3" data-testid="batch-request">
+        <h2 class="text-sm font-semibold">The batch request</h2>
+        {#if batchCheck}
+          {@const t = batchCheck.totals}
+          <table class="w-full border-collapse text-sm">
+            <tbody>
               <tr class="border-b border-border">
-                <td class="py-2 text-muted-foreground">Time steps</td>
-                <td class="py-2 text-right tabular-nums">{numSteps.trim() || '1'}</td>
+                <td class="py-2 text-muted-foreground">Selected samples</td>
+                <td class="py-2 text-right tabular-nums">{t.samples} samples</td>
               </tr>
               <tr class="border-b border-border">
-                <td class="py-2 text-muted-foreground">Perturbation</td>
-                <td class="py-2 text-right font-mono text-xs">
-                  {#if simulationCheck.spec}
-                    {clampRows
-                      .filter((r) => r.gene.trim())
-                      .map((r) => {
-                        const label = geneLabelById.get(r.gene.trim()) ?? r.gene.trim()
-                        const tok = r.mode === 'knockdown' ? 'NKD' : r.mode === 'overexpress' ? '1e4' : r.customValue.trim()
-                        return `${label}: ${tok}`
-                      })
-                      .join(' + ')}
-                  {:else}
-                    none
-                  {/if}
+                <td class="py-2 text-muted-foreground">Total cells</td>
+                <td class="py-2 text-right tabular-nums">{t.cells.toLocaleString()} cells</td>
+              </tr>
+              <tr class="border-b border-border">
+                <td class="py-2 text-muted-foreground">Request transfer</td>
+                <td class="py-2 text-right">
+                  about {formatBytes(t.estimated_request_bytes)} ({t.body_runs} body, {t.uri_runs} uri)
                 </td>
               </tr>
-            {/if}
-            <tr>
-              <td class="py-2 text-muted-foreground">Runs ahead</td>
-              <td class="py-2 text-right tabular-nums">{runsAhead}</td>
-            </tr>
-          </tbody>
-        </table>
-      {/if}
-
-      {#if selectedModel?.state === 'parked'}
-        <div class="rounded-md border border-border border-l-4 border-l-slate-400 bg-muted/50 p-3 text-xs text-muted-foreground">
-          The model is parked. The first request wakes it, and the run shows
-          <span class="badge mx-0.5 bg-amber-100 font-semibold text-amber-900">waiting</span>
-          when the wake is longer than the hold of Switchyard.
-        </div>
-      {/if}
-
-      {#if preflight}
-        <div class="space-y-1 rounded-md border border-border p-3 text-xs" data-testid="preflight">
-          <p class={cn('font-semibold', preflight.passed ? 'text-emerald-700' : 'text-red-700')}>
-            {preflight.passed ? 'The checks pass.' : 'A check has an error: the run cannot start.'}
-          </p>
-          {#each preflight.checks as item, idx (idx)}
-            <div class="flex items-start justify-between gap-2">
-              <span>
+              <tr class="border-b border-border">
+                <td class="py-2 text-muted-foreground">Estimated output</td>
+                <td class="py-2 text-right" data-testid="batch-output">
+                  {formatBytes(t.estimated_output_bytes)} · data {formatGiB(t.used_bytes)} + {formatGiB(
+                    t.estimated_output_bytes,
+                  )} of {formatGiB(t.max_data_bytes)}
+                  ({formatBytes(Math.max(0, t.max_data_bytes - t.used_bytes))} free)
+                </td>
+              </tr>
+              <tr>
+                <td class="py-2 text-muted-foreground">Runs ahead on model</td>
+                <td class="py-2 text-right tabular-nums">{runsAhead}</td>
+              </tr>
+            </tbody>
+          </table>
+          <div class="space-y-1 rounded-md border border-border p-3 text-xs" data-testid="batch-preflight">
+            <p class={cn('font-semibold', batchCheck.passed ? 'text-emerald-700' : 'text-red-700')}>
+              {t.samples - t.blocked_samples} of {t.samples} samples pass.{t.blocked_samples
+                ? ` ${t.blocked_samples} samples are blocked.`
+                : ''}
+            </p>
+            {#each t.checks as item, idx (idx)}
+              <p>
                 <span class={cn('font-medium', levelClass(item.level))}>{item.code}</span>
-                <span class="ml-1 text-muted-foreground">{item.message}</span>
-              </span>
-              {#if item.action === 'run_qc'}
-                <button type="button" class="btn shrink-0 text-xs" onclick={openPreprocess}>Preprocess &amp; QC</button>
-              {/if}
-            </div>
-          {/each}
-        </div>
-      {:else if preflightError}
-        <p class="text-xs text-muted-foreground">The check of the form did not run: {preflightError}</p>
-      {/if}
-
-      {#if error}
-        <div class="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800" role="alert">
-          {error}
-        </div>
-      {/if}
-
-      <div class="flex items-center gap-2 pt-1">
-        {#if estimate?.form !== 'none'}
+                <span class="text-muted-foreground">{item.message}</span>
+              </p>
+            {/each}
+            {#each [...blockedItems, ...batchCheck.items.filter((i) => i.passed && i.checks.length > 0)] as item (item.sample_id)}
+              <p>
+                <span class="font-medium">{item.sample_name}</span>
+                {#each item.checks as c, idx (idx)}
+                  <span class="ml-1"><span class={levelClass(c.level)}>{c.code}</span> {c.message}</span>
+                {/each}
+              </p>
+            {/each}
+            {#if blockedItems.length}
+              <div class="flex flex-wrap gap-2 pt-1">
+                <button type="button" class="btn text-xs" disabled={qcIds.length === 0} onclick={openBatchQc}>
+                  Preprocess &amp; QC ({qcIds.length})
+                </button>
+                <button
+                  type="button"
+                  class="btn text-xs"
+                  disabled={!removable}
+                  onclick={() => removable && (batchIds = removable)}
+                >
+                  Remove blocked ({blockedItems.length})
+                </button>
+              </div>
+            {/if}
+          </div>
+        {:else if batchCheckError}
+          <p class="text-xs text-muted-foreground">The check of the batch did not run: {batchCheckError}</p>
+        {:else}
+          <p class="text-xs text-muted-foreground">Check 2 to 64 samples.</p>
+        {/if}
+        {#if error}
+          <div class="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800" role="alert">{error}</div>
+        {/if}
+        <div class="flex items-center gap-2 pt-1">
           <button
             type="submit"
             class="btn btn-accent"
-            disabled={submitting || !selectedSample || !model || hasBlockingError || Boolean(simulationCheck.error)}
+            disabled={submitting || !batchCheck?.passed || Boolean(simulationCheck.error)}
           >
             <Play class="h-4 w-4" />
-            {submitting ? 'Starting…' : 'Start the run'}
+            {submitting ? 'Starting…' : `Start ${batchIds.length} runs`}
           </button>
-        {/if}
-        <button type="button" class="btn" onclick={onCancel}>Cancel</button>
+          <button type="button" class="btn" onclick={onCancel}>Cancel</button>
+        </div>
       </div>
-    </div>
+    {:else}
+      <div class="card space-y-3">
+        <h2 class="text-sm font-semibold">The request</h2>
+
+        {#if selectedSample && estimate}
+          <table class="w-full border-collapse text-sm">
+            <tbody>
+              <tr class="border-b border-border">
+                <td class="py-2 text-muted-foreground">Cells</td>
+                <td class="py-2 text-right tabular-nums">{selectedSample.cells.toLocaleString()}</td>
+              </tr>
+              <tr class="border-b border-border">
+                <td class="py-2 text-muted-foreground">Genes</td>
+                <td class="py-2 text-right tabular-nums">{selectedSample.genes.toLocaleString()}</td>
+              </tr>
+              <tr class="border-b border-border">
+                <td class="py-2 text-muted-foreground">Body</td>
+                <td class="py-2 text-right tabular-nums">about {formatBytes(estimate.bytes)}</td>
+              </tr>
+              <tr class="border-b border-border">
+                <td class="py-2 text-muted-foreground">Form</td>
+                <td class="py-2 text-right">
+                  {#if estimate.form === 'body'}
+                    body: under the limit of 256 MiB
+                  {:else if estimate.form === 'uri'}
+                    uri: through S3 bucket
+                  {:else}
+                    <span class="font-medium text-red-700">
+                      above limit ({formatBytes(estimate.bytes)} vs {formatBytes(config?.body_limit ?? 256 * 2 ** 20)})
+                    </span>
+                  {/if}
+                </td>
+              </tr>
+              <tr class="border-b border-border">
+                <td class="py-2 text-muted-foreground">In the body</td>
+                <td class="py-2 text-right">
+                  X, gene IDs, coordinates{sampleKey ? `, obs: ${sampleKey}` : ''}
+                </td>
+              </tr>
+              <tr class="border-b border-border">
+                <td class="py-2 text-muted-foreground">Not in the body</td>
+                <td class="py-2 text-right text-muted-foreground">
+                  {excludedObs.length ? `obs: ${excludedObs.join(', ')}` : 'none'}
+                </td>
+              </tr>
+              {#if task === 'simulation'}
+                <tr class="border-b border-border">
+                  <td class="py-2 text-muted-foreground">Time steps</td>
+                  <td class="py-2 text-right tabular-nums">{numSteps.trim() || '1'}</td>
+                </tr>
+                <tr class="border-b border-border">
+                  <td class="py-2 text-muted-foreground">Perturbation</td>
+                  <td class="py-2 text-right font-mono text-xs">
+                    {#if simulationCheck.spec}
+                      {clampRows
+                        .filter((r) => r.gene.trim())
+                        .map((r) => {
+                          const label = geneLabelById.get(r.gene.trim()) ?? r.gene.trim()
+                          const tok = r.mode === 'knockdown' ? 'NKD' : r.mode === 'overexpress' ? '1e4' : r.customValue.trim()
+                          return `${label}: ${tok}`
+                        })
+                        .join(' + ')}
+                    {:else}
+                      none
+                    {/if}
+                  </td>
+                </tr>
+              {/if}
+              <tr>
+                <td class="py-2 text-muted-foreground">Runs ahead</td>
+                <td class="py-2 text-right tabular-nums">{runsAhead}</td>
+              </tr>
+            </tbody>
+          </table>
+        {/if}
+
+        {#if selectedModel?.state === 'parked'}
+          <div class="rounded-md border border-border border-l-4 border-l-slate-400 bg-muted/50 p-3 text-xs text-muted-foreground">
+            The model is parked. The first request wakes it, and the run shows
+            <span class="badge mx-0.5 bg-amber-100 font-semibold text-amber-900">waiting</span>
+            when the wake is longer than the hold of Switchyard.
+          </div>
+        {/if}
+
+        {#if preflight}
+          <div class="space-y-1 rounded-md border border-border p-3 text-xs" data-testid="preflight">
+            <p class={cn('font-semibold', preflight.passed ? 'text-emerald-700' : 'text-red-700')}>
+              {preflight.passed ? 'The checks pass.' : 'A check has an error: the run cannot start.'}
+            </p>
+            {#each preflight.checks as item, idx (idx)}
+              <div class="flex items-start justify-between gap-2">
+                <span>
+                  <span class={cn('font-medium', levelClass(item.level))}>{item.code}</span>
+                  <span class="ml-1 text-muted-foreground">{item.message}</span>
+                </span>
+                {#if item.action === 'run_qc'}
+                  <button type="button" class="btn shrink-0 text-xs" onclick={openPreprocess}>Preprocess &amp; QC</button>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        {:else if preflightError}
+          <p class="text-xs text-muted-foreground">The check of the form did not run: {preflightError}</p>
+        {/if}
+
+        {#if error}
+          <div class="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800" role="alert">
+            {error}
+          </div>
+        {/if}
+
+        <div class="flex items-center gap-2 pt-1">
+          {#if estimate?.form !== 'none'}
+            <button
+              type="submit"
+              class="btn btn-accent"
+              disabled={submitting || !selectedSample || !model || hasBlockingError || Boolean(simulationCheck.error)}
+            >
+              <Play class="h-4 w-4" />
+              {submitting ? 'Starting…' : 'Start the run'}
+            </button>
+          {/if}
+          <button type="button" class="btn" onclick={onCancel}>Cancel</button>
+        </div>
+      </div>
+    {/if}
   </div>
 </form>
 
@@ -877,5 +1243,15 @@
     initialModel={model || null}
     onCreated={onDerived}
     onClose={() => (preprocessing = null)}
+  />
+{/if}
+
+{#if batchPreprocess}
+  <PreprocessModal
+    targets={batchPreprocess}
+    {models}
+    initialModel={model || null}
+    onCreatedMany={onDerivedMany}
+    onClose={() => (batchPreprocess = null)}
   />
 {/if}

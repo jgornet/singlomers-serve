@@ -88,6 +88,11 @@ mcp:
     limits: {memory: 256Mi}
 
 maxPreprocessNnz: 240000000
+# The most cells of the joint UMAP and Leiden of an embedding batch (above it, a landmark set), and the most labeled
+# cells of a CPU classifier-fit from an embedding batch. Set them with resources.limits.memory
+# (designs/batch-inference.org, Measurement, Results).
+maxBatchEmbeddingCells: 1000000
+maxCpuFitCells: 500000
 
 resources:
   requests:

@@ -1,7 +1,9 @@
 import { getJson, send } from './api'
 import type {
+  Batch,
   ClassifierInfo,
   DatasetInfo,
+  Run,
   TrainingHistoryPoint,
   TrainingJob,
   TrainingRecipe,
@@ -158,4 +160,39 @@ export async function undeployTrainingJob(jobId: string): Promise<TrainingJob> {
 export async function deleteTrainingJob(jobId: string): Promise<void> {
   await send('DELETE', `/training/${encodeURIComponent(jobId)}`)
   trainingState.jobs = trainingState.jobs.filter((j) => j.id !== jobId)
+}
+
+export interface FitSource {
+  value: string // 'batch:<id>' or 'run:<id>'
+  label: string
+  group: 'batch' | 'run'
+}
+
+const fitReady = (task: string, state: string, args: Record<string, string> | undefined) =>
+  task === 'embedding' && state === 'done' && args?.with_centre_cells === 'false'
+
+// The sources of a CPU classifier fit: done embedding batches, then done embedding runs out of a batch.
+// Each has with_centre_cells=false, as create_job() asks.
+export function classifierFitSources(runs: Run[], batches: Batch[]): FitSource[] {
+  return [
+    ...batches
+      .filter((b) => fitReady(b.task, b.state, b.arguments))
+      .map((b) => ({ value: `batch:${b.id}`, label: `Batch #B${b.id} · ${b.done_runs} samples · ${b.model}`, group: 'batch' as const })),
+    ...runs
+      .filter((r) => r.batch_id == null && fitReady(r.task, r.state, r.arguments))
+      .map((r) => ({ value: `run:${r.id}`, label: `Run #${r.id} · ${r.sample_name ?? r.sample_id} · ${r.model}`, group: 'run' as const })),
+  ]
+}
+
+// The ID in a source of 1 kind, or null.
+export function sourceId(source: string, kind: 'run' | 'batch'): number | null {
+  if (!source.startsWith(`${kind}:`)) return null
+  const id = Number(source.slice(kind.length + 1))
+  return Number.isInteger(id) && id > 0 ? id : null
+}
+
+// The sample checklist shows for an ad-hoc fine-tune and for a classifier fit that computes its embeddings on GPU.
+// Today the classifier-fit form has no checklist, so its GPU path cannot start (consideration 4).
+export function showsSampleChecklist(recipe: TrainingRecipe, source: string): boolean {
+  return recipe === 'fine-tune' || (recipe === 'classifier-fit' && source === '')
 }

@@ -32,6 +32,10 @@ spec:
             - "localhost"
             - "--max-preprocess-nnz"
             - {{ .Values.maxPreprocessNnz | int64 | quote }}
+            - "--max-batch-embedding-cells"
+            - {{ .Values.maxBatchEmbeddingCells | int64 | quote }}
+            - "--max-cpu-fit-cells"
+            - {{ .Values.maxCpuFitCells | int64 | quote }}
             {{- if .Values.auth.required }}
             - "--require-auth"
             - "--public-url"

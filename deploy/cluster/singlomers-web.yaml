@@ -39,6 +39,9 @@ storage:
 # The node of dispatcher.k8s was not measured, so this deployment keeps the memory limit of before Preprocess & QC
 # and the value limit that fits it (designs/qc-and-normalization.org, open question 64).
 maxPreprocessNnz: 60000000
+# The batch bounds for the 4Gi limit (designs/batch-inference.org, Measurement, Results).
+maxBatchEmbeddingCells: 200000
+maxCpuFitCells: 120000
 resources:
   limits:
     memory: 4Gi

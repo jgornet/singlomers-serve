@@ -124,3 +124,63 @@ async def test_upload_columns_and_delete_api(tmp_path: Path) -> None:
             deleted = await client.delete(f"/api/samples/{sid}", headers={"X-Singlomers-Web": "1"})
             assert deleted.status_code == 200
             assert not (data / "samples" / sid).exists()
+
+
+def test_spatial_first_auto_keys_and_display_suffix(tmp_path: Path) -> None:
+    """T1: "spatial" comes before "X_umap", "auto" resolves per sample, and a used derived name gets (#2)."""
+    import pandas as pd
+    import scipy.sparse
+    from singlomers.data.preprocessing import NormalizationConfig, QCConfig, preprocess_adata
+
+    from singlomers_web.runs import input_options
+    from singlomers_web.samples import _persist_derived_sample, unique_display_name
+    from singlomers_web.store import Store
+
+    path = make_h5ad(tmp_path / "umap.h5ad")
+    adata = anndata.read_h5ad(path)
+    adata.obsm["X_umap"] = np.zeros((adata.n_obs, 2), dtype=np.float32)
+    adata.write_h5ad(path)
+    summary = summarize(path)
+    assert summary["coordinates"] == ["spatial", "X_umap"]
+    assert input_options(summary, {"coordinates_key": "auto", "gene_key": "auto"})["coordinates_key"] == "spatial"
+    # A stored summary from before C1 lists "X_umap" first; "auto" still gives "spatial".
+    old = {**summary, "coordinates": ["X_umap", "spatial"], "gene_key": "symbol"}
+    chosen = input_options(old, {"coordinates_key": "auto", "gene_key": "auto"})
+    assert chosen == {"coordinates_key": "spatial", "gene_key": "symbol", "sample_key": None, "normalize": False}
+    assert input_options({**old, "gene_key": None}, {})["gene_key"] == "index"
+
+    data = tmp_path / "data"
+    data.mkdir()
+    settings = Settings(data_dir=data)
+    store = Store(data / "web.db")
+    try:
+        now = "2026-12-17T00:00:00+00:00"
+        store.run(
+            "INSERT INTO samples (id, name, source, bytes, cells, genes, summary, created_at) "
+            "VALUES ('parent', 'raw.h5ad', 'h5ad', 1, 60, 6, '{}', ?)",
+            now,
+        )
+        parent = store.one("SELECT * FROM samples WHERE id = 'parent'")
+        rng = np.random.default_rng(0)
+        made = []
+        for seed in range(3):
+            counts = rng.poisson(4.0 + seed, size=(60, 6)).astype(np.float32) + 1.0
+            raw = anndata.AnnData(
+                X=scipy.sparse.csr_matrix(counts),
+                obs=pd.DataFrame(index=[f"c{i}" for i in range(60)]),
+                var=pd.DataFrame(index=[f"ENSG{i:011d}" for i in range(6)]),
+                obsm={"spatial": rng.random((60, 2)).astype(np.float32)},
+            )
+            qc, norm = QCConfig(min_counts=0), NormalizationConfig()
+            out, report = preprocess_adata(raw, qc, norm)
+            made.append(_persist_derived_sample(settings, store, parent, {}, "custom", qc, norm, out, report))
+        assert [m["name"] for m in made] == ["raw (custom)", "raw (custom) (#2)", "raw (custom) (#3)"]
+        assert len({m["id"] for m in made}) == 3
+        # The same content keeps its row and its name; the existing rows do not change.
+        assert unique_display_name(store, "raw (custom)", made[0]["id"]) == "raw (custom)"
+        assert unique_display_name(store, "raw (custom) (#2)", made[1]["id"]) == "raw (custom) (#2)"
+        names = {row["id"]: row["name"] for row in store.all("SELECT id, name FROM samples")}
+        assert names[made[0]["id"]] == "raw (custom)"
+        assert unique_display_name(store, "other", "x") == "other"
+    finally:
+        store.close()

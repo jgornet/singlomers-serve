@@ -43,6 +43,11 @@ class Settings:
     # The most stored values of the matrix of 1 Preprocess & QC call. A call at 240,000,000 values had a peak of
     # 8,001 MB; the chart sets the pod limit to 16 GiB with it (designs/qc-and-normalization.org).
     max_preprocess_nnz: int = 240_000_000
+    # The most cells of the joint UMAP and Leiden of an embedding batch: above it they use a landmark set. The most
+    # labeled cells of a CPU classifier-fit from an embedding batch. Measurement, Results of designs/batch-inference.org
+    # gives the memory of each at these values.
+    max_batch_embedding_cells: int = 1_000_000
+    max_cpu_fit_cells: int = 500_000
     insecure_key: bool = False
     training_s3_prefix: str = "training"
     datasets_s3_prefix: str = "datasets"

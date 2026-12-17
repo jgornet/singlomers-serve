@@ -1,7 +1,16 @@
 <script lang="ts">
   import { AlertTriangle, CheckCircle2, Download, FlaskConical, FolderOpen, Info, Play, Trash2, Upload, XCircle } from 'lucide-svelte'
-  import { getJson, send, upload } from '../lib/api'
-  import { checksOf, hasErrors, needsPreprocess, preprocessSource } from '../lib/checks'
+  import { getJson, send, sequential, upload, uploadKind } from '../lib/api'
+  import {
+    checksOf,
+    hasErrors,
+    needsPreprocess,
+    preprocessSource,
+    preprocessTargets,
+    quickSelect,
+    replaceSelection,
+    selectionSummary,
+  } from '../lib/checks'
   import type { ModelInfo, Sample } from '../lib/types'
   import { cn, formatBytes, formatTime } from '../lib/utils'
   import { xeniumTar } from '../lib/tar'
@@ -9,7 +18,7 @@
 
   interface Props {
     models?: ModelInfo[]
-    onNewRun?: (sample: Sample) => void
+    onNewRun?: (sampleIds: string[]) => void // 1 ID: 1 sample mode. 2 or more IDs: Batch mode (open question 2)
     onChanged?: () => void
   }
 
@@ -18,7 +27,6 @@
 
   let samples = $state<Sample[]>([])
   let selected = $state<Sample | null>(null)
-  let progress = $state<number | null>(null) // null: no upload runs
   let error = $state('')
   let minCounts = $state(20)
   let dragging = $state(false)
@@ -26,49 +34,82 @@
   let fileInput: HTMLInputElement | undefined
   let dirInput: HTMLInputElement | undefined
 
-  const TYPES: [string, string][] = [
-    ['.h5ad', 'application/x-hdf5'],
-    ['.zip', 'application/zip'],
-    ['.tar', 'application/x-tar'],
-    ['.tar.gz', 'application/gzip'],
-    ['.tgz', 'application/gzip'],
-  ]
+  // 1 file at a time, in pick order. A failed file goes into the summary banner and the queue goes on (open question 3).
+  let queue = $state<{ index: number; total: number; name: string; fraction: number } | null>(null)
+  let uploadErrors = $state<{ name: string; message: string }[]>([])
+  let uploadedCount = $state(0)
 
-  async function sendUpload(name: string, body: Blob, type: string, archive: boolean) {
-    error = ''
-    progress = 0
-    try {
-      const sample = await upload(name, body, type, archive ? minCounts : null, (fraction) => (progress = fraction))
-      samples = [sample, ...samples.filter((other) => other.id !== sample.id)]
-      selected = sample
-      onChanged?.()
-    } catch (cause) {
-      error = cause instanceof Error ? cause.message : String(cause) // shown as text, never as HTML
-    } finally {
-      progress = null
-    }
+  let checkedIds = $state<string[]>([])
+  let batchPreprocess = $state<{ targets: Sample[]; orphans: Sample[] } | null>(null)
+  const summary = $derived(selectionSummary(checkedIds, samples))
+
+  async function sendUpload(name: string, body: Blob, type: string, archive: boolean, index = 0, total = 1) {
+    queue = { index, total, name, fraction: 0 }
+    const sample = await upload(name, body, type, archive ? minCounts : null, (fraction) => {
+      if (queue) queue.fraction = fraction
+    })
+    samples = [sample, ...samples.filter((other) => other.id !== sample.id)]
+    selected = sample
+    onChanged?.()
+    return sample
   }
 
-  // <input type="file">: 1 h5ad file or 1 archive.
-  function chooseFile(file: File) {
-    const match = TYPES.filter(([suffix]) => file.name.toLowerCase().endsWith(suffix)).pop()
-    if (!match) {
-      error = 'Choose an .h5ad file, or a .zip, .tar or .tar.gz archive of a Xenium directory'
+  async function chooseFiles(files: File[]) {
+    if (!files.length) return
+    if (queue) {
+      error = 'Wait until the upload queue is empty, then add the files again.'
       return
     }
-    return sendUpload(file.name, file, match[1], match[1] !== 'application/x-hdf5')
+    error = ''
+    uploadErrors = []
+    uploadedCount = 0
+    await sequential(
+      files,
+      (file, index) => {
+        const kind = uploadKind(file.name, file.size)
+        if ('error' in kind) return Promise.reject(new Error(kind.error))
+        return sendUpload(file.name, file, kind.type, kind.archive, index, files.length)
+      },
+      (index, outcome) => {
+        if (outcome.ok) uploadedCount++
+        else uploadErrors = [...uploadErrors, { name: files[index].name, message: outcome.error }] // text, never HTML
+      },
+    )
+    queue = null
   }
 
   // <input type="file" webkitdirectory>: the browser lists each file, and the page reads only 2 of them.
-  function chooseDirectory(list: FileList) {
+  async function chooseDirectory(list: FileList) {
     const files = Array.from(list)
-    if (!files.length) return
+    if (!files.length || queue) return
+    error = ''
     try {
       const directory = files[0]?.webkitRelativePath.split('/')[0] || 'xenium'
-      return sendUpload(`${directory}.tar`, xeniumTar(files), 'application/x-tar', true)
+      await sendUpload(`${directory}.tar`, xeniumTar(files), 'application/x-tar', true)
     } catch (cause) {
       error = cause instanceof Error ? cause.message : String(cause)
+    } finally {
+      queue = null
     }
+  }
+
+  function toggleChecked(id: string) {
+    checkedIds = checkedIds.includes(id) ? checkedIds.filter((x) => x !== id) : [...checkedIds, id]
+  }
+
+  function openBatchPreprocess() {
+    const checked = samples.filter((s) => checkedIds.includes(s.id))
+    const found = preprocessTargets(checked, samples)
+    if (found.targets.length) batchPreprocess = found
+  }
+
+  // The dialog gives the new derived samples. They take the place of their raw sources in the selection.
+  function onDerivedMany(created: Sample[], replaced: Record<string, string>) {
+    batchPreprocess = null
+    checkedIds = replaceSelection(checkedIds, samples, replaced)
+    samples = [...created, ...samples.filter((s) => !created.some((c) => c.id === s.id))]
+    if (created[0]) selected = created[0]
+    onChanged?.()
   }
 
   async function remove(sample: Sample) {
@@ -76,6 +117,7 @@
     try {
       await send('DELETE', `/samples/${sample.id}`)
       samples = samples.filter((other) => other.id !== sample.id)
+      checkedIds = checkedIds.filter((id) => id !== sample.id)
       if (selected?.id === sample.id) selected = samples[0] ?? null
       onChanged?.()
     } catch (cause) {
@@ -86,8 +128,7 @@
   function onDrop(event: DragEvent) {
     event.preventDefault()
     dragging = false
-    const file = event.dataTransfer?.files?.[0]
-    if (file) chooseFile(file)
+    void chooseFiles(Array.from(event.dataTransfer?.files ?? []))
   }
 
   function checkSummary(sample: Sample): { text: string; tone: 'ok' | 'warn' | 'err' } {
@@ -163,11 +204,11 @@
       ondragleave={() => (dragging = false)}
       ondrop={onDrop}
     >
-      <p class="font-medium text-foreground">Put an h5ad file or a Xenium archive here</p>
+      <p class="font-medium text-foreground">Drop one or more .h5ad files or Xenium archives here</p>
       <div class="mt-2 flex flex-wrap items-center justify-center gap-3 text-sm">
         <button type="button" class="btn" onclick={() => fileInput?.click()}>
           <Upload class="h-4 w-4 text-accent" />
-          Choose a file
+          Choose files
         </button>
         <span class="text-muted-foreground">or</span>
         <button type="button" class="btn" onclick={() => dirInput?.click()}>
@@ -192,11 +233,12 @@
         bind:this={fileInput}
         type="file"
         accept=".h5ad,.zip,.tar,.gz,.tgz"
+        multiple
         class="hidden"
         data-testid="file-input"
         onchange={(e) => {
-          const f = (e.currentTarget as HTMLInputElement).files?.[0]
-          if (f) chooseFile(f)
+          const files = (e.currentTarget as HTMLInputElement).files
+          void chooseFiles(Array.from(files ?? []))
           ;(e.currentTarget as HTMLInputElement).value = ''
         }}
       />
@@ -209,19 +251,34 @@
         data-testid="dir-input"
         onchange={(e) => {
           const list = (e.currentTarget as HTMLInputElement).files
-          if (list) chooseDirectory(list)
+          if (list) void chooseDirectory(list)
           ;(e.currentTarget as HTMLInputElement).value = ''
         }}
       />
-      {#if progress !== null}
+      {#if queue}
         <div class="mx-auto mt-3 max-w-md">
           <div class="h-2 w-full overflow-hidden rounded-full bg-border">
-            <div class="h-full bg-accent transition-all" style:width="{Math.round(progress * 100)}%"></div>
+            <div class="h-full bg-accent transition-all" style:width="{Math.round(queue.fraction * 100)}%"></div>
           </div>
-          <p class="mt-1 text-xs text-muted-foreground">Uploading {Math.round(progress * 100)}%</p>
+          <p class="mt-1 text-xs text-muted-foreground" data-testid="upload-progress">
+            Uploading {queue.index + 1} of {queue.total}: {queue.name} ({Math.round(queue.fraction * 100)}%)
+          </p>
         </div>
       {/if}
     </div>
+
+    {#if uploadErrors.length && !queue}
+      <div
+        class="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900"
+        role="alert"
+        data-testid="upload-summary"
+      >
+        {uploadedCount} of {uploadedCount + uploadErrors.length} files uploaded.
+        <ul class="mt-1 text-xs">
+          {#each uploadErrors as item, idx (idx)}<li>{item.name}: {item.message}</li>{/each}
+        </ul>
+      </div>
+    {/if}
 
     {#if error}
       <div class="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800" role="alert">
@@ -230,9 +287,38 @@
     {/if}
 
     <div class="card overflow-hidden p-0">
-      <div class="border-b border-border px-4 py-3">
-        <h2 class="text-sm font-semibold">Samples</h2>
+      <div class="flex flex-wrap items-center gap-2 border-b border-border px-4 py-3">
+        <h2 class="mr-auto text-sm font-semibold">Samples</h2>
+        <button type="button" class="btn text-xs" onclick={() => (checkedIds = quickSelect('ready', samples))}>
+          Select ready ({quickSelect('ready', samples).length})
+        </button>
+        <button type="button" class="btn text-xs" onclick={() => (checkedIds = quickSelect('needs-qc', samples))}>
+          Select needing QC ({quickSelect('needs-qc', samples).length})
+        </button>
+        <button type="button" class="btn text-xs" onclick={() => (checkedIds = [])}>Clear</button>
       </div>
+      {#if summary.count > 0}
+        <div
+          class="flex flex-wrap items-center gap-2 border-b border-border bg-accent/5 px-4 py-2 text-sm"
+          data-testid="batch-bar"
+        >
+          <span class="font-medium">{summary.count} samples selected</span>
+          <span class="text-muted-foreground">
+            · {summary.cells.toLocaleString()} cells · {summary.ready} ready, {summary.needsQc} need Preprocess &amp; QC
+          </span>
+          <button
+            type="button"
+            class="btn ml-auto text-xs"
+            disabled={summary.rawTargets === 0}
+            onclick={openBatchPreprocess}
+          >
+            Preprocess &amp; QC ({summary.rawTargets} raw)
+          </button>
+          <button type="button" class="btn btn-accent text-xs" onclick={() => onNewRun?.(checkedIds)}>
+            New run ({summary.count})
+          </button>
+        </div>
+      {/if}
       {#if samples.length === 0}
         <p class="px-4 py-6 text-sm text-muted-foreground">No samples uploaded yet.</p>
       {:else}
@@ -240,6 +326,14 @@
           <table class="w-full border-collapse">
             <thead class="border-b border-border bg-muted/50">
               <tr>
+                <th class="th w-8">
+                  <input
+                    type="checkbox"
+                    aria-label="Select all samples"
+                    checked={samples.length > 0 && checkedIds.length === samples.length}
+                    onchange={(e) => (checkedIds = e.currentTarget.checked ? samples.map((s) => s.id) : [])}
+                  />
+                </th>
                 <th class="th">Name</th>
                 <th class="th">Source</th>
                 <th class="th text-right">Cells</th>
@@ -260,6 +354,15 @@
                   )}
                   onclick={() => (selected = sample)}
                 >
+                  <td class="td w-8" onclick={(e) => e.stopPropagation()}>
+                    <input
+                      type="checkbox"
+                      aria-label={`Select ${sample.name}`}
+                      data-testid="sample-check"
+                      checked={checkedIds.includes(sample.id)}
+                      onchange={() => toggleChecked(sample.id)}
+                    />
+                  </td>
                   <td class="td">
                     <div>
                       {sample.name}
@@ -411,7 +514,7 @@
             type="button"
             class="btn btn-accent"
             disabled={hasErrors(s) || needsPreprocess(s)}
-            onclick={() => onNewRun?.(s)}
+            onclick={() => onNewRun?.([s.id])}
           >
             <Play class="h-4 w-4" />
             New run
@@ -438,4 +541,14 @@
 
 {#if preprocessing}
   <PreprocessModal parentSample={preprocessing} {models} onCreated={onDerived} onClose={() => (preprocessing = null)} />
+{/if}
+
+{#if batchPreprocess}
+  <PreprocessModal
+    targets={batchPreprocess.targets}
+    orphans={batchPreprocess.orphans}
+    {models}
+    onCreatedMany={onDerivedMany}
+    onClose={() => (batchPreprocess = null)}
+  />
 {/if}

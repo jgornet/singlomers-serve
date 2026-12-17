@@ -92,6 +92,14 @@ async def test_run_lifecycle_queued_to_deriving_and_validation(tmp_path: Path) -
             assert cur["state"] == "done"
             assert cur["cells"] == 24
             assert cur["form"] == "body"
+            # T5: the body goes after send(), and derive() reads the X.csc of the sample (no copy for the run).
+            folder = settings.data_dir / "runs" / str(rid)
+            assert not (folder / "request.h5ad").exists()
+            assert not (folder / "columns" / "X.csc").exists()
+            gene = await api.get(f"/api/runs/{rid}/columns/gene:ENSG00000000001")
+            assert gene.status_code == 200 and len(gene.content) == 24 * 4
+            agent = await api.get(f"/api/runs/{rid}/agent")
+            assert agent.status_code == 200, agent.text
 
 
 async def test_cancel_claim_race_recover_and_stop(tmp_path: Path) -> None:

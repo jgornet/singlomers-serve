@@ -9,9 +9,9 @@ import io
 import itertools
 import json
 import os
-import re
 import secrets
 import shutil
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -23,6 +23,7 @@ from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
+from starlette.concurrency import iterate_in_threadpool
 
 from singlomers_web.agent_format import (
     build_training_agent_digest,
@@ -41,6 +42,21 @@ from singlomers_web.auth import (
     oauth_router,
     require_user,
     session_cookie_name,
+)
+from singlomers_web.batch_derive import (
+    batch_clusters_again,
+    batch_column,
+    batch_members,
+    compare_batch_classification_obs,
+)
+from singlomers_web.batches import (
+    check_batch_preflight,
+    download_name,
+    format_batch,
+    format_run,
+    iter_batch_summary_csv,
+    iter_batch_table_csv,
+    iter_batch_tar,
 )
 from singlomers_web.clamps import resolve_clamps_for_sample, sample_genes
 from singlomers_web.client import EndpointClient, RunFailed
@@ -80,6 +96,8 @@ from singlomers_web.xenium import add_xenium
 
 api_router = APIRouter(dependencies=[Depends(require_user)])
 BUSY_CLUSTERS: set[int] = set()  # the runs whose clusters are computed now
+BATCH_READERS: dict[int, int] = {}  # open export streams of each batch (open question 37)
+BUSY_BATCH_CLUSTERS: set[int] = set()  # the batches whose clusters are computed now
 STATE_TYPES = ("application/json", "application/x-hdf5", "application/zip", "application/x-tar", "application/gzip")
 
 
@@ -98,12 +116,6 @@ def blocked(report) -> JSONResponse:
 def fail(status: int, message: str) -> JSONResponse:
     """An error in the form of the server: {"error": "<message>"}."""
     return JSONResponse({"error": message}, status_code=status)
-
-
-def download_name(sample_name: str, task: str, run_id: int, suffix: str) -> str:
-    """A file name from the sample name: only letters, digits, `.`, `-` and `_` stay."""
-    stem = re.sub(r"[^A-Za-z0-9._-]", "_", Path(sample_name).stem)[:80] or "sample"
-    return f"{stem}-{task}-{run_id}.{suffix}"
 
 
 class AccessGuard:
@@ -133,16 +145,6 @@ class AccessGuard:
                     "or the header X-Singlomers-Web: 1",
                 )(scope, receive, send)
         return await self.app(scope, receive, send)
-
-
-def format_run(row: dict, sample_name: str | None = None) -> dict:
-    out = dict(row)
-    out["arguments"] = json.loads(row["arguments"])
-    out["input"] = json.loads(row["input"])
-    out["sanity_report"] = json.loads(row["sanity_report"]) if row.get("sanity_report") else None
-    if sample_name is not None:
-        out["sample_name"] = sample_name
-    return out
 
 
 @api_router.get("/config")
@@ -296,6 +298,12 @@ async def delete_sample(request: Request, sample_id: str):
     row = store.one("SELECT * FROM samples WHERE id = ?", sample_id)
     if row is None:
         return fail(404, f"unknown sample {sample_id!r}")
+    batch = store.one(
+        "SELECT DISTINCT b.id, b.name FROM runs r JOIN batches b ON b.id = r.batch_id WHERE r.sample_id = ? LIMIT 1",
+        sample_id,
+    )
+    if batch is not None:  # consideration 9
+        return fail(409, f"sample {sample_id!r} is in batch #B{batch['id']} ({batch['name']}); delete the batch first")
     active = store.one(
         "SELECT id FROM runs WHERE sample_id = ? AND state IN ('running', 'waiting', 'deriving') LIMIT 1",
         sample_id,
@@ -359,6 +367,16 @@ async def post_preprocess_sample(request: Request, sample_id: str):
     return result
 
 
+async def callable_model_error(state, model: str) -> str | None:
+    """The error of a model that the model list does not give as callable, or None."""
+    if state.client.list_error == "the model list was not read yet":
+        await state.client.models()
+    listed = {entry["name"]: entry for entry in state.client.listed}
+    if model not in listed or not listed[model]["callable"]:
+        return f"the model list has no model {model!r} that the application can call"
+    return None
+
+
 @api_router.post("/runs")
 async def post_run(request: Request):
     state = request.app.state
@@ -383,11 +401,9 @@ async def post_run(request: Request):
     if sample is None:
         return fail(404, f"no sample {sample_id}")
     summary = json.loads(sample["summary"])
-    if state.client.list_error == "the model list was not read yet":
-        await state.client.models()
-    listed = {entry["name"]: entry for entry in state.client.listed}
-    if model not in listed or not listed[model]["callable"]:
-        return fail(400, f"the model list has no model {model!r} that the application can call")
+    error = await callable_model_error(state, model)
+    if error:
+        return fail(400, error)
     try:
         chosen = input_options(summary, options)
         report = await check_run_preflight(state, payload)
@@ -424,6 +440,7 @@ async def post_run(request: Request):
         json.dumps(report.to_dict(include_stats=False)),
         actor,
     )
+    state.store.join_ring(actor or 0, model)  # a user with no queued run joins the user ring at its tail
     state.store.record_action(actor, "start_run", f"#{run_id} ({task})")
     state.queue.submit(model)
     row = state.store.one("SELECT * FROM runs WHERE id = ?", run_id)
@@ -447,7 +464,7 @@ async def post_run_check(request: Request):
 
 
 @api_router.get("/runs")
-async def list_runs(request: Request, sample: str | None = None, active: int = 0):
+async def list_runs(request: Request, sample: str | None = None, active: int = 0, standalone: int = 0):
     store: Store = request.app.state.store
     clauses: list[str] = []
     params: list[object] = []
@@ -456,13 +473,23 @@ async def list_runs(request: Request, sample: str | None = None, active: int = 0
         params.append(sample)
     if active:
         clauses.append("r.state NOT IN ('done', 'failed', 'cancelled')")
+    if standalone:
+        clauses.append("r.batch_id IS NULL")
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     rows = store.all(
         f"SELECT r.*, s.name AS sample_name FROM runs r "
         f"JOIN samples s ON s.id = r.sample_id {where} ORDER BY r.id DESC",
         *params,
     )
-    return [format_run({k: v for k, v in row.items() if k != "sample_name"}, row["sample_name"]) for row in rows]
+    # 1 runs_ahead_map() for each model with a queued run in the page
+    ahead = {model: store.runs_ahead_map(model) for model in {r["model"] for r in rows if r["state"] == "queued"}}
+    return [
+        {
+            **format_run({k: v for k, v in row.items() if k != "sample_name"}, row["sample_name"]),
+            "runs_ahead": ahead.get(row["model"], {}).get(row["id"]),
+        }
+        for row in rows
+    ]
 
 
 @api_router.get("/runs/{run_id}")
@@ -497,6 +524,8 @@ async def delete_run(request: Request, run_id: int):
     row = store.one("SELECT * FROM runs WHERE id = ?", run_id)
     if row is None:
         return fail(404, f"unknown run {run_id}")
+    if row["batch_id"] is not None:  # batch membership does not change (open question 15)
+        return fail(409, f"run {run_id} belongs to batch {row['batch_id']}; delete the batch or run it again")
     if row["state"] not in END_STATES:
         return fail(409, f"run {run_id} is {row['state']}; cancel it before deleting")
     store.run("DELETE FROM runs WHERE id = ?", run_id)
@@ -658,6 +687,10 @@ async def get_download(run_id: int, request: Request):
         return fail(404, f"no run {run_id} in the state done")
     sample = state.store.one("SELECT * FROM samples WHERE id = ?", run["sample_id"])
     assert sample is not None
+    if run["batch_id"] is not None:  # annotated() reads the batch files only of a batch in the state done
+        batch = state.store.one("SELECT state FROM batches WHERE id = ?", run["batch_id"])
+        if batch is None or batch["state"] != "done":
+            run = {**run, "batch_id": None}
     target = state.settings.data_dir / "tmp" / f"download-{secrets.token_hex(8)}.h5ad"
     try:
         await asyncio.to_thread(annotated, state.settings, run, sample, target)
@@ -769,6 +802,280 @@ async def get_table_csv(run_id: int, request: Request, step: int | None = None):
         _iter_table_csv(state.settings, run, sample, step=step),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@api_router.post("/batches/check")
+async def post_batch_check(request: Request):
+    """The checks of a batch form, before the batch: no part of X is read and no model is woken."""
+    try:
+        answer = await check_batch_preflight(request.app.state, await request.json())
+    except LookupError as error:
+        return fail(404, str(error))
+    except (ValueError, KeyError, TypeError, AttributeError, BadSample) as error:
+        return fail(400, f"bad batch: {error}")
+    answer.pop("arguments")
+    return answer
+
+
+@api_router.post("/batches")
+async def post_batch(request: Request):
+    state = request.app.state
+    if await asyncio.to_thread(used_bytes, state.settings.data_dir) >= state.settings.max_data_bytes:
+        return fail(507, f"the data directory is at its limit of {state.settings.max_data_bytes} bytes")
+    try:
+        payload = await request.json()
+        task, model = payload["task"], payload["model"]
+        error = await callable_model_error(state, model)  # the check of POST /api/runs
+        if error:
+            return fail(400, error)
+        answer = await check_batch_preflight(state, payload)
+    except LookupError as error:
+        return fail(404, str(error))
+    except (ValueError, KeyError, TypeError, AttributeError, BadSample) as error:
+        return fail(400, f"bad batch: {error}")
+    if not answer["passed"]:
+        answer.pop("arguments")
+        return JSONResponse({"error": "the batch failed its checks", "checks": answer}, status_code=400)
+    members = []
+    for item in answer["items"]:
+        arguments = {**answer["arguments"], "gene_key": "index"}  # the gene IDs are in the index of the body
+        if item["resolved_input"]["sample_key"]:
+            arguments["sample_key"] = item["resolved_input"]["sample_key"]
+        if item["clamps"]:
+            arguments["clamps"] = item["clamps"]  # the canonical clamps of this sample (open question 29)
+        members.append(
+            {
+                "sample_id": item["sample_id"],
+                "input": item["resolved_input"],
+                "arguments": arguments,
+                "sanity_report": {"passed": item["passed"], "checks": item["checks"]},
+            }
+        )
+    actor = _actor_id(request)
+    name = str(payload.get("name") or "").strip()[:120] or f"{task} · {len(members)} samples"
+    batch_id = state.store.create_batch(
+        {
+            "name": name,
+            "model": model,
+            "task": task,
+            "arguments": answer["arguments"],
+            "classifier_id": payload.get("classifier_id") if task == "classification" else None,
+            "input_policy": payload.get("input_policy") or {},
+            "created_by_user_id": actor,
+        },
+        members,
+    )
+    state.store.record_action(actor, "start_batch", f"#B{batch_id} ({task}, {len(members)} samples)")
+    state.queue.submit(model)
+    return JSONResponse(format_batch(state.store, batch_id), status_code=201)
+
+
+@api_router.get("/batches")
+async def list_batches(request: Request, active: int = 0):
+    store: Store = request.app.state.store
+    where = "WHERE state NOT IN ('done', 'failed', 'cancelled') " if active else ""
+    rows = store.all(f"SELECT id, model FROM batches {where}ORDER BY id DESC")
+    ahead = {model: store.runs_ahead_map(model) for model in {row["model"] for row in rows}}
+    return [format_batch(store, row["id"], ahead[row["model"]]) for row in rows]
+
+
+@api_router.get("/batches/{batch_id}")
+async def get_batch(request: Request, batch_id: int):
+    batch = format_batch(request.app.state.store, batch_id)
+    return fail(404, f"unknown batch {batch_id}") if batch is None else batch
+
+
+def batch_in_use(batch_id: int) -> bool:
+    return BATCH_READERS.get(batch_id, 0) > 0 or batch_id in BUSY_BATCH_CLUSTERS
+
+
+@api_router.post("/batches/{batch_id}/cancel")
+async def cancel_batch(request: Request, batch_id: int):
+    state = request.app.state
+    if state.store.one("SELECT id FROM batches WHERE id = ?", batch_id) is None:
+        return fail(404, f"unknown batch {batch_id}")
+    if not state.queue.cancel_batch(batch_id):
+        return fail(409, f"batch {batch_id} is deriving or has ended, and cannot be cancelled")
+    state.store.record_action(_actor_id(request), "cancel_batch", f"#B{batch_id}")
+    return format_batch(state.store, batch_id)
+
+
+@api_router.post("/batches/{batch_id}/retry")
+async def retry_batch(request: Request, batch_id: int):
+    state = request.app.state
+    if state.store.one("SELECT id FROM batches WHERE id = ?", batch_id) is None:
+        return fail(404, f"unknown batch {batch_id}")
+    if batch_in_use(batch_id):
+        return fail(409, f"a download or a cluster recompute of batch {batch_id} is open")
+    if await asyncio.to_thread(used_bytes, state.settings.data_dir) >= state.settings.max_data_bytes:
+        return fail(507, f"the data directory is at its limit of {state.settings.max_data_bytes} bytes")
+    try:
+        kind = state.queue.retry_batch(batch_id)
+    except LookupError as error:
+        return fail(409, str(error))
+    state.store.record_action(_actor_id(request), "retry_batch", f"#B{batch_id} ({kind})")
+    return format_batch(state.store, batch_id)
+
+
+@api_router.delete("/batches/{batch_id}")
+async def delete_batch(request: Request, batch_id: int):
+    state = request.app.state
+    batch = state.store.one("SELECT * FROM batches WHERE id = ?", batch_id)
+    if batch is None:
+        return fail(404, f"unknown batch {batch_id}")
+    active = state.store.one(
+        "SELECT id FROM runs WHERE batch_id = ? AND state NOT IN ('done', 'failed', 'cancelled') LIMIT 1", batch_id
+    )
+    if active or batch["state"] == "deriving" or batch_in_use(batch_id):
+        return fail(409, f"batch {batch_id} is active, deriving, or open in a download")
+    runs = state.store.all("SELECT id FROM runs WHERE batch_id = ?", batch_id)
+    state.store.run("DELETE FROM runs WHERE batch_id = ?", batch_id)
+    state.store.run("DELETE FROM batches WHERE id = ?", batch_id)
+    for run in runs:
+        shutil.rmtree(state.settings.data_dir / "runs" / str(run["id"]), ignore_errors=True)
+    shutil.rmtree(state.settings.data_dir / "batches" / str(batch_id), ignore_errors=True)
+    invalidate_used_bytes(state.settings.data_dir)
+    state.store.record_action(_actor_id(request), "delete_batch", f"#B{batch_id} ({batch['name']})")
+    return {"deleted": batch_id}
+
+
+def done_batch(store: Store, batch_id: int, task: str | None = None) -> tuple[dict | None, JSONResponse | None]:
+    batch = store.one("SELECT * FROM batches WHERE id = ?", batch_id)
+    if batch is None or (task is not None and batch["task"] != task):
+        return None, fail(404, f"no batch {batch_id}" + (f" of the task {task}" if task else ""))
+    if batch["state"] != "done":
+        return None, fail(409, f"batch {batch_id} is {batch['state']}; its cohort files are read in the state done")
+    return batch, None
+
+
+@api_router.get("/batches/{batch_id}/view")
+async def get_batch_view(request: Request, batch_id: int):
+    batch, error = done_batch(request.app.state.store, batch_id)
+    if error:
+        return error
+    path = request.app.state.settings.data_dir / "batches" / str(batch_id) / "view.json"
+    return Response(content=await asyncio.to_thread(path.read_bytes), media_type="application/json")
+
+
+@api_router.get("/batches/{batch_id}/columns/{name:path}")
+async def get_batch_column(request: Request, batch_id: int, name: str):
+    state = request.app.state
+    batch, error = done_batch(state.store, batch_id)
+    if error:
+        return error
+    members = batch_members(state.store, batch_id)
+    try:
+        data = await asyncio.to_thread(batch_column, state.settings, batch_id, members, name)
+    except (KeyError, ValueError):
+        return fail(404, f"unknown column {name!r}")
+    return Response(content=data, media_type="application/octet-stream")
+
+
+@api_router.post("/batches/{batch_id}/clusters")
+async def post_batch_clusters(request: Request, batch_id: int):
+    state = request.app.state
+    try:
+        resolution = float((await request.json())["resolution"])
+    except (ValueError, KeyError, TypeError):
+        return fail(400, 'the body is {"resolution": <number>}')
+    batch, error = done_batch(state.store, batch_id, "embedding")
+    if error:
+        return error
+    if not 0.1 <= resolution <= 5:
+        return fail(400, "the resolution is a number from 0.1 to 5")
+    if batch_id in BUSY_BATCH_CLUSTERS:
+        return fail(409, "the clusters of this batch are computed now")
+    BUSY_BATCH_CLUSTERS.add(batch_id)
+    try:
+        folder = state.settings.data_dir / "batches" / str(batch_id)
+        return await asyncio.to_thread(batch_clusters_again, folder, resolution)
+    except RunFailed as error:
+        return fail(400, str(error))
+    finally:
+        BUSY_BATCH_CLUSTERS.discard(batch_id)
+
+
+@api_router.get("/batches/{batch_id}/compare")
+async def get_batch_compare(request: Request, batch_id: int, obs: str):
+    state = request.app.state
+    batch, error = done_batch(state.store, batch_id, "classification")
+    if error:
+        return error
+    members = batch_members(state.store, batch_id)
+    try:
+        return await asyncio.to_thread(compare_batch_classification_obs, state.settings, batch_id, members, obs)
+    except KeyError:
+        return fail(404, f"unknown obs column {obs!r}")
+
+
+def counted_stream(batch_id: int, iterator) -> AsyncIterator[bytes | str]:
+    """The route counts the reader before it returns. This generator gives the count back when the stream ends."""
+    BATCH_READERS[batch_id] = BATCH_READERS.get(batch_id, 0) + 1
+
+    async def stream():
+        try:
+            async for chunk in iterate_in_threadpool(iterator):
+                yield chunk
+        finally:
+            BATCH_READERS[batch_id] -= 1
+            if not BATCH_READERS[batch_id]:
+                del BATCH_READERS[batch_id]
+
+    return stream()
+
+
+def batch_view(settings: Settings, batch_id: int) -> dict:
+    return json.loads((settings.data_dir / "batches" / str(batch_id) / "view.json").read_text())
+
+
+@api_router.get("/batches/{batch_id}/summary.csv")
+async def get_batch_summary_csv(request: Request, batch_id: int):
+    state = request.app.state
+    batch, error = done_batch(state.store, batch_id)
+    if error:
+        return error
+    view = batch_view(state.settings, batch_id)
+    name = download_name(batch["name"], batch["task"], batch_id, "summary.csv")
+    return StreamingResponse(
+        counted_stream(batch_id, iter_batch_summary_csv(view)),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{name}"'},
+    )
+
+
+@api_router.get("/batches/{batch_id}/table.csv")
+async def get_batch_table_csv(request: Request, batch_id: int, step: int | None = None):
+    state = request.app.state
+    batch, error = done_batch(state.store, batch_id)
+    if error:
+        return error
+    view = batch_view(state.settings, batch_id)
+    if step is not None and (batch["task"] != "simulation" or not 1 <= step <= int(view["num_steps"])):
+        return fail(400, f"step must be from 1 to {view.get('num_steps', 1)} for a simulation batch")
+    members = batch_members(state.store, batch_id)
+    name = download_name(batch["name"], batch["task"], batch_id, "csv")
+    return StreamingResponse(
+        counted_stream(batch_id, iter_batch_table_csv(state.settings, batch, members, view, step=step)),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{name}"'},
+    )
+
+
+@api_router.get("/batches/{batch_id}/archive.tar")
+async def get_batch_archive(request: Request, batch_id: int, kind: str = "output"):
+    state = request.app.state
+    if kind not in ("output", "annotated"):
+        return fail(400, "kind is output or annotated")
+    batch, error = done_batch(state.store, batch_id)
+    if error:
+        return error
+    members = batch_members(state.store, batch_id)
+    name = download_name(batch["name"], batch["task"], batch_id, "tar")
+    return StreamingResponse(
+        counted_stream(batch_id, iter_batch_tar(state.settings, batch, members, kind)),
+        media_type="application/x-tar",
+        headers={"Content-Disposition": f'attachment; filename="{name}"'},
     )
 
 
@@ -1002,11 +1309,14 @@ def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
         data = settings.data_dir
-        for name in ("samples", "runs", "tmp"):
+        for name in ("samples", "runs", "tmp", "batches"):
             (data / name).mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(data, 0o700)
         for item in (data / "tmp").iterdir():  # uploads and downloads that a stopped process left
             shutil.rmtree(item) if item.is_dir() else item.unlink()
+        for item in (data / "batches").iterdir():  # a stage or an old copy of derive_batch() that a stop left
+            if ".stage-" in item.name or ".old-" in item.name:
+                shutil.rmtree(item, ignore_errors=True)
         app.state.settings = settings
         app.state.store = Store(data / "web.db")
         app.state.matrix_lock = asyncio.Lock()  # Preprocess & QC, its dry run, and the storing of an upload
@@ -1015,7 +1325,9 @@ def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = 
         app.state.http = httpx.AsyncClient(transport=transport, follow_redirects=False)
         app.state.client = EndpointClient(settings, app.state.http)
         app.state.queue = RunQueue(settings, app.state.store, app.state.client)
-        app.state.training = TrainingManager(settings, app.state.store, app.state.client)
+        app.state.training = TrainingManager(
+            settings, app.state.store, app.state.client, derive_gate=app.state.queue.derive_gate
+        )
         await app.state.queue.recover()
         await app.state.training.recover_on_startup()
         refresh = asyncio.create_task(app.state.client.refresh_forever())

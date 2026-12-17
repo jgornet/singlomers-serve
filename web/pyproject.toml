@@ -12,6 +12,9 @@ dependencies = [
     "igraph>=0.11",
     "numpy>=2.1",
     "pandas>=2.2",
+    # The approximate nearest landmark of each cell of a large embedding batch (designs/batch-inference.org, C109).
+    # umap-learn depends on it too; the direct dependency keeps it when umap-learn changes.
+    "pynndescent>=0.5",
     "scanpy>=1.13,<1.14",
     "scikit-learn>=1.6",
     "scipy>=1.14",

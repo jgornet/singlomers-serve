@@ -33,8 +33,8 @@ def free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def write_fixture_h5ad(path: Path) -> None:
-    rng = np.random.default_rng(11)
+def write_fixture_h5ad(path: Path, seed: int = 11) -> None:
+    rng = np.random.default_rng(seed)
     cells, genes = 48, 8
     linear = rng.uniform(0.2, 4.0, size=(cells, genes))
     x = np.log1p(linear / linear.sum(axis=1, keepdims=True) * 1e4).astype(np.float32)  # CP10K log1p
@@ -63,6 +63,9 @@ def main() -> None:
     tmp = Path(tempfile.mkdtemp(prefix="singlomers-e2e-"))
     fixture_out = Path(os.environ.get("E2E_FIXTURE", str(tmp / "sample.h5ad")))
     write_fixture_h5ad(fixture_out)
+    # 3 slides of 1 cohort for T21. Each seed gives other values, so each file is 1 sample.
+    for index in (1, 2, 3):
+        write_fixture_h5ad(fixture_out.with_name(f"singlomers-e2e-cohort-{index}.h5ad"), seed=20 + index)
 
     os.environ.setdefault("NUMBA_CACHE_DIR", str(tmp / "numba-cache"))
 

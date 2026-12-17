@@ -181,6 +181,7 @@ export interface TrainingRequest {
     preempt_mode: 'criu' | 'graceful_sigterm'
     max_gpu_seconds: number
     embedding_run_id?: number | null
+    embedding_batch_id?: number | null
     label_key?: string | null
     classifier_algo?: 'logreg' | 'sgd'
   }
@@ -296,6 +297,91 @@ export interface Run {
   created_at: string
   finished_at: string | null
   sanity_report?: { passed: boolean; checks: SampleCheck[] | null } | null
+  batch_id: number | null
+  batch_order: number | null
+  runs_ahead: number | null
+}
+
+export type BatchState = 'queued' | 'running' | 'deriving' | 'done' | 'failed' | 'cancelled'
+
+// The input keys of a batch. The string 'auto' asks for the auto key of each sample.
+export interface InputPolicy {
+  coordinates_key: string
+  gene_key: string
+  sample_key: string | null
+}
+
+// The body of POST /api/batches/check.
+export interface BatchCheckRequest {
+  sample_ids: string[]
+  model: string
+  task: RunTask
+  classifier_id?: string | null
+  arguments: Record<string, unknown>
+  input_policy: InputPolicy
+}
+
+// The body of POST /api/batches.
+export interface BatchRequest extends BatchCheckRequest {
+  name?: string
+}
+
+export interface BatchCheckItem {
+  sample_id: string
+  sample_name: string
+  cells: number
+  genes: number
+  resolved_input: RunInput | null
+  form: 'body' | 'uri' | null
+  estimated_bytes: number | null
+  estimated_output_bytes: number | null
+  clamps: string | null
+  action: 'run_qc' | null
+  passed: boolean
+  checks: SampleCheck[]
+}
+
+export interface BatchCheckResponse {
+  passed: boolean
+  totals: {
+    samples: number
+    cells: number
+    estimated_request_bytes: number
+    estimated_output_bytes: number
+    used_bytes: number
+    max_data_bytes: number
+    body_runs: number
+    uri_runs: number
+    blocked_samples: number
+    warning_samples: number
+    checks: SampleCheck[]
+  }
+  items: BatchCheckItem[]
+}
+
+// A hydrated batch of GET /api/batches/{id}: its counts, its member runs in batch order, and runs_ahead.
+export interface Batch {
+  id: number
+  name: string
+  model: string
+  task: RunTask
+  classifier_id: string | null
+  arguments: Record<string, string>
+  input_policy: InputPolicy
+  state: BatchState
+  total_runs: number
+  turn: number
+  error: string | null
+  derive_seconds: number | null
+  created_by_user_id: number | null
+  created_at: string
+  finished_at: string | null
+  runs: Run[]
+  done_runs: number
+  failed_runs: number
+  cancelled_runs: number
+  active_runs: number
+  runs_ahead: number | null
 }
 
 export interface ViewColumn {
@@ -368,6 +454,108 @@ export interface RunView {
   }
 }
 
+// 1 slide of a batch view: its run, its cells in batch order from `offset`, and its tile [row, col].
+export interface BatchSample {
+  run_id: number
+  sample_id: string
+  sample_name: string
+  cells: number
+  offset: number
+  tile: [number, number]
+}
+
+export interface BatchViewGene extends ViewGene {
+  samples_present: number
+}
+
+// The keys of GET /api/batches/{id}/view that each task has.
+export interface BatchViewBase {
+  task: RunTask
+  cells: number
+  num_samples: number
+  samples: BatchSample[]
+  tile_pitch: number
+  layouts?: string[]
+  genes: BatchViewGene[]
+  columns: ViewColumn[]
+}
+
+export interface BatchEmbeddingView extends BatchViewBase {
+  layouts: string[]
+  clusters: { method: string; flavor: string; resolution: number; count: number }
+  cluster_by_sample: number[][] // K clusters x M samples
+  mixing_entropy: number[] // K values in [0, 1]
+  subsampled_from?: number
+  landmarks?: number
+}
+
+export interface BatchShareRow {
+  run_id: number
+  sample_id: string
+  sample_name: string
+  cells: number
+  offset: number
+  counts: number[]
+  shares: number[]
+  mean_confidence: number
+  low_margin_cells: number
+}
+
+export interface BatchClassificationView extends BatchViewBase {
+  layouts: string[]
+  classification: { labels: string[]; per_sample: BatchShareRow[] }
+  obs_candidates: { name: string; samples_with_column: number }[]
+}
+
+export interface BatchSimulationSample {
+  run_id: number
+  sample_id: string
+  sample_name: string
+  cells: number
+  scored_cells: number
+  model_gene_r: number | null
+  baseline_gene_r: number | null
+  gain_gene_r: number | null
+  model_cell_r: number | null
+  baseline_cell_r: number | null
+  clamps: SimulationClamp[]
+}
+
+// 1 gene of the leaderboard. A gene of 1 slide has no IQR, so each score can be null. view.json keys the
+// per-sample values by run ID; leaderboardFromCsv() gives them as a list in the order of the run IDs.
+export interface BatchGeneRow {
+  id: string
+  symbol: string | null
+  samples_present: number
+  median_model_r: number | null
+  iqr_model_r: number | null
+  median_baseline_r: number | null
+  median_gain: number | null
+  per_sample_model_r: (number | null)[] | Record<string, number | null>
+  per_sample_baseline_r: (number | null)[] | Record<string, number | null>
+}
+
+export interface BatchSimulationView extends BatchViewBase {
+  num_steps: number
+  per_sample: BatchSimulationSample[]
+  clamps: { run_id: number; clamps: SimulationClamp[] }[]
+  summary: {
+    median_model_gene_r: number | null
+    median_baseline_gene_r: number | null
+    median_gain_gene_r: number | null
+    median_model_cell_r: number | null
+    total_scored_cells: number
+  }
+  gene_leaderboard: BatchGeneRow[]
+}
+
+// The pooled and per-sample comparison of GET /api/batches/{id}/compare.
+export interface BatchCompare extends ClassificationCompare {
+  per_sample: { run_id: number; sample_id: string; sample_name: string; cells: number; accuracy: number; macro_f1: number }[]
+  evaluated_samples: number
+  skipped_samples: string[]
+}
+
 export type AuthProvider = 'google' | 'github'
 
 export interface AuthUser {
@@ -404,6 +592,7 @@ export interface AdminUser {
   last_seen_at: string
   samples_count: number
   runs_count: number
+  batches_count: number
   training_jobs_count: number
   active_sessions: number
   last_action: string | null

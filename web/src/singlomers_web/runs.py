@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import collections
+import contextlib
 import dataclasses
 import json
 import logging
@@ -19,8 +21,8 @@ from singlomers_web.derive import derive as default_derive
 from singlomers_web.objects import ObjectStore
 from singlomers_web.samples import BadSample, request_body, stats_for_chosen_keys
 from singlomers_web.settings import BODY_LIMIT, Settings
-from singlomers_web.store import Store
-from singlomers_web.vocab import resolve_model_vocabulary
+from singlomers_web.store import END_STATES, Store
+from singlomers_web.vocab import resolve_model_hidden_size, resolve_model_vocabulary
 
 ARGUMENTS: dict[str, type] = {
     "radius": float,
@@ -36,7 +38,8 @@ TASK_ARGUMENTS: dict[str, dict[str, type]] = {
     "classification": {},
 }
 
-DeriveFn = Callable[[Settings, Store, int, Path], None]
+DeriveFn = Callable[[Settings, Store, int], None]
+DeriveBatchFn = Callable[[Settings, Store, int], None]
 
 
 def validate_arguments(task: str, given: dict) -> dict[str, str]:
@@ -75,18 +78,22 @@ def validate_arguments(task: str, given: dict) -> dict[str, str]:
 
 
 def input_options(summary: dict, options: dict) -> dict:
-    """Validate coordinates_key, gene_key and sample_key against the sample summary.
+    """Validate coordinates_key, gene_key and sample_key against the sample summary. "auto" resolves per sample.
 
-    A new run has `normalize: False`: Preprocess & QC replaces the per-run toggle (open question 12). A run that was
-    queued before keeps its flag, and `write_body()` still reads it.
+    A new run has `normalize: False`: Preprocess & QC replaces the per-run toggle. A run that was queued before keeps
+    its flag, and the derive step still reads it.
     """
     coords = summary.get("coordinates") or []
-    coordinates_key = options.get("coordinates_key") or (coords[0] if coords else None)
+    coordinates_key = options.get("coordinates_key") or "auto"
+    if coordinates_key == "auto":  # a stored sample from before C1 can still list "X_umap" first
+        coordinates_key = "spatial" if "spatial" in coords else (coords[0] if coords else None)
     if coordinates_key not in coords:
         raise ValueError(f"unknown coordinates_key {coordinates_key!r}; valid: {coords}")
 
     var_names = [entry["name"] for entry in summary.get("var") or []]
-    gene_key = options.get("gene_key") or summary.get("gene_key") or "index"
+    gene_key = options.get("gene_key") or "auto"
+    if gene_key == "auto":
+        gene_key = summary.get("gene_key") or "index"
     if gene_key not in var_names:
         raise ValueError(f"unknown gene_key {gene_key!r}; valid: {var_names}")
 
@@ -96,12 +103,53 @@ def input_options(summary: dict, options: dict) -> dict:
         if sample_key not in obs_names:
             raise ValueError(f"unknown sample_key {sample_key!r}")
 
-    return {
-        "coordinates_key": coordinates_key,
-        "gene_key": gene_key,
-        "sample_key": sample_key,
-        "normalize": False,
-    }
+    return {"coordinates_key": coordinates_key, "gene_key": gene_key, "sample_key": sample_key, "normalize": False}
+
+
+async def classifier_checks(state, payload: dict, width: int | None) -> list[SanityCheckItem]:
+    """The checks of the classifier of a classification run against the width of the model."""
+    if payload["task"] != "classification" or not payload.get("classifier_id"):
+        return []
+    clf = state.store.get_classifier(payload["classifier_id"])
+    if clf is None:
+        return [
+            SanityCheckItem(
+                code="classifier_missing",
+                level="error",
+                scope="inference",
+                message=f"no classifier {payload['classifier_id']}",
+            )
+        ]
+    if width is None:
+        return [
+            SanityCheckItem(
+                code="classifier_dim_unverified",
+                level="info",
+                scope="inference",
+                message=f"the width of {payload.get('model')} is not known before its first "
+                f"embedding run; the classifier takes {clf['hidden_size']} values",
+            )
+        ]
+    if int(clf["hidden_size"]) != width:
+        return [
+            SanityCheckItem(
+                code="classifier_dim_mismatch",
+                level="error",
+                scope="inference",
+                message=f"the classifier takes {clf['hidden_size']} values, and {payload.get('model')} gives {width}",
+                metric={"model_hidden_size": width, "classifier_hidden_size": clf["hidden_size"]},
+            )
+        ]
+    if clf.get("base_model") and clf["base_model"] != payload.get("model"):
+        return [
+            SanityCheckItem(
+                code="classifier_model_mismatch",
+                level="warning",
+                scope="inference",
+                message=f"the classifier was fit on {clf['base_model']}",
+            )
+        ]
+    return []
 
 
 async def check_run_preflight(state, payload: dict) -> SanityReport:
@@ -123,6 +171,13 @@ async def check_run_preflight(state, payload: dict) -> SanityReport:
         radius=None if arguments.get("knn") or arguments.get("knn_radius") else float(arguments.get("radius", 20.0)),
         strict_scale=True,  # the web blocks a run on a scale that is not CP10K log1p (open question 29)
     )
+    # `_width` is a key that only check_sample_for_batch() sets, so a batch resolves the width 1 time.
+    width = payload["_width"] if "_width" in payload else await resolve_model_hidden_size(state.training, model)
+    checks = list(report.checks)
+    if payload["task"] in ("embedding", "classification"):  # the derive step needs each cell (consideration 5)
+        checks = [dataclasses.replace(c, level="error") if c.code == "sample_min_cells" else c for c in checks]
+    checks += await classifier_checks(state, payload, width)
+    report = dataclasses.replace(report, passed=all(c.level != "error" for c in checks), checks=checks)
     if payload["task"] == "simulation" and "clamps" in arguments:
         sample_file = state.settings.data_dir / "samples" / sample["id"] / "sample.h5ad"
         try:
@@ -158,6 +213,50 @@ def write_body(settings: Settings, store: Store, run: dict, out: Path) -> int:
         raise RunFailed(None, str(error)) from error
 
 
+class DeriveGate:
+    """1 permit for the CPU derivations of the process. A waiter of class "run" goes before a waiter of class "bulk".
+
+    The gate does not stop the holder. Inside 1 class the waiters go in the order of arrival.
+    """
+
+    KINDS = ("run", "bulk")
+
+    def __init__(self) -> None:
+        self.busy = False
+        self.waiters: dict[str, collections.deque[asyncio.Future]] = {kind: collections.deque() for kind in self.KINDS}
+
+    @contextlib.asynccontextmanager
+    async def slot(self, kind: str):
+        if kind not in self.waiters:
+            raise ValueError(f"unknown kind {kind!r}")
+        if self.busy:
+            future = asyncio.get_running_loop().create_future()
+            self.waiters[kind].append(future)
+            try:
+                await future
+            except asyncio.CancelledError:
+                if future.done() and not future.cancelled():
+                    self._release()  # the permit came to this waiter as it was cancelled: give it to the next
+                else:
+                    self.waiters[kind].remove(future)
+                raise
+        else:
+            self.busy = True
+        try:
+            yield
+        finally:
+            self._release()
+
+    def _release(self) -> None:
+        for kind in self.KINDS:
+            while self.waiters[kind]:
+                future = self.waiters[kind].popleft()
+                if not future.done():
+                    future.set_result(None)  # busy stays True: the permit goes to this waiter
+                    return
+        self.busy = False
+
+
 class RunQueue:
     """Per-model worker queue with atomic claiming, cancel, URI cleanup, and startup recovery."""
 
@@ -168,15 +267,20 @@ class RunQueue:
         client: EndpointClient,
         objects: ObjectStore | None = None,
         derive_fn: DeriveFn | None = None,
+        derive_batch_fn: DeriveBatchFn | None = None,
     ):
         self.settings = settings
         self.store = store
         self.client = client
         self.objects = objects if objects is not None else (ObjectStore(settings) if settings.s3_bucket else None)
         self.derive_fn = default_derive if derive_fn is None else derive_fn
+        self.derive_batch_fn = derive_batch_fn
         self.wake: dict[str, asyncio.Event] = {}
         self.workers: dict[str, asyncio.Task] = {}
-        self.current: dict[int, asyncio.Task] = {}  # the task of each run that is not in an end state
+        self.current: dict[int, asyncio.Task] = {}  # the GPU task of each run that is queued, running or waiting
+        self.derive_gate = DeriveGate()
+        self.derive_tasks: dict[int, asyncio.Task] = {}  # the derive step of each run in state deriving
+        self.batch_tasks: dict[int, asyncio.Task] = {}  # derive_batch() of each batch in state deriving
         self.stopping = False
 
     def form(self, size: int, *, task: str = "", classifier_id: str | None = None) -> str:
@@ -271,12 +375,7 @@ class RunQueue:
         rid = run["id"]
         folder = self.settings.data_dir / "runs" / str(rid)
         body = folder / "request.h5ad"
-        out_name = (
-            "output.npy"
-            if run["task"] == "embedding"
-            else ("output.npz" if run["task"] == "classification" else "output.h5ad")
-        )
-        out = folder / out_name
+        out = folder / {"embedding": "output.npy", "classification": "output.npz"}.get(run["task"], "output.h5ad")
         waited = 0.0
 
         async def on_wait(seconds: float) -> None:
@@ -296,7 +395,11 @@ class RunQueue:
             form = self.form(size, task=run["task"], classifier_id=run.get("classifier_id"))
             self.store.set_run(rid, form=form, request_bytes=size)
             sent = time.monotonic()
-            result = await self.send(run, form, body, out, deadline, on_wait)
+            try:
+                result = await self.send(run, form, body, out, deadline, on_wait)
+            finally:
+                if not self.stopping and self.derive_fn is not None:
+                    body.unlink(missing_ok=True)  # derive() reads sample.h5ad (open question 30)
             self.store.set_run(
                 rid,
                 state="deriving",
@@ -305,26 +408,106 @@ class RunQueue:
                 output_bytes=result.output_bytes,
                 request_seconds=max(0.0, time.monotonic() - sent - waited),
             )
-            if self.derive_fn is not None:
-                started = time.monotonic()
-                await asyncio.to_thread(self.derive_fn, self.settings, self.store, rid, body)
-                self.store.set_run(rid, state="done", derive_seconds=time.monotonic() - started)
         except RunFailed as error:
             extra = {"sanity_report": json.dumps({"passed": False, "checks": error.checks})} if error.checks else {}
-            self.store.set_run(rid, state="failed", status=error.status, error=str(error)[:500], **extra)
+            self._end_run(rid, "failed", status=error.status, error=str(error)[:500], **extra)
+            return
         except asyncio.CancelledError:
             if not self.stopping:  # a stop of the backend leaves the state for recover()
-                self.store.set_run(rid, state="cancelled")
+                self._end_run(rid, "cancelled")
             raise
         except Exception as error:  # a fault of this package: the run must not stay active
             logging.getLogger(__name__).exception("run %s failed", rid)
-            self.store.set_run(rid, state="failed", error=f"{type(error).__name__}: {error}"[:500])
+            self._end_run(rid, "failed", error=f"{type(error).__name__}: {error}"[:500])
+            return
+        if self.derive_fn is not None:  # the worker claims the next run now (open question 4)
+            self.derive_tasks[rid] = asyncio.create_task(self._derive(run))
+
+    async def _derive(self, run: dict) -> None:
+        """The derive step of a run whose output is on the disk, as a "run" waiter of the gate."""
+        assert self.derive_fn is not None
+        rid = run["id"]
+        body = self.settings.data_dir / "runs" / str(rid) / "request.h5ad"
+        try:
+            async with self.derive_gate.slot("run"):
+                if json.loads(run["input"]).get("normalize") and not body.exists():
+                    # A run of before open question 30 derives from its normalized body: write it again.
+                    await asyncio.to_thread(write_body, self.settings, self.store, run, body)
+                started = time.monotonic()
+                await asyncio.to_thread(self.derive_fn, self.settings, self.store, rid)
+                seconds = time.monotonic() - started
+            self._end_run(rid, "done", derive_seconds=seconds)
+        except asyncio.CancelledError:
+            raise  # only stop() cancels it: recover() derives the run again
+        except RunFailed as error:
+            self._end_run(rid, "failed", status=error.status, error=str(error)[:500])
+        except Exception as error:
+            logging.getLogger(__name__).exception("derive of run %s failed", rid)
+            self._end_run(rid, "failed", error=f"{type(error).__name__}: {error}"[:500])
         finally:
-            if not self.stopping and self.derive_fn is not None:
+            self.derive_tasks.pop(rid, None)
+            if not self.stopping:
                 body.unlink(missing_ok=True)
 
+    def _end_run(self, run_id: int, state: str, **fields) -> None:
+        """The 1 writer of an end state of a run (open question 31). It moves the batch of the run on."""
+        self.store.set_run(run_id, state=state, **fields)
+        self._run_ended(run_id)
+
+    def _run_ended(self, run_id: int) -> None:
+        row = self.store.one("SELECT batch_id FROM runs WHERE id = ?", run_id)
+        if row is not None and row["batch_id"] is not None:
+            self._on_member_ended(int(row["batch_id"]))
+
+    def _on_member_ended(self, batch_id: int) -> None:
+        """Move a batch whose member runs are all in an end state to cancelled, failed, or deriving."""
+        counts = self.store.one(
+            "SELECT COUNT(*) AS total, SUM(state = 'done') AS done, SUM(state = 'failed') AS failed, "
+            "SUM(state NOT IN ('done', 'failed', 'cancelled')) AS active FROM runs WHERE batch_id = ?",
+            batch_id,
+        )
+        if counts is None or not counts["total"] or counts["active"]:
+            return  # a sibling is still active: the batch stays running
+        if not counts["done"]:
+            first = self.store.one(
+                "SELECT batch_order, error FROM runs WHERE batch_id = ? AND state = 'failed' "
+                "ORDER BY batch_order LIMIT 1",
+                batch_id,
+            )
+            state = "failed" if counts["failed"] else "cancelled"
+            error = f"member {first['batch_order']}: {first['error']}"[:500] if first else None
+            self.store.end_batch(batch_id, state, error)  # WHERE state IN ('queued', 'running')
+            return
+        if self.store.cas_batch(batch_id, "running", "deriving"):  # 1 statement: 1 caller wins
+            self._schedule_batch_derive(batch_id)
+
+    def _schedule_batch_derive(self, batch_id: int) -> None:
+        """Start derive_batch() of a batch in state deriving. 1 task for each batch."""
+        if batch_id in self.batch_tasks:
+            return
+
+        async def go() -> None:
+            try:
+                async with self.derive_gate.slot("bulk"):
+                    started = time.monotonic()
+                    fn = self.derive_batch_fn or _default_derive_batch
+                    await asyncio.to_thread(fn, self.settings, self.store, batch_id)
+                    seconds = time.monotonic() - started
+                self.store.set_batch(batch_id, state="done", error=None, derive_seconds=seconds)
+            except asyncio.CancelledError:
+                raise  # stop(): the batch stays deriving, and recover() starts it again
+            except RunFailed as error:
+                self.store.set_batch(batch_id, state="failed", error=str(error)[:500])
+            except Exception as error:
+                logging.getLogger(__name__).exception("derive of batch %s failed", batch_id)
+                self.store.set_batch(batch_id, state="failed", error=f"{type(error).__name__}: {error}"[:500])
+            finally:
+                self.batch_tasks.pop(batch_id, None)
+
+        self.batch_tasks[batch_id] = asyncio.create_task(go())
+
     async def recover(self) -> None:
-        """Read the runs that a stopped backend left active. Called 1 time, before the first request."""
+        """Read the runs and batches that a stopped backend left active. Called 1 time, before the first request."""
         active = self.store.all("SELECT * FROM runs WHERE state NOT IN ('done', 'failed', 'cancelled') ORDER BY id")
         for run in active:
             if run["object_prefix"] and self.objects is not None:
@@ -332,34 +515,19 @@ class RunQueue:
                 self.store.set_run(run["id"], object_prefix=None)
             if run["state"] == "deriving":
                 if self.derive_fn is not None:
-                    self.current[run["id"]] = asyncio.create_task(self.derive_again(run))
+                    self.derive_tasks[run["id"]] = asyncio.create_task(self._derive(run))
                 continue
             if run["state"] in ("running", "waiting"):
                 if run["attempts"] >= 2:
-                    self.store.set_run(run["id"], state="failed", error="the backend stopped 2 times during this run")
+                    self._end_run(run["id"], "failed", error="the backend stopped 2 times during this run")
                     continue
                 self.store.set_run(run["id"], state="queued")
             self.submit(run["model"])
-
-    async def derive_again(self, run: dict) -> None:
-        """The derive step of a run whose output is on the disk. The body is written again when it is gone."""
-        assert self.derive_fn is not None
-        rid = run["id"]
-        body = self.settings.data_dir / "runs" / str(rid) / "request.h5ad"
-        try:
-            if not body.exists():
-                await asyncio.to_thread(write_body, self.settings, self.store, run, body)
-            started = time.monotonic()
-            await asyncio.to_thread(self.derive_fn, self.settings, self.store, rid, body)
-            self.store.set_run(rid, state="done", derive_seconds=time.monotonic() - started)
-        except asyncio.CancelledError:
-            raise
-        except Exception as error:
-            self.store.set_run(rid, state="failed", error=f"{type(error).__name__}: {error}"[:500])
-        finally:
-            self.current.pop(rid, None)
-            if not self.stopping:
-                body.unlink(missing_ok=True)
+        for batch in self.store.all("SELECT id, state FROM batches WHERE state IN ('queued', 'running', 'deriving')"):
+            if batch["state"] == "deriving":
+                self._schedule_batch_derive(batch["id"])  # no second task: it checks batch_tasks
+            else:
+                self._on_member_ended(batch["id"])
 
     def cancel(self, run_id: int) -> bool:
         """Cancel a run that is queued, running or waiting. False for each other state."""
@@ -367,15 +535,61 @@ class RunQueue:
         if run is None or run["state"] not in ("queued", "running", "waiting"):
             return False
         if self.store.cancel_queued(run_id):  # 1 statement: UPDATE ... WHERE id = ? AND state = 'queued'
+            self._run_ended(run_id)  # the 3rd end path of consideration 22
             return True
         task = self.current.get(run_id)
         if task is not None:
-            task.cancel()  # run_one writes `cancelled` and closes the connection
+            task.cancel()  # run_one writes `cancelled` through _end_run()
         return task is not None
+
+    def cancel_batch(self, batch_id: int) -> bool:
+        """Cancel the active member runs. False for a batch in deriving or in an end state (open question 31)."""
+        batch = self.store.one("SELECT state FROM batches WHERE id = ?", batch_id)
+        if batch is None or batch["state"] not in ("queued", "running"):
+            return False
+        # No await in this loop: the worker cannot claim a member run between 2 cancels.
+        for run in self.store.all(
+            "SELECT id FROM runs WHERE batch_id = ? AND state IN ('queued', 'running', 'waiting') ORDER BY batch_order",
+            batch_id,
+        ):
+            self.cancel(run["id"])
+        return True
+
+    def retry_batch(self, batch_id: int) -> str:
+        """Start a retry: "gpu" re-queues failed and cancelled runs, "cpu" derives the batch again. LookupError."""
+        batch = self.store.one("SELECT * FROM batches WHERE id = ?", batch_id)
+        if batch is None:
+            raise LookupError(f"no batch {batch_id}")
+        counts = self.store.one(
+            "SELECT SUM(state = 'done') AS done, SUM(state IN ('failed', 'cancelled')) AS again "
+            "FROM runs WHERE batch_id = ?",
+            batch_id,
+        )
+        if batch["state"] in END_STATES and counts["again"]:
+            self.store.retry_members(batch_id)  # 1 transaction, with a new turn key for the batch
+            self.submit(batch["model"])
+            return "gpu"
+        if batch["state"] == "failed" and counts["done"] and not counts["again"]:
+            if self.store.cas_batch(batch_id, "failed", "deriving"):
+                self.store.set_batch(batch_id, error=None, finished_at=None)
+                self._schedule_batch_derive(batch_id)
+                return "cpu"
+        raise LookupError(f"batch {batch_id} is {batch['state']} and has nothing to retry")
 
     async def stop(self) -> None:
         self.stopping = True
-        tasks = [*self.workers.values(), *self.current.values()]
+        tasks = [
+            *self.workers.values(),
+            *self.current.values(),
+            *self.derive_tasks.values(),
+            *self.batch_tasks.values(),
+        ]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _default_derive_batch(settings: Settings, store: Store, batch_id: int) -> None:
+    from singlomers_web.batch_derive import derive_batch  # step 3; a late import keeps step 2 importable
+
+    derive_batch(settings, store, batch_id)

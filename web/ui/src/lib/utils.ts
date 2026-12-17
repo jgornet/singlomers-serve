@@ -1,5 +1,6 @@
 import { clsx, type ClassValue } from 'clsx'
 import { twMerge } from 'tailwind-merge'
+import type { AdminUser } from './types'
 
 export function cn(...inputs: ClassValue[]): string {
   return twMerge(clsx(inputs))
@@ -50,4 +51,11 @@ export function statePillClass(state: string | null | undefined): string {
     default:
       return 'bg-muted text-muted-foreground'
   }
+}
+
+// The activity of 1 user in the Users table (open question 26).
+export function activityLine(
+  user: Pick<AdminUser, 'samples_count' | 'runs_count' | 'batches_count' | 'training_jobs_count'>,
+): string {
+  return `${user.samples_count} samples · ${user.runs_count} runs · ${user.batches_count} batches · ${user.training_jobs_count} jobs`
 }

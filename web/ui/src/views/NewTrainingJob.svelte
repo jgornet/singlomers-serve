@@ -1,11 +1,15 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
   import { getJson, send } from '../lib/api'
   import { levelClass } from '../lib/checks'
-  import { runState } from '../lib/runs.svelte'
+  import { batchState, runState } from '../lib/runs.svelte'
   import {
+    classifierFitSources,
     defaultBudgetSeconds,
     is1BBaseModel,
     refreshTraining,
+    showsSampleChecklist,
+    sourceId,
     startTrainingJob,
     trainingState,
   } from '../lib/training.svelte'
@@ -14,11 +18,12 @@
   interface Props {
     config: AppConfig | null
     models: ModelInfo[]
+    initialEmbeddingBatchId?: number | null // Fit classifier on batch of BatchEmbedding.svelte
     onStarted: (job: TrainingJob) => void
     onCancel: () => void
   }
 
-  let { config, models, onStarted, onCancel }: Props = $props()
+  let { config, models, initialEmbeddingBatchId = null, onStarted, onCancel }: Props = $props()
 
   let samples = $state<Sample[]>([])
   let name = $state('')
@@ -26,7 +31,8 @@
   let baseModel = $state('')
   let datasetId = $state('')
   let selectedSamples = $state<string[]>([])
-  let embeddingRunId = $state<number | null>(null)
+  // The source of a classifier fit: '' (compute embeddings on GPU), 'run:<id>' or 'batch:<id>'.
+  let fitSource = $state('')
   let labelKey = $state('')
   let classifierAlgo = $state<'logreg' | 'sgd'>('logreg')
   let promoteCheckpoint = $state<'best_spearman' | 'best_loss'>('best_spearman')
@@ -47,18 +53,24 @@
   let preflight = $state<PreFlightCheckResponse | null>(null)
   let preflightError = $state('')
   const firstSample = $derived(samples.find((s) => selectedSamples.includes(s.id)) ?? null)
-  const cpuClassifier = $derived(recipe === 'classifier-fit' && embeddingRunId !== null)
+  const embeddingRunId = $derived(sourceId(fitSource, 'run'))
+  const embeddingBatchId = $derived(sourceId(fitSource, 'batch'))
+  const cpuClassifier = $derived(recipe === 'classifier-fit' && (embeddingRunId !== null || embeddingBatchId !== null))
 
   const maxCap = $derived(config?.max_gpu_seconds_cap ?? 43200)
   const callableModels = $derived(models.filter((m) => m.callable))
   const selectedDataset = $derived(trainingState.datasets.find((d) => d.id === datasetId) ?? null)
   const isAlsRecipe = $derived(recipe === 'als-finetune' || recipe === 'als-pretrain')
   const blocked1B = $derived(is1BBaseModel(baseModel))
-  const eligibleEmbeddingRuns = $derived(
-    runState.runs.filter(
-      (r) => r.task === 'embedding' && r.state === 'done' && r.arguments?.with_centre_cells === 'false',
-    ),
-  )
+  const fitSources = $derived(classifierFitSources(runState.runs, batchState.batches))
+
+  // From Fit classifier on batch: the recipe and the source are set 1 time, before the first render.
+  untrack(() => {
+    if (initialEmbeddingBatchId !== null) {
+      onRecipeChange('classifier-fit')
+      fitSource = `batch:${initialEmbeddingBatchId}`
+    }
+  })
 
   $effect(() => {
     void refreshTraining()
@@ -124,6 +136,7 @@
       preempt_mode: preemptMode,
       max_gpu_seconds: maxGpuSeconds,
       embedding_run_id: recipe === 'classifier-fit' ? embeddingRunId : null,
+      embedding_batch_id: recipe === 'classifier-fit' ? embeddingBatchId : null,
       label_key: recipe === 'classifier-fit' ? labelKey.trim() : null,
       classifier_algo: recipe === 'classifier-fit' ? classifierAlgo : undefined,
       gene_key: geneKey || null,
@@ -173,7 +186,7 @@
     if (maxGpuSeconds <= 0 || maxGpuSeconds > maxCap) return false
     if (isAlsRecipe) return Boolean(selectedDataset?.ready)
     if (recipe === 'fine-tune') return selectedSamples.length > 0
-    return Boolean((embeddingRunId || selectedSamples.length > 0) && labelKey.trim())
+    return Boolean((cpuClassifier || selectedSamples.length > 0) && labelKey.trim())
   })
 
   async function submit(event: Event) {
@@ -187,7 +200,7 @@
         recipe,
         base_model: baseModel,
         dataset_id: isAlsRecipe ? datasetId : null,
-        sample_ids: isAlsRecipe ? [] : selectedSamples,
+        sample_ids: isAlsRecipe || cpuClassifier ? [] : selectedSamples, // a CPU fit reads the samples of its source
         promote_checkpoint: promoteCheckpoint,
         run_als_eval: isAlsRecipe && Boolean(selectedDataset?.has_manifest) && runAlsEval,
         hyperparams: hyperparams(),
@@ -200,6 +213,24 @@
     }
   }
 </script>
+
+{#snippet sampleChecklist()}
+  <div>
+    <span class="text-sm font-medium">Training samples ({selectedSamples.length} selected)</span>
+    <div
+      class="mt-1.5 max-h-40 space-y-1 overflow-y-auto rounded-md border border-border p-2 text-xs"
+      data-testid="training-samples"
+    >
+      {#each samples as s (s.id)}
+        <label class="flex items-center gap-2">
+          <input type="checkbox" checked={selectedSamples.includes(s.id)} onchange={() => toggleSample(s.id)} />
+          <span>{s.name}</span>
+          <span class="text-muted-foreground">({s.cells.toLocaleString()} cells)</span>
+        </label>
+      {/each}
+    </div>
+  </div>
+{/snippet}
 
 <form class="mx-auto max-w-3xl space-y-5" onsubmit={submit}>
   <div class="flex items-center justify-between">
@@ -289,20 +320,7 @@
       </div>
     {:else if recipe === 'fine-tune'}
       <div>
-        <span class="text-sm font-medium">Training samples ({selectedSamples.length} selected)</span>
-        <div class="mt-1.5 max-h-40 space-y-1 overflow-y-auto rounded-md border border-border p-2 text-xs">
-          {#each samples as s (s.id)}
-            <label class="flex items-center gap-2">
-              <input
-                type="checkbox"
-                checked={selectedSamples.includes(s.id)}
-                onchange={() => toggleSample(s.id)}
-              />
-              <span>{s.name}</span>
-              <span class="text-muted-foreground">({s.cells.toLocaleString()} cells)</span>
-            </label>
-          {/each}
-        </div>
+        {@render sampleChecklist()}
         <div class="mt-3 grid gap-3 sm:grid-cols-2">
           <label class="block text-sm">
             <span class="font-medium">Gene IDs</span>
@@ -323,18 +341,15 @@
     {:else}
       <div class="grid gap-4 sm:grid-cols-2">
         <label class="block text-sm">
-          <span class="font-medium">Existing embedding run (CPU fast path)</span>
-          <select
-            class="mt-1 w-full rounded-md border border-border px-3 py-1.5 text-sm"
-            value={embeddingRunId ?? ''}
-            onchange={(e) => {
-              const v = (e.currentTarget as HTMLSelectElement).value
-              embeddingRunId = v ? Number(v) : null
-            }}
-          >
+          <span class="font-medium">Existing embeddings (CPU fast path)</span>
+          <select class="mt-1 w-full rounded-md border border-border px-3 py-1.5 text-sm" bind:value={fitSource} data-testid="fit-source">
             <option value="">None (compute embeddings on GPU)</option>
-            {#each eligibleEmbeddingRuns as r (r.id)}
-              <option value={r.id}>Run #{r.id} · {r.sample_name ?? r.sample_id} · {r.model}</option>
+            {#each [['batch', 'Embedding batches'], ['run', 'Single embedding runs']] as [group, title] (group)}
+              {#if fitSources.some((s) => s.group === group)}
+                <optgroup label={title}>
+                  {#each fitSources.filter((s) => s.group === group) as s (s.value)}<option value={s.value}>{s.label}</option>{/each}
+                </optgroup>
+              {/if}
             {/each}
           </select>
         </label>
@@ -357,6 +372,9 @@
           </select>
         </label>
       </div>
+      {#if showsSampleChecklist(recipe, fitSource)}
+        {@render sampleChecklist()}
+      {/if}
     {/if}
   </div>
 
