@@ -202,7 +202,7 @@
         <Samples
           models={modelsResp.models}
           onChanged={loadHeader}
-          onNewRun={(sample: Sample) => (route = { kind: 'new-run', sampleId: sample.id, prefill: null })}
+          onNewRun={(sampleIds: string[]) => (route = { kind: 'new-run', sampleId: sampleIds[0] ?? null, prefill: null })}
         />
       {:else if route.kind === 'new-run'}
         <NewRun
