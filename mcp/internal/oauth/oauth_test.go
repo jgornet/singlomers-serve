@@ -309,3 +309,40 @@ func TestTickets(t *testing.T) {
 		t.Fatal("RevokeUser left a ticket")
 	}
 }
+
+// RFC 8252: Claude Code registers http://localhost/callback and signs in on a port that it picks.
+func TestLoopbackRedirectWithAPort(t *testing.T) {
+	e := newEnv(t)
+	body := `{"redirect_uris":["http://localhost/callback","http://127.0.0.1/callback"],"client_name":"Claude Code"}`
+	rec := e.do(httptest.NewRequest(http.MethodPost, "/oauth/register", strings.NewReader(body)))
+	var reg struct {
+		ClientID string `json:"client_id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &reg)
+	q := url.Values{"client_id": {reg.ClientID}, "redirect_uri": {"http://localhost:51234/callback"}, "response_type": {"code"},
+		"code_challenge": {challenge()}, "code_challenge_method": {"S256"}, "state": {"st"}}
+	req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+q.Encode(), nil)
+	req.AddCookie(&http.Cookie{Name: "sess", Value: "alice"})
+	page := e.do(req)
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "Signed in as") {
+		t.Fatalf("authorize with a port: %d %s", page.Code, page.Body)
+	}
+	form := url.Values{"decision": {"approve"}}
+	for _, m := range hidden.FindAllStringSubmatch(page.Body.String(), -1) {
+		form.Set(m[1], m[2])
+	}
+	done := e.postConsent(form, page.Result().Cookies()[0], "alice")
+	loc, _ := url.Parse(done.Header().Get("Location"))
+	if loc.Host != "localhost:51234" || loc.Query().Get("code") == "" {
+		t.Fatalf("redirect: %s", loc)
+	}
+	code, tok := e.token(url.Values{"grant_type": {"authorization_code"}, "client_id": {reg.ClientID}, "code": {loc.Query().Get("code")},
+		"code_verifier": {verifier}, "redirect_uri": {"http://localhost:51234/callback"}})
+	if code != http.StatusOK || tok["access_token"] == nil {
+		t.Fatalf("token: %d %v", code, tok)
+	}
+	q.Set("redirect_uri", "http://localhost:51234/elsewhere")
+	if rec := e.do(httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+q.Encode(), nil)); rec.Code != http.StatusBadRequest {
+		t.Fatalf("another path: %d", rec.Code)
+	}
+}

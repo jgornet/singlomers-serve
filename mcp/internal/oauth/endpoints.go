@@ -71,6 +71,33 @@ func validRedirect(raw string) bool {
 	return false
 }
 
+func isLoopback(host string) bool {
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+// redirectAllowed reports whether a redirect URI of a request matches a registered one. A loopback http
+// URI matches with any port (RFC 8252, section 7.3): a native client, such as Claude Code, registers
+// http://localhost/callback and listens on a port that it picks for each sign-in.
+func redirectAllowed(registered []string, got string) bool {
+	if slices.Contains(registered, got) {
+		return true
+	}
+	g, err := url.Parse(got)
+	if err != nil || g.Scheme != "http" || g.Fragment != "" || g.User != nil || !isLoopback(g.Hostname()) {
+		return false
+	}
+	for _, raw := range registered {
+		r, err := url.Parse(raw)
+		if err != nil || r.Scheme != "http" || !isLoopback(r.Hostname()) {
+			continue
+		}
+		if r.Hostname() == g.Hostname() && r.EscapedPath() == g.EscapedPath() && r.RawQuery == g.RawQuery {
+			return true
+		}
+	}
+	return false
+}
+
 func clientIP(r *http.Request) string {
 	// The ingress sets X-Forwarded-For. Its first address is the client.
 	if f := r.Header.Get("X-Forwarded-For"); f != "" {
