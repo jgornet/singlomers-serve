@@ -195,3 +195,26 @@ gcloud container clusters resize singlomers-tf --project "$PROJECT" --location u
 `gke.sh down` keeps the Wasabi bucket `singlomers-gke`: delete it on Wasabi
 when you no longer need it. With `HUB_REPORTING=true`, the cluster's
 registration on the Cedana hub also stays.
+
+## Multi-cluster peer routing (`feat/multi-cluster-routing`)
+
+Set `CHARTS` to the `feat/multi-cluster-routing` checkout of `cedana-helm-charts` (default in
+`deploy/gke/env.sh`). Home (`singlomers-tf` in `us-central1-a`) keeps the public Gateway and 1 TiB
+Filestore; peer clusters (`singlomers-usw4` in `us-west4-b` and `singlomers-euw4` in
+`europe-west4-a`) set `PEER=true`, run on `e2-standard-2` with in-cluster NFSv4 (`peer-nfs.yaml`,
+100 GiB `pd-balanced` PVC, `csx.nfsVersion=4`), and expose VPC-global internal load balancers
+restricted to `singlomers-tf` CIDRs.
+
+```sh
+# 1. Deploy a peer cluster (example: usw4)
+(set -a; . deploy/gke/caltech.env; . deploy/gke/regions/us-west4.env; . ./.env; set +a
+ deploy/gke/gke.sh cluster
+ deploy/gke/gke.sh gpu
+ deploy/gke/gke.sh tpu
+ deploy/gke/gke.sh cedana
+ deploy/gke/gke.sh weights
+ deploy/gke/gke.sh peer)
+
+# 2. Verify pins and Model specDigests match across home, usw4, and euw4
+(set -a; . deploy/gke/caltech.env; . ./.env; set +a; deploy/gke/gke.sh peer --check)
+```

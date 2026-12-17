@@ -1,0 +1,11 @@
+name	repo	revision	path	format	classifier
+cifm-v2-100m-data-v1-23m-finetuned-ibd	CIFM/CIFM	5b2660cd9204956da7430b086912d8fe41703480	model_versions/Finetuned_models/CIFM-ModelV2#100M-DataV1#23M-Finetuned-IBD	source	-
+cifm-v2-100m-data-v1-23m-finetuned-prostate	CIFM/CIFM	5b2660cd9204956da7430b086912d8fe41703480	model_versions/Finetuned_models/CIFM-ModelV2#100M-DataV1#23M-Finetuned-Prostate	source	-
+cifm-visiumspot-v1-100m-data-v1-23m-finetuned-parkinsons	CIFM/CIFM	5b2660cd9204956da7430b086912d8fe41703480	model_versions/Finetuned_models/CIFM-VisiumSpot-ModelV1#100M-DataV1#23M-Finetuned-Parkinsons	source	-
+cifm-v2-100m-data-v1-23m	CIFM/CIFM	5b2660cd9204956da7430b086912d8fe41703480	model_versions/Pretrained_models/CIFM-ModelV2#100M-DataV1#23M	source	-
+cifm-v2-100m-data-v2-33m	CIFM/CIFM	5b2660cd9204956da7430b086912d8fe41703480	model_versions/Pretrained_models/CIFM-ModelV2#100M-DataV2#33M	source	-
+cifm-visiumspot-v1-100m-data-v1-23m-finetuned-pnet	CIFM/CIFM	5b2660cd9204956da7430b086912d8fe41703480	model_versions/Finetuned_models/CIFM-VisiumSpot-ModelV1#100M-DataV1#23M-Finetuned-PNET	source	-
+cifm-visiumspot-v1-100m-data-v1-23m-finetuned-sinet	CIFM/CIFM	5b2660cd9204956da7430b086912d8fe41703480	model_versions/Finetuned_models/CIFM-VisiumSpot-ModelV1#100M-DataV1#23M-Finetuned-SINET	source	-
+cifm-visiumspot-v1-100m-data-v1-23m	CIFM/CIFM	5b2660cd9204956da7430b086912d8fe41703480	model_versions/Pretrained_models/CIFM-VisiumSpot-ModelV1#100M-DataV1#23M	source	-
+cifm-v2-1b-data-v2-33m	CIFM/CIFM	5b2660cd9204956da7430b086912d8fe41703480	model_versions/Pretrained_models/CIFM-ModelV2#1B-DataV2#33M	source	-
+cifm-v2-100m-data-v1-23m-finetuned-als	jamesgornet/cifm-v2-100m-data-v1-23m-finetuned-als	f921385a401e7aa636239c3ee961c8cf792ce836	.	converted	-

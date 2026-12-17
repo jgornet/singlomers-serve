@@ -1,0 +1,59 @@
+# The singlomers model cifm-visiumspot-v1-100m-data-v1-23m-finetuned-sinet on the GKE Token Factory cluster (singlomer-gke.org).
+# Written by scripts/build-weight.sh from the row of deploy/token-factory/weights.tsv.
+# The weight: CIFM/CIFM, folder model_versions/Finetuned_models/CIFM-VisiumSpot-ModelV1#100M-DataV1#23M-Finetuned-SINET, at 5b2660cd9204956da7430b086912d8fe41703480 (source).
+# gke.sh weights copies the source image to Artifact Registry and fills in the placeholders.
+apiVersion: tokenfactory.cedana.ai/v1alpha1
+kind: Model
+metadata:
+  name: cifm-visiumspot-v1-100m-data-v1-23m-finetuned-sinet
+  namespace: cedana-inference
+  labels:
+    app.kubernetes.io/part-of: cifm
+  annotations:
+    singlomers.cedana.ai/source-image: cr.jamesgornet.com/singlomers/singlomers-serve@sha256:471b2c36638d762bff2731a4d62a087cd9b4bc9ce9cc985840e9410f7ab2a9ca
+spec:
+  engine: singlomers
+  repo: CIFM/CIFM
+  revision: 5b2660cd9204956da7430b086912d8fe41703480
+  image: __AR_REPOSITORY__/singlomers-serve@sha256:471b2c36638d762bff2731a4d62a087cd9b4bc9ce9cc985840e9410f7ab2a9ca
+  gpus: 1
+  nodeSelector:
+    cloud.google.com/gke-accelerator: __ACCELERATOR__
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+  engineArgs:
+    - --s3-endpoint
+    - __S3_ENDPOINT__
+    - --s3-region
+    - __S3_REGION__
+---
+# 1 Policy for each alias: a Policy routes its aliases to the shares of its models. All the
+# singlomers Policies have priority 0, so a waiting model takes the GPU of a model that has been
+# quiet for 10 s (equal-priority preemption of cedana-token-factory #4).
+apiVersion: tokenfactory.cedana.ai/v1alpha1
+kind: Policy
+metadata:
+  name: cifm-visiumspot-v1-100m-data-v1-23m-finetuned-sinet
+  namespace: cedana-inference
+spec:
+  description: Singlomers cifm-visiumspot-v1-100m-data-v1-23m-finetuned-sinet on GKE; wakes on request and parks after 5 idle minutes.
+  order: 0
+  scope:
+    aliases: [cifm-visiumspot-v1-100m-data-v1-23m-finetuned-sinet]
+  serve:
+    models:
+      - name: cifm-visiumspot-v1-100m-data-v1-23m-finetuned-sinet
+        share: 100
+    clusters: [usw4, euw4]
+  speed: wake
+  overrides:
+    replicas: {min: 0, max: 1}
+    perReplica: 1
+    wakeQueue: 8
+    parkAfter: 5m
+    wakeTimeout: 12m
+  budget:
+    gpus: 1
+  priority: 0

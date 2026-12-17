@@ -15,9 +15,11 @@
 #   cedana     cedana-token-factory then cedana-helm with the scale-to-zero overlays; CSX mounts
 #              Filestore; waits for cedana-helper on the nodes that exist
 #   check      node contract rows; PASS or FAIL per row
-#   gateway    static IP, managed certificate, Gateway; waits for HTTPS /health
+#   gateway    static IP, managed certificate, Gateway; waits for HTTPS /health (home only)
 #   store      Wasabi bucket and the singlomers-s3 Secret
 #   verify     [--uri] mint-model.sh over https://$GATEWAY_HOST
+#   weights    [--only <name>,...] [--again] applies the 10 CIFM weight manifests (copies images to AR_REGION; mints on home only)
+#   peer       [--check] wires a peer cluster's ILBs, Workload key, and home Secrets/values (--check compares pins and digests across clusters)
 #   tpu-probe  prints the first zone of REGION with capacity for TPU_MACHINE_TYPE
 #   tpu        TPU pool on COS, 0 nodes, autoscaling to 1, Spot when TPU_SPOT=true; node shell
 #   image-tpu  the TPU image (and SPOKE_SRC_IMAGE when set) copied by digest
@@ -42,6 +44,34 @@ export WORKDIR
 
 log() { printf '%s %s\n' "$(date +%T)" "$*" >&2; }
 die() { log "error: $*"; exit 1; }
+
+GKE_TMP_KUBECONFIG=""
+VERIFY_KEY_ID=""
+VERIFY_PF_PID=""
+gke_cleanup() {
+  if [[ -n "$VERIFY_KEY_ID" ]]; then
+    curl -sf -X DELETE -H "Authorization: Bearer $SPOKE_TOKEN" \
+      "$SPOKE_URL/v1/workloads/cedana-inference/singlomers-check/keys/$VERIFY_KEY_ID" >/dev/null 2>&1 \
+      || log "warning: could not revoke key $VERIFY_KEY_ID of Workload singlomers-check"
+  fi
+  [[ -z "$VERIFY_PF_PID" ]] || kill "$VERIFY_PF_PID" 2>/dev/null || true
+  [[ -z "$GKE_TMP_KUBECONFIG" ]] || rm -f "$GKE_TMP_KUBECONFIG"
+}
+trap gke_cleanup EXIT
+
+# Isolates KUBECONFIG per invocation so concurrent runs never flip context, and verifies
+# kubectl targets CLUSTER in ZONE before any mutating command runs.
+use_cluster() {
+  local target_cluster="${1:-$CLUSTER}" target_zone="${2:-$ZONE}"
+  if [[ -z "$GKE_TMP_KUBECONFIG" ]]; then
+    GKE_TMP_KUBECONFIG="$(mktemp -t "gke-${target_cluster}.XXXXXX")"
+  fi
+  export KUBECONFIG="$GKE_TMP_KUBECONFIG"
+  gcloud container clusters get-credentials "$target_cluster" --project "$PROJECT" --location "$target_zone" >/dev/null
+  local ctx want="gke_${PROJECT}_${target_zone}_${target_cluster}"
+  ctx="$(kubectl config current-context)"
+  [[ "$ctx" == "$want" ]] || die "kubectl context $ctx != $want"
+}
 
 # The JSON of the first node of the GPU pool, or nothing.
 gpu_node_json() {
@@ -109,7 +139,7 @@ cmd_cluster() {
     [[ "$DATAPLANE_V2" == "true" ]] && dataplane=(--enable-dataplane-v2)
     gcloud container clusters create "$CLUSTER" --project "$PROJECT" --location "$ZONE" "${dataplane[@]}" \
       --release-channel regular --gateway-api standard \
-      --num-nodes 1 --machine-type e2-standard-4 --disk-type pd-balanced --disk-size 100 \
+      --num-nodes 1 --machine-type "$SYSTEM_MACHINE_TYPE" --disk-type pd-balanced --disk-size 100 \
       --image-type UBUNTU_CONTAINERD
     local start end
     start="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -118,7 +148,7 @@ cmd_cluster() {
       --add-maintenance-exclusion-name hold-30d --add-maintenance-exclusion-start "$start" \
       --add-maintenance-exclusion-end "$end" --add-maintenance-exclusion-scope no_minor_or_node_upgrades
   fi
-  gcloud container clusters get-credentials "$CLUSTER" --project "$PROJECT" --location "$ZONE"
+  use_cluster
   local minor
   minor="$(kubectl version -o json | jq -r '.serverVersion.minor | gsub("[^0-9]"; "")')"
   (( minor >= 33 )) || die "Kubernetes 1.$minor is below 1.33"
@@ -224,6 +254,18 @@ cmd_tpu_probe() {
 }
 
 cmd_filestore() {
+  if [[ "$PEER" == "true" ]]; then
+    use_cluster
+    kubectl create namespace cedana-system --dry-run=client -o yaml | kubectl apply -f -
+    kubectl apply -f "$DIR/peer-nfs.yaml"
+    kubectl -n cedana-system rollout status deploy/cedana-nfs --timeout=180s
+    local nfs_ip
+    nfs_ip="$(kubectl -n cedana-system get svc cedana-nfs -o jsonpath='{.spec.clusterIP}')"
+    [[ -n "$nfs_ip" ]] || die "svc/cedana-nfs has no ClusterIP"
+    log "Peer NFSv4 export: ${nfs_ip}:/export/csx"
+    printf '%s\n' "$nfs_ip"
+    return 0
+  fi
   if ! gcloud filestore instances describe "$FILESTORE" --project "$PROJECT" --zone "$ZONE" >/dev/null 2>&1; then
     gcloud filestore instances create "$FILESTORE" --project "$PROJECT" --zone "$ZONE" \
       --tier "$FILESTORE_TIER" --file-share "name=${FILESTORE_SHARE},capacity=${FILESTORE_SIZE}" \
@@ -245,6 +287,7 @@ node_shell_pod() {
 }
 
 cmd_gpu() {
+  use_cluster
   kubectl create namespace gpu-operator --dry-run=client -o yaml | kubectl apply -f -
   kubectl apply -f "$DIR/gpu-operator-quota.yaml"
   apply_node_shell
@@ -263,6 +306,7 @@ cmd_gpu() {
 # --spot cannot change after creation, so a pool that exists stays as it is. When tpu-probe finds no
 # capacity, no pool is made. An on-demand pool needs TPU_ON_DEMAND_APPROVED=true from the user.
 cmd_tpu() {
+  use_cluster
   if gcloud container node-pools describe "$TPU_POOL" --project "$PROJECT" --cluster "$CLUSTER" --location "$ZONE" >/dev/null 2>&1; then
     log "TPU pool $TPU_POOL exists"
   else
@@ -318,6 +362,7 @@ cmd_tpu() {
 # Checks the node contract rows that a shell on the GPU node can see (rows 1-4, 8-11).
 # Rows 5-7 need a GPU pod and a restore: work plan steps 8, 11 and 13 check them.
 cmd_check() {
+  use_cluster
   local node pod fail=0
   node="$(gpu_node_json | jq -r '.metadata.name // empty')"
   [[ -n "$node" ]] || die "no GPU node with cloud.google.com/gke-accelerator=$ACCELERATOR"
@@ -353,6 +398,7 @@ cmd_check() {
 # Before gke.sh cedana, rows 1, 2, 3, 9 and 10 fail. Rows 6 and 7 need a running TPU worker:
 # gke.sh verify-tpu checks them, so here they print INFO.
 cmd_check_tpu() {
+  use_cluster
   local node_json node fail=0 ns_sel ns sel phase
   node_json="$(tpu_node_json)"
   node="$(jq -r '.metadata.name // empty' <<<"$node_json")"
@@ -429,19 +475,27 @@ check_tpu_host() {
 # the nodes that exist. CEDANA_URL and CEDANA_AUTH_TOKEN come from the caller (singlomers-serve/.env).
 cmd_cedana() {
   : "${CEDANA_URL:?set CEDANA_URL}" "${CEDANA_AUTH_TOKEN:?set CEDANA_AUTH_TOKEN}"
-  local spoke_args=()
+  [[ -f "$CHARTS/cedana-token-factory/templates/peer-services.yaml" ]] || \
+    die "CHARTS=$CHARTS is missing cedana-token-factory/templates/peer-services.yaml (use feat/multi-cluster-routing charts)"
+  use_cluster
+  local spoke_args=() switchyard_args=()
   if [[ -n "$SPOKE_IMAGE" ]]; then
     spoke_args=(--set spoke.image.repository="${SPOKE_IMAGE%@*}" --set spoke.image.digest="${SPOKE_IMAGE##*@}")
   else
     [[ -n "$SPOKE_TAG" ]] || die "set SPOKE_TAG to the cedana-token-factory-test commit tag, or SPOKE_SRC_IMAGE"
     spoke_args=(--set spoke.image.tag="$SPOKE_TAG")
   fi
-  [[ -n "$SWITCHYARD_TAG" ]] || die "set SWITCHYARD_TAG to the cedana-switchyard-test commit tag"
+  if [[ -n "$SWITCHYARD_IMAGE" ]]; then
+    switchyard_args=(--set switchyard.image.repository="${SWITCHYARD_IMAGE%@*}" --set switchyard.image.digest="${SWITCHYARD_IMAGE##*@}")
+  else
+    [[ -n "$SWITCHYARD_TAG" ]] || die "set SWITCHYARD_TAG to the cedana-switchyard-test commit tag, or SWITCHYARD_SRC_IMAGE"
+    switchyard_args=(--set switchyard.image.tag="$SWITCHYARD_TAG")
+  fi
   [[ -n "$CEDANA_HELPER_TAG" ]] || die "set CEDANA_HELPER_TAG to the tag of the alpha cedana/cedana-helper-test"
   [[ -n "$CEDANA_CONTROLLER_TAG" ]] || die "set CEDANA_CONTROLLER_TAG to the commit tag of cedana/cedana-controller-test"
   [[ "$CSX_IMAGE_DIGEST" == sha256:* ]] || die "set CSX_IMAGE_DIGEST to the digest of cedana/cedana-csx-test with the COS paths"
   [[ "$PLUGINS_DIGEST" == sha256:* ]] || die "set PLUGINS_DIGEST to the digest that gke.sh image-plugins prints"
-  local cid hub_args=()
+  local cid hub_args=() public_url_args=()
   cid="$(helm -n cedana-token-factory get values cedana-token-factory -o json 2>/dev/null | jq -r '.clusterId // empty' || true)"
   if [[ "$HUB_REPORTING" == "true" ]]; then
     [[ -n "$cid" ]] || cid="$(curl -fsS -X POST "${CEDANA_URL%/}/cluster" \
@@ -453,12 +507,15 @@ cmd_cedana() {
     hub_args=(--set hub.url="" --set hub.tokenSecret="")
   fi
   [[ -n "$cid" ]] || die "no cluster id"
-  log "cluster id: $cid (HUB_REPORTING=$HUB_REPORTING)"
+  log "cluster id: $cid (HUB_REPORTING=$HUB_REPORTING, PEER=$PEER)"
+  if [[ -n "$GATEWAY_HOST" ]]; then
+    public_url_args=(--set switchyard.publicURL="https://$GATEWAY_HOST")
+  fi
   kubectl create namespace cedana-inference --dry-run=client -o yaml | kubectl apply -f -
   # Without Dynamo the spoke still watches DynamoGraphDeployment and exits when the CRD is absent.
   kubectl get crd dynamographdeployments.nvidia.com >/dev/null 2>&1 || kubectl apply -f "$DIR/dynamo-dgd-crd.yaml"
   # 1 prepull DaemonSet for each pool. --set of 1 item of a list replaces the whole list, so the
-  # pools go in a file. The TPU pool gets one only when TPU_IMAGE_DIGEST is set.
+  # pools go in a file. Peers prepull only the default GPU image to warm the shared 7.8 GB base layer.
   local prepull="$WORKDIR/prepull-values.yaml" tpu_images="[]"
   [[ -n "$TPU_IMAGE_DIGEST" ]] && tpu_images="[$TPU_AR_IMAGE]"
   cat >"$prepull" <<PREPULL
@@ -478,9 +535,9 @@ PREPULL
     -f "$CHARTS/cedana-token-factory/values-scale-to-zero.yaml" -f "$DIR/values-token-factory-gke.yaml" \
     -f "$prepull" \
     --set clusterId="$cid" --set agentToken="$CEDANA_AUTH_TOKEN" --set url="$CEDANA_URL" \
-    "${spoke_args[@]}" --set switchyard.image.tag="$SWITCHYARD_TAG" \
+    "${spoke_args[@]}" "${switchyard_args[@]}" \
     --set spoke.singlomers.image="$AR_IMAGE" \
-    --set switchyard.publicURL="https://$GATEWAY_HOST" \
+    "${public_url_args[@]}" \
     "${hub_args[@]}"
   kubectl -n cedana-token-factory rollout status deploy/tokenfactory --timeout=300s
   kubectl -n cedana-token-factory rollout status deploy/switchyard --timeout=300s
@@ -491,13 +548,22 @@ PREPULL
   kubectl -n cedana-system create secret docker-registry cedana-registry-gke --docker-server=registry.cedana.ai \
     --docker-username="$reg_user" --docker-password="$CEDANA_AUTH_TOKEN" --dry-run=client -o yaml \
     | kubectl apply -f - >/dev/null
-  # The overlay of the pool contract first, so the builds of values-cedana-gke.yaml replace its pins.
-  local fs_ip
-  fs_ip="$(filestore_ip)"
+  # Peers mount the in-cluster NFSv4 server on 100 GiB pd-balanced with csx.nfsVersion=4; home keeps Filestore.
+  local nfs_server nfs_version_args=()
+  if [[ "$PEER" == "true" ]]; then
+    local nfs_ip
+    nfs_ip="$(cmd_filestore)"
+    nfs_server="${nfs_ip}:/export/csx"
+    nfs_version_args=(--set csx.nfsVersion=4)
+  else
+    local fs_ip
+    fs_ip="$(filestore_ip)"
+    nfs_server="${fs_ip}:/${FILESTORE_SHARE}"
+  fi
   local cedana_args=(-n cedana-system -f "$CHARTS/cedana-helm/values-token-factory.yaml" \
     -f "$CHARTS/cedana-helm/values-token-factory-scale-to-zero.yaml" -f "$DIR/values-cedana-gke.yaml" \
     --set config.clusterId="$cid" --set config.authToken="$CEDANA_AUTH_TOKEN" --set config.url="$CEDANA_URL" \
-    --set csx.nfsServer="${fs_ip}:/${FILESTORE_SHARE}" \
+    --set csx.nfsServer="$nfs_server" "${nfs_version_args[@]}" \
     --set csx.nfsPath="$CSX_MOUNT_PATH" --set csx.image.tag="$CSX_IMAGE_TAG" --set csx.image.digest="$CSX_IMAGE_DIGEST" \
     --set daemonHelper.image.tag="$CEDANA_HELPER_TAG" --set controllerManager.manager.image.tag="$CEDANA_CONTROLLER_TAG" \
     --set config.pluginsImage.repository="${PLUGINS_AR_IMAGE%@*}" --set config.pluginsImage.digest="$PLUGINS_DIGEST")
@@ -520,6 +586,8 @@ PREPULL
 }
 
 cmd_gateway() {
+  [[ "$PEER" != "true" ]] || die "peer clusters have no public Gateway (use gke.sh peer)"
+  use_cluster
   gcloud compute addresses describe "$GATEWAY_IP_NAME" --global --project "$PROJECT" >/dev/null 2>&1 || \
     gcloud compute addresses create "$GATEWAY_IP_NAME" --global --project "$PROJECT"
   local ip
@@ -685,6 +753,7 @@ wasabi() {
 }
 
 cmd_store() {
+  use_cluster
   local head
   head="$(wasabi aws s3api head-bucket --bucket "$S3_BUCKET" 2>&1 >/dev/null || true)"
   case "$head" in
@@ -701,24 +770,15 @@ cmd_store() {
     | kubectl apply -f -
 }
 
-# Revokes the temporary Workload key of cmd_verify and stops its port-forward, however the run ends.
-VERIFY_KEY_ID=""
-VERIFY_PF_PID=""
-verify_cleanup() {
-  if [[ -n "$VERIFY_KEY_ID" ]]; then
-    curl -sf -X DELETE -H "Authorization: Bearer $SPOKE_TOKEN" \
-      "$SPOKE_URL/v1/workloads/cedana-inference/singlomers-check/keys/$VERIFY_KEY_ID" >/dev/null \
-      || log "warning: could not revoke key $VERIFY_KEY_ID of Workload singlomers-check"
-  fi
-  [[ -z "$VERIFY_PF_PID" ]] || kill "$VERIFY_PF_PID" 2>/dev/null || true
-}
-
 # Writes the manifest $1 of this directory to WORKDIR with its placeholders filled in, and prints its path.
 render_manifest() {
-  local out="$WORKDIR/$1"
+  local src="$1" out="$WORKDIR/$(basename "$1")"
+  [[ -f "$src" ]] || src="$DIR/$1"
   sed -e "s|__TPU_ACCELERATOR__|$TPU_ACCELERATOR|g" -e "s|__TPU_AR_IMAGE__|$TPU_AR_IMAGE|g" \
       -e "s|__ACCELERATOR__|$ACCELERATOR|g" -e "s|__S3_ENDPOINT__|$S3_ENDPOINT|g" -e "s|__S3_REGION__|$S3_REGION|g" \
-      "$DIR/$1" >"$out"
+      -e "s|__AR_REPOSITORY__|${AR_REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}|g" \
+      -e "s|__PEER_DATA_CLASS__|$PEER_DATA_CLASS|g" \
+      "$src" >"$out"
   printf '%s\n' "$out"
 }
 
@@ -739,6 +799,8 @@ merge_workload_aliases() {
 # Mints the Model of manifest $1 and checks a restore over https://$GATEWAY_HOST with scripts/mint-model.sh.
 # --uri also sends the tissue by S3 URI through the Wasabi bucket.
 verify_manifest() {
+  [[ "$PEER" != "true" ]] || die "verify runs against the home public Gateway; use gke.sh weights on peers"
+  use_cluster
   local src="$1" uri_args=() run=() tissue="${TISSUE:?set TISSUE to the golden .h5ad path}" manifest
   shift
   if [[ "${1:-}" == "--uri" ]]; then
@@ -754,8 +816,6 @@ verify_manifest() {
       --clusterrole="tokenfactory-${role}" --serviceaccount=cedana-token-factory:singlomers-check \
       --dry-run=client -o yaml | kubectl apply -f -
   done
-  # An EXIT trap, not RETURN: set -e leaves the shell without a RETURN when mint-model.sh fails.
-  trap verify_cleanup EXIT
   kubectl -n cedana-token-factory port-forward svc/tokenfactory 18090:8090 >/dev/null 2>&1 &
   VERIFY_PF_PID=$!
   SPOKE_URL="http://127.0.0.1:18090"
@@ -771,10 +831,161 @@ verify_manifest() {
 
 cmd_verify() { verify_manifest singlomers-gke.yaml "$@"; }
 
+# Applies all 10 CIFM weight manifests (and singlomers-gke.yaml / singlomers-gke-tpu.yaml) using AR_REGION.
+# On home (PEER != true), also copies missing images to AR_REGION and runs scripts/mint-weights.sh.
+# On peers (PEER == true), applies the manifests without mint-weights.sh (peers mint on first cold start).
+cmd_weights() {
+  use_cluster
+  local dst_repo="${AR_REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/singlomers-serve" manifest name src digest got
+  mkdir -p "$WORKDIR/weights"
+  if [[ "$PEER" != "true" ]]; then
+    gcloud auth configure-docker "${AR_REGION}-docker.pkg.dev" --quiet
+  fi
+  for manifest in "$DIR"/weights/*.yaml; do
+    name="$(basename "$manifest" .yaml)"
+    if [[ "$PEER" != "true" ]]; then
+      src="$(awk '/singlomers\.cedana\.ai\/source-image:/ {print $2; exit}' "$manifest")"
+      digest="${src##*@}"
+      docker buildx imagetools inspect "${dst_repo}@${digest}" >/dev/null 2>&1 || \
+        docker buildx imagetools create --tag "${dst_repo}:${name}" "$src"
+      got="$(docker buildx imagetools inspect "${dst_repo}@${digest}" --raw | sha256sum | awk '{print "sha256:"$1}')"
+      [[ "$got" == "$digest" ]] || die "$name: copied digest $got != $digest"
+    fi
+    render_manifest "$manifest" >/dev/null
+    cp "$WORKDIR/$name.yaml" "$WORKDIR/weights/$name.yaml"
+    if [[ "$PEER" == "true" ]]; then
+      kubectl apply -f "$WORKDIR/weights/$name.yaml"
+    fi
+  done
+  local base_m tpu_m
+  base_m="$(render_manifest singlomers-gke.yaml)"
+  merge_workload_aliases "$base_m"
+  kubectl apply -f "$base_m"
+  if [[ -n "$TPU_IMAGE_DIGEST" ]]; then
+    tpu_m="$(render_manifest singlomers-gke-tpu.yaml)"
+    merge_workload_aliases "$tpu_m"
+    kubectl apply -f "$tpu_m"
+  fi
+  if [[ "$PEER" == "true" ]]; then
+    log "peer weights: applied 10 weight manifests and base manifests (skipped mint-weights.sh)"
+    return 0
+  fi
+  kubectl -n cedana-token-factory create serviceaccount singlomers-check --dry-run=client -o yaml | kubectl apply -f -
+  for role in viewer admin; do
+    kubectl create clusterrolebinding "singlomers-check-${role}" \
+      --clusterrole="tokenfactory-${role}" --serviceaccount=cedana-token-factory:singlomers-check \
+      --dry-run=client -o yaml | kubectl apply -f -
+  done
+  kubectl -n cedana-token-factory port-forward svc/tokenfactory 18090:8090 >/dev/null 2>&1 &
+  VERIFY_PF_PID=$!
+  SPOKE_URL="http://127.0.0.1:18090"
+  SPOKE_TOKEN="$(kubectl -n cedana-token-factory create token singlomers-check --duration=2h)"
+  export SPOKE_URL SPOKE_TOKEN
+  sleep 2
+  local key_json
+  key_json="$(curl -fsS -X POST -H "Authorization: Bearer $SPOKE_TOKEN" "$SPOKE_URL/v1/workloads/cedana-inference/singlomers-check/keys")"
+  VERIFY_KEY_ID="$(jq -r .id <<<"$key_json")"
+  INFERENCE_KEY="$(jq -r .key <<<"$key_json")" SWITCHYARD_URL="https://${GATEWAY_HOST}" \
+    "$DIR/../../scripts/mint-weights.sh" "$@" "$WORKDIR/weights"
+}
+
+# Reserves 2 static regional internal IPs for a peer, enables VPC-global peerAccess restricted to
+# home CIDRs, applies peer-workload.yaml, ensures a peer key, writes home Secrets, updates home
+# spoke.peers + switchyard.peerKeys, and restarts home switchyard + tokenfactory.
+cmd_peer() {
+  [[ "$PEER" == "true" && -n "$PEER_NAME" ]] || die "run gke.sh peer with a peer region env (PEER=true, PEER_NAME=usw4|euw4)"
+  local router_addr="${CLUSTER}-router-ip" sy_addr="${CLUSTER}-switchyard-ip"
+  for addr in "$router_addr" "$sy_addr"; do
+    gcloud compute addresses describe "$addr" --region "$REGION" --project "$PROJECT" >/dev/null 2>&1 || \
+      gcloud compute addresses create "$addr" --region "$REGION" --subnet default --purpose GCE_ENDPOINT --project "$PROJECT"
+  done
+  local router_ip sy_ip home_pod_cidr home_subnet_cidr
+  router_ip="$(gcloud compute addresses describe "$router_addr" --region "$REGION" --project "$PROJECT" --format='value(address)')"
+  sy_ip="$(gcloud compute addresses describe "$sy_addr" --region "$REGION" --project "$PROJECT" --format='value(address)')"
+  home_pod_cidr="$(gcloud container clusters describe "$HOME_CLUSTER" --zone "$HOME_ZONE" --project "$PROJECT" --format='value(clusterIpv4Cidr)')"
+  home_subnet_cidr="$(gcloud compute networks subnets describe default --region "$HOME_REGION" --project "$PROJECT" --format='value(ipCidrRange)')"
+  [[ -n "$router_ip" && -n "$sy_ip" && -n "$home_pod_cidr" && -n "$home_subnet_cidr" ]] || die "failed to resolve peer IPs or home CIDRs"
+  log "peer $PEER_NAME: router=$router_ip switchyard=$sy_ip sourceRanges=[$home_subnet_cidr,$home_pod_cidr]"
+
+  use_cluster "$CLUSTER" "$ZONE"
+  local peer_vals="$WORKDIR/peer-access-${PEER_NAME}.yaml"
+  cat >"$peer_vals" <<EOF
+peerAccess:
+  enabled: true
+  routerIP: "$router_ip"
+  switchyardIP: "$sy_ip"
+  sourceRanges:
+    - "$home_subnet_cidr"
+    - "$home_pod_cidr"
+EOF
+  helm upgrade cedana-token-factory "$CHARTS/cedana-token-factory" -n cedana-token-factory --reuse-values -f "$peer_vals"
+  local wl_manifest
+  wl_manifest="$(render_manifest peer-workload.yaml)"
+  kubectl apply -f "$wl_manifest"
+
+  # Ensure a Workload key exists for peer-singlomers-tf on this peer cluster.
+  local peer_key peer_gw_token
+  peer_key="$(kubectl -n cedana-token-factory get secret tokenfactory-keys -o json 2>/dev/null \
+    | jq -r '.data // {} | to_entries[] | select(.key | startswith("cedana-inference_peer-singlomers-tf_")) | .value' | head -n1 | base64 -d || true)"
+  if [[ -z "$peer_key" ]]; then
+    kubectl -n cedana-token-factory create serviceaccount singlomers-check --dry-run=client -o yaml | kubectl apply -f -
+    for role in viewer admin; do
+      kubectl create clusterrolebinding "singlomers-check-${role}" \
+        --clusterrole="tokenfactory-${role}" --serviceaccount=cedana-token-factory:singlomers-check \
+        --dry-run=client -o yaml | kubectl apply -f -
+    done
+    kubectl -n cedana-token-factory port-forward svc/tokenfactory 18091:8090 >/dev/null 2>&1 &
+    local pf=$!
+    sleep 3
+    local tok
+    tok="$(kubectl -n cedana-token-factory create token singlomers-check --duration=15m)"
+    peer_key="$(curl -fsS -X POST -H "Authorization: Bearer $tok" "http://127.0.0.1:18091/v1/workloads/cedana-inference/peer-singlomers-tf/keys" | jq -r .key)"
+    kill "$pf" 2>/dev/null || true
+  fi
+  peer_gw_token="$(kubectl -n cedana-token-factory get secret tokenfactory-gateway -o jsonpath='{.data.token}' | base64 -d)"
+  [[ -n "$peer_key" && -n "$peer_gw_token" ]] || die "missing peer key or peer gateway token on $CLUSTER"
+
+  # Write peer Secrets onto home cluster and merge this peer into home Helm values.
+  use_cluster "$HOME_CLUSTER" "$HOME_ZONE"
+  kubectl -n cedana-token-factory create secret generic "tokenfactory-peer-${PEER_NAME}" \
+    --from-literal=gatewayToken="$peer_gw_token" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  kubectl -n cedana-token-factory create secret generic "switchyard-peer-${PEER_NAME}" \
+    --from-literal=key="$peer_key" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+
+  local cur_vals="$WORKDIR/home-cur.json" next_vals="$WORKDIR/home-peers.yaml"
+  helm -n cedana-token-factory get values cedana-token-factory -o json >"$cur_vals"
+  python3 - "$cur_vals" "$next_vals" "$PEER_NAME" "http://${router_ip}:8090" "http://${sy_ip}:4000" "$PEER_DATA_CLASSES" <<'PY'
+import json, sys
+cur_path, out_path, name, router_url, sy_url, dc_csv = sys.argv[1:7]
+data = json.load(open(cur_path))
+dcs = [x.strip() for x in dc_csv.split(",") if x.strip()]
+peers = [p for p in (data.get("spoke", {}).get("peers") or []) if p.get("name") != name]
+peers.append({
+    "name": name,
+    "routerURL": router_url,
+    "switchyardURL": sy_url,
+    "gatewayTokenSecret": {"name": f"tokenfactory-peer-{name}", "key": "gatewayToken"},
+    "dataClasses": dcs,
+})
+order = {"usw4": 0, "euw4": 1}
+peers.sort(key=lambda p: (order.get(p["name"], 99), p["name"]))
+keys = [{"name": p["name"], "secret": {"name": f"switchyard-peer-{p['name']}", "key": "key"}} for p in peers]
+out = {"spoke": {"peers": peers}, "switchyard": {"peerKeys": keys}}
+with open(out_path, "w") as f:
+    json.dump(out, f, indent=2)
+PY
+  helm upgrade cedana-token-factory "$CHARTS/cedana-token-factory" -n cedana-token-factory --reuse-values -f "$next_vals"
+  kubectl -n cedana-token-factory rollout restart deploy/switchyard deploy/tokenfactory
+  kubectl -n cedana-token-factory rollout status deploy/tokenfactory --timeout=300s
+  kubectl -n cedana-token-factory rollout status deploy/switchyard --timeout=300s
+  log "peer $PEER_NAME wired into $HOME_CLUSTER"
+}
+
 # Resizes the TPU pool to 1 node when it has none, and waits up to TPU_UP_TIMEOUT seconds (900)
 # for the node to have cedana.ai/ready=true. With --grow-pools a request wakes a Model at 0 TPU nodes
 # itself (scale-to-zero.org); this adds the node ahead of the request, so the wake skips the boot.
 cmd_tpu_up() {
+  use_cluster
   local start=$SECONDS deadline=$((SECONDS + ${TPU_UP_TIMEOUT:-900})) node_json
   if [[ -z "$(tpu_node_json)" ]]; then
     gcloud container clusters resize "$CLUSTER" --project "$PROJECT" --location "$ZONE" \
@@ -814,13 +1025,28 @@ cmd_park() {
 }
 
 cmd_down() {
-  kubectl delete -f "$DIR/gateway.yaml" --ignore-not-found 2>/dev/null || true
+  use_cluster
+  if [[ "$PEER" == "true" ]]; then
+    local pv_name
+    pv_name="$(kubectl -n cedana-system get pvc cedana-nfs-data -o jsonpath='{.spec.volumeName}' 2>/dev/null || true)"
+    kubectl -n cedana-system delete deploy/cedana-nfs --ignore-not-found --wait=true || true
+    kubectl -n cedana-system wait --for=delete pod -l app=cedana-nfs --timeout=120s 2>/dev/null || true
+    kubectl -n cedana-system delete pvc/cedana-nfs-data --ignore-not-found --wait=true || true
+    if [[ -n "$pv_name" ]]; then
+      kubectl wait --for=delete "pv/$pv_name" --timeout=180s 2>/dev/null || true
+    fi
+    gcloud compute addresses delete "${CLUSTER}-router-ip" "${CLUSTER}-switchyard-ip" --region "$REGION" --project "$PROJECT" --quiet 2>/dev/null || true
+  else
+    kubectl delete -f "$DIR/gateway.yaml" --ignore-not-found 2>/dev/null || true
+  fi
   helm -n cedana-system uninstall cedana --wait 2>/dev/null || true
   helm -n cedana-token-factory uninstall cedana-token-factory --wait 2>/dev/null || true
   gcloud container clusters delete "$CLUSTER" --project "$PROJECT" --location "$ZONE" --quiet || true
-  gcloud compute ssl-certificates delete "$GATEWAY_CERT_NAME" --global --project "$PROJECT" --quiet || true
-  gcloud compute addresses delete "$GATEWAY_IP_NAME" --global --project "$PROJECT" --quiet || true
-  gcloud filestore instances delete "$FILESTORE" --project "$PROJECT" --zone "$ZONE" --quiet || true
+  if [[ "$PEER" != "true" ]]; then
+    gcloud compute ssl-certificates delete "$GATEWAY_CERT_NAME" --global --project "$PROJECT" --quiet || true
+    gcloud compute addresses delete "$GATEWAY_IP_NAME" --global --project "$PROJECT" --quiet || true
+    gcloud filestore instances delete "$FILESTORE" --project "$PROJECT" --zone "$ZONE" --quiet || true
+  fi
   # Clusters of other regions pull from this repository: only the cluster of its region deletes it.
   if [[ "$AR_REGION" == "$REGION" ]]; then
     gcloud artifacts repositories delete "$AR_REPO" --project "$PROJECT" --location "$AR_REGION" --quiet || true

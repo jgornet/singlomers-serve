@@ -4,7 +4,19 @@
 # Secrets (CEDANA_AUTH_TOKEN, the Wasabi key) never go in this file.
 
 : "${PROJECT:?set PROJECT to the Google Cloud project id}"
-: "${GATEWAY_HOST:?set GATEWAY_HOST to the public DNS hostname for Switchyard}"
+export PEER="${PEER:-false}"
+export PEER_NAME="${PEER_NAME:-}"
+export PEER_DATA_CLASS="${PEER_DATA_CLASS:-internal}"
+export PEER_DATA_CLASSES="${PEER_DATA_CLASSES:-public,internal}"
+export HOME_CLUSTER="${HOME_CLUSTER:-singlomers-tf}"
+export HOME_ZONE="${HOME_ZONE:-us-central1-a}"
+export HOME_REGION="${HOME_REGION:-us-central1}"
+export SYSTEM_MACHINE_TYPE="${SYSTEM_MACHINE_TYPE:-e2-standard-4}"
+if [[ "$PEER" != "true" ]]; then
+  : "${GATEWAY_HOST:?set GATEWAY_HOST to the public DNS hostname for Switchyard}"
+else
+  export GATEWAY_HOST="${GATEWAY_HOST:-}"
+fi
 
 export REGION="${REGION:-us-central1}"
 export ZONE="${ZONE:-us-central1-a}"
@@ -86,11 +98,13 @@ export S3_REGION="${S3_REGION:-us-east-1}"
 export S3_ENV_FILE="${S3_ENV_FILE:-$HOME/Dropbox/GitHub/task-dashboard/.env}"
 export HUB_REPORTING="${HUB_REPORTING:-true}"
 
-export CHARTS="${CHARTS:-$HOME/Dropbox/GitHub/cedana-helm-charts/worktrees/feat/singlomer-mint}"
+export CHARTS="${CHARTS:-$HOME/Dropbox/GitHub/cedana-helm-charts/worktrees/feat/multi-cluster-routing}"
 # Commit tags of cedana/cedana-token-factory-test and cedana/cedana-switchyard-test.
 # Only gke.sh cedana needs them, so park, down and the other subcommands run without.
 export SPOKE_TAG="${SPOKE_TAG:-}"
 export SWITCHYARD_TAG="${SWITCHYARD_TAG:-}"
+export SWITCHYARD_SRC_IMAGE="${SWITCHYARD_SRC_IMAGE:-}"
+export SWITCHYARD_IMAGE="${SWITCHYARD_SRC_IMAGE:+${AR_REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/cedana-switchyard@${SWITCHYARD_SRC_IMAGE##*@}}"
 # The tag of the alpha build of cedana/cedana-helper-test. Only gke.sh cedana needs it.
 export CEDANA_HELPER_TAG="${CEDANA_HELPER_TAG:-}"
 # The commit tag of cedana/cedana-controller-test with the node-join ready sync and the GPU or TPU
