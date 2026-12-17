@@ -25,6 +25,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
 from singlomers_web.agent_format import (
+    build_training_agent_digest,
     iter_run_records_jsonl,
     parse_record_query,
     render_run_markdown,
@@ -188,7 +189,7 @@ async def list_models(request: Request):
 
 
 @api_router.put("/samples")
-async def put_sample(request: Request, name: str, min_counts: int = 20):
+async def put_sample(request: Request, name: str, min_counts: int = 20, compact: int = 0):
     state = request.app.state
     settings, store = state.settings, state.store
     if await asyncio.to_thread(used_bytes, settings.data_dir) >= settings.max_data_bytes:
@@ -221,23 +222,25 @@ async def put_sample(request: Request, name: str, min_counts: int = 20):
             "UPDATE samples SET created_by_user_id = COALESCE(created_by_user_id, ?) WHERE id = ?", actor, row["id"]
         )
         store.record_action(actor, "upload_sample", str(row["id"]))
+    if compact:  # an agent: no 320 KiB preview (designs/agent-mcp.org)
+        return format_sample(store, store.one("SELECT * FROM samples WHERE id = ?", row["id"]), compact=True)
     return row
 
 
 @api_router.get("/samples")
-async def list_samples(request: Request):
+async def list_samples(request: Request, compact: int = 0):
     store: Store = request.app.state.store
     rows = store.all("SELECT * FROM samples ORDER BY created_at DESC, id DESC")
-    return [format_sample(store, row) for row in rows]
+    return [format_sample(store, row, compact=bool(compact)) for row in rows]
 
 
 @api_router.get("/samples/{sample_id}")
-async def get_sample(request: Request, sample_id: str):
+async def get_sample(request: Request, sample_id: str, compact: int = 0):
     store: Store = request.app.state.store
     row = store.one("SELECT * FROM samples WHERE id = ?", sample_id)
     if row is None:
         return fail(404, f"unknown sample {sample_id!r}")
-    return format_sample(store, row)
+    return format_sample(store, row, compact=bool(compact))
 
 
 @api_router.get("/samples/{sample_id}/genes")
@@ -772,7 +775,7 @@ async def get_table_csv(run_id: int, request: Request, step: int | None = None):
 @api_router.get("/training")
 async def list_training_jobs(request: Request):
     tm: TrainingManager = request.app.state.training
-    return {"jobs": [format_training_job(r) for r in tm.store.list_training_jobs()]}
+    return {"jobs": [format_training_job(r, tm.store) for r in tm.store.list_training_jobs()]}
 
 
 @api_router.post("/training", status_code=201)
@@ -811,13 +814,22 @@ async def post_training_check(request: Request):
     return report.to_dict(include_stats=False)
 
 
+@api_router.get("/training/{job_id}/agent")
+async def get_training_agent(job_id: int, request: Request):
+    tm: TrainingManager = request.app.state.training
+    row = tm.store.get_training_job(job_id)
+    if not row:
+        return fail(404, f"no training job {job_id}")
+    return build_training_agent_digest(tm.store, row)
+
+
 @api_router.get("/training/{job_id}")
 async def get_training_job(job_id: int, request: Request):
     tm: TrainingManager = request.app.state.training
     row = tm.store.get_training_job(job_id)
     if not row:
         return fail(404, f"no training job {job_id}")
-    return format_training_job(row)
+    return format_training_job(row, tm.store)
 
 
 @api_router.post("/training/{job_id}/cancel")

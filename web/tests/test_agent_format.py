@@ -232,3 +232,54 @@ def test_t3_classification_payload_one_class_and_many(tmp_path: Path, classes: i
         }
     )
     assert af.digest_bytes(digest) <= af.MAX_AGENT_JSON_BYTES
+
+
+def test_t6_training_digest_keeps_the_last_milestone_and_the_cap(tmp_path: Path) -> None:
+    from singlomers_web.store import Store
+
+    store = Store(tmp_path / "web.db")
+    history = [{"epoch": i, "val_spearman": 0.1 + i / 100, "preempted": i in (7, 21)} for i in range(40)]
+    als = {"reconstruction": {"overall": {"trained_spearman": 0.61, "base_spearman": 0.52}}, "blob": "x" * 9000}
+    row = {
+        "id": 3,
+        "name": "als\\x00-run",
+        "recipe": "als-finetune",
+        "base_model": "cifm-test",
+        "state": "done",
+        "sample_ids": "[]",
+        "hyperparams": json.dumps({"max_gpu_seconds": 3600}),
+        "progress": json.dumps({"epoch": 39, "epochs": 40, "history": history}),
+        "metrics": json.dumps({"history": history, "als_eval": als}),
+        "sanity_report": None,
+        "preemptions": 2,
+        "recoveries": 2,
+    }
+    digest = af.build_training_agent_digest(store, row)
+    assert digest["schema"] == af.AGENT_TRAINING_SCHEMA and digest["classifier_id"] is None
+    assert len(json.dumps(digest).encode()) <= af.MAX_AGENT_TRAINING_BYTES
+    assert digest["eval_summary"]["als_spearman_delta"] == 0.09
+    assert "als_eval" not in digest["eval_summary"] and digest["truncated"] is True  # the first cut
+    milestones = digest["progress_summary"]["milestones"]
+    assert milestones[-1]["epoch"] == 39 and {7, 21} <= {m["epoch"] for m in milestones}
+    assert len(milestones) <= 12
+
+
+async def test_t5_compact_samples(tmp_path: Path) -> None:
+    h5ad = make_h5ad(tmp_path / "s.h5ad", cells=30, genes=8)
+    raw = make_h5ad(tmp_path / "raw.h5ad", cells=30, genes=8, raw_counts=True, seed=9)
+    app = create_app(Settings(data_dir=tmp_path / "data"))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as api:
+            hdr = {"Content-Type": "application/x-hdf5"}
+            put = await api.put("/api/samples?name=s.h5ad&compact=1", content=h5ad.read_bytes(), headers=hdr)
+            assert put.status_code in (200, 201), put.text
+            assert "preview" not in put.json()["summary"] and put.json()["ready_for_inference"] is True
+            raw_put = await api.put("/api/samples?name=raw.h5ad&compact=1", content=raw.read_bytes(), headers=hdr)
+            assert raw_put.json()["ready_for_inference"] is False and raw_put.json()["needs_preprocess"] is True
+            full = (await api.get("/api/samples")).json()
+            assert all("preview" in s["summary"] for s in full)
+            compact = (await api.get("/api/samples?compact=1")).json()
+            assert all("preview" not in s["summary"] for s in compact)
+            one = (await api.get(f"/api/samples/{put.json()['id']}?compact=1")).json()
+            assert "preview" not in one["summary"] and one["needs_preprocess"] is False
+            assert len(json.dumps(compact)) < len(json.dumps(full))

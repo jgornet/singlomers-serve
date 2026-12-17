@@ -23,6 +23,7 @@ from scipy.spatial import cKDTree
 from singlomers_web.samples import gene_slice, read_csc
 from singlomers_web.settings import Settings
 from singlomers_web.store import Store
+from singlomers_web.training import format_training_job
 
 AGENT_RUN_SCHEMA = "singlomers.agent_run.v1"
 AGENT_TRAINING_SCHEMA = "singlomers.agent_training.v1"
@@ -920,3 +921,55 @@ def collect_cell_records(
         index = lookup[name.lower()]
         cols[f"gene:{view['genes'][index]['id']}"] = gene_slice(folder / "columns" / "X.csc", index)
     return page_of(cols, cell_mask(cols, q), q, "index:asc")
+
+
+def build_training_agent_digest(store: Store, row: dict) -> dict:
+    job = format_training_job(row, store)
+    prog, met = job["progress"] or {}, job["metrics"] or {}
+    hist = list(met.get("history") or prog.get("history") or [])
+    if len(hist) > 12:
+        keep = {0, len(hist) // 4, len(hist) // 2, (3 * len(hist)) // 4, len(hist) - 1}  # the last one stays
+        extra = [i for i, h in enumerate(hist) if h.get("preempted") and i not in keep][: 12 - len(keep)]
+        hist = [hist[i] for i in sorted(keep | set(extra))]
+    eval_sum: dict = {}
+    if als := met.get("als_eval"):
+        ov = (als.get("reconstruction") or {}).get("overall") or {}
+        if "trained_spearman" in ov and "base_spearman" in ov:
+            eval_sum["als_spearman_delta"] = round(float(ov["trained_spearman"]) - float(ov["base_spearman"]), 4)
+        eval_sum["als_eval"] = als
+    elif "accuracy" in met:
+        eval_sum = {"accuracy": met["accuracy"], "macro_f1": met.get("macro_f1"), "classes": met.get("classes")}
+    digest = {
+        "schema": AGENT_TRAINING_SCHEMA,
+        "id": job["id"],
+        "name": sanitize_label(job["name"]),
+        "recipe": job["recipe"],
+        "base_model": job["base_model"],
+        "state": job["state"],
+        "classifier_id": job["classifier_id"],
+        "deployed_model": job.get("deployed_model"),
+        "preemptions": job.get("preemptions", 0),
+        "recoveries": job.get("recoveries", 0),
+        "gpu_budget": {"max_gpu_seconds": job["hyperparams"].get("max_gpu_seconds")},
+        "progress_summary": {
+            "epoch": prog.get("epoch"),
+            "epochs": prog.get("epochs"),
+            "val_spearman": prog.get("val_spearman"),
+            "val_loss": prog.get("val_loss"),
+            "milestones": hist,
+        },
+        "eval_summary": eval_sum,
+        "error": sanitize_label(job.get("error"), 500) or None,
+    }
+    # 3 fixed cuts. After the last one, each field that stays has a known size.
+    cuts = (
+        lambda: digest["eval_summary"].pop("als_eval", None),
+        lambda: digest["progress_summary"].update(milestones=[]),
+        lambda: digest["eval_summary"].pop("classes", None),
+    )
+    for cut in cuts:
+        if len(json.dumps(digest).encode("utf-8")) <= MAX_AGENT_TRAINING_BYTES:
+            break
+        cut()
+        digest["truncated"] = True
+    return digest
