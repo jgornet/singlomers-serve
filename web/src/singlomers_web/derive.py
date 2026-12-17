@@ -459,6 +459,11 @@ def compare_classification_obs(settings: Settings, run: dict, sample: dict, obs_
         raise KeyError(obs_col)
     truth_vals = [str(v) for v in obs[obs_col].tolist()]
     pred_vals = [pred_labels[int(i)] for i in pred_idx.tolist()]
+    return confusion_report(truth_vals, pred_vals, obs_col)
+
+
+def confusion_report(truth_vals: list[str], pred_vals: list[str], obs_col: str) -> dict:
+    """The confusion matrix, accuracy, macro-F1 and the per-class scores of predictions against a truth column."""
     if len(truth_vals) != len(pred_vals):
         raise ValueError("obs length does not match prediction length")
     labels = sorted(set(truth_vals) | set(pred_vals))
