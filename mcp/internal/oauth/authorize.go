@@ -70,7 +70,7 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 	if redirect == "" && len(c.RedirectURIs) == 1 {
 		redirect = c.RedirectURIs[0]
 	}
-	if !slices.Contains(c.RedirectURIs, redirect) {
+	if !redirectAllowed(c.RedirectURIs, redirect) {
 		s.refused(w, http.StatusBadRequest, "A redirect address that the client did not register")
 		return
 	}
