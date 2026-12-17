@@ -1,10 +1,27 @@
 <script lang="ts">
-  import { Play, Upload } from 'lucide-svelte'
+  import { Play, Plus, Upload, X } from 'lucide-svelte'
   import { getJson, send, uploadClassifierSkops } from '../lib/api'
   import { levelClass, needsPreprocess, preprocessSource } from '../lib/checks'
+  import {
+    buildClampSpec,
+    MAX_SIMULATION_STEPS,
+    parseClampSpec,
+    parseSimulationSteps,
+    type ClampRow,
+  } from '../lib/clamps'
   import { defaultRadius } from '../lib/models'
   import { bodyEstimate, END_STATES, runState, startRun } from '../lib/runs.svelte'
-  import type { AppConfig, ClassifierInfo, ModelInfo, PreFlightCheckResponse, Run, RunTask, Sample } from '../lib/types'
+  import type {
+    AppConfig,
+    ClassifierInfo,
+    ModelInfo,
+    PreFlightCheckResponse,
+    Run,
+    RunTask,
+    Sample,
+    SampleGenesResponse,
+    ViewGene,
+  } from '../lib/types'
   import { cn, formatBytes, statePillClass } from '../lib/utils'
   import PreprocessModal from './PreprocessModal.svelte'
 
@@ -44,6 +61,13 @@
   let numHops = $state('')
   let cellsPerBatch = $state('')
   let withCentreCells = $state(true)
+  let numSteps = $state('1')
+  let clampRows = $state<ClampRow[]>([])
+  let nextClampId = 1
+  let sampleGenes = $state<ViewGene[]>([])
+  let genesLoading = $state(false)
+  let activeGeneDropdown = $state<number | null>(null)
+  const geneCache = new Map<string, ViewGene[]>()
 
   let submitting = $state(false)
   let error = $state('')
@@ -64,6 +88,38 @@
       ? selectedSample.summary.obs.map((c) => c.name).filter((n) => n !== sampleKey)
       : [],
   )
+  const geneLabelById = $derived(
+    new Map(sampleGenes.map((g) => [g.id, g.symbol ? `${g.symbol} (${g.id})` : g.id])),
+  )
+  const simulationCheck = $derived.by(() => {
+    if (task !== 'simulation') return { spec: undefined as string | undefined, error: '' }
+    try {
+      parseSimulationSteps(numSteps)
+      const spec = buildClampSpec(clampRows)
+      return { spec, error: '' }
+    } catch (cause) {
+      return { spec: undefined, error: cause instanceof Error ? cause.message : String(cause) }
+    }
+  })
+
+  function addClampRow() {
+    const id = nextClampId++
+    clampRows = [...clampRows, { id, gene: '', mode: 'knockdown', customValue: '' }]
+    activeGeneDropdown = id
+  }
+
+  function removeClampRow(id: number) {
+    clampRows = clampRows.filter((r) => r.id !== id)
+    if (activeGeneDropdown === id) activeGeneDropdown = null
+  }
+
+  function matchingGenes(query: string): ViewGene[] {
+    const q = query.trim().toLowerCase()
+    const list = q
+      ? sampleGenes.filter((g) => g.id.toLowerCase().includes(q) || (g.symbol ?? '').toLowerCase().includes(q))
+      : sampleGenes
+    return list.slice(0, 40)
+  }
 
   function syncSampleDefaults(sample: Sample) {
     coordinatesKey = sample.summary.coordinates[0] ?? 'spatial'
@@ -97,6 +153,9 @@
           numHops = prefillRun.arguments.num_hops ?? ''
           cellsPerBatch = prefillRun.arguments.cells_per_batch ?? ''
           withCentreCells = prefillRun.arguments.with_centre_cells !== 'false'
+          numSteps = prefillRun.arguments.num_steps ?? '1'
+          clampRows = parseClampSpec(prefillRun.arguments.clamps ?? '', 1)
+          nextClampId = clampRows.length + 1
           return
         }
         const preferred = valid.find((s) => s.id === initialSampleId) ?? valid[0]
@@ -123,6 +182,36 @@
     radiusDefault = next
   })
 
+  $effect(() => {
+    if (task !== 'simulation' || !selectedSample) {
+      return
+    }
+    const cacheKey = `${selectedSample.id}:${geneKey}`
+    const cached = geneCache.get(cacheKey)
+    if (cached) {
+      sampleGenes = cached
+      return
+    }
+    let cancelled = false
+    genesLoading = true
+    getJson<SampleGenesResponse>(`/samples/${selectedSample.id}/genes?gene_key=${encodeURIComponent(geneKey)}`)
+      .then((res) => {
+        if (!cancelled) {
+          geneCache.set(cacheKey, res.genes)
+          sampleGenes = res.genes
+        }
+      })
+      .catch(() => {
+        if (!cancelled) sampleGenes = []
+      })
+      .finally(() => {
+        if (!cancelled) genesLoading = false
+      })
+    return () => {
+      cancelled = true
+    }
+  })
+
   function formArguments(): Record<string, unknown> {
     const args: Record<string, unknown> = {}
     const rVal = parseOptionalFloat(radius)
@@ -138,6 +227,12 @@
     const cbVal = parseOptionalInt(cellsPerBatch)
     if (cbVal !== undefined) args.cells_per_batch = cbVal
     if (task === 'embedding') args.with_centre_cells = withCentreCells
+    if (task === 'simulation') {
+      const stepsVal = parseSimulationSteps(numSteps)
+      if (stepsVal !== undefined) args.num_steps = stepsVal
+      const clampsVal = buildClampSpec(clampRows)
+      if (clampsVal !== undefined) args.clamps = clampsVal
+    }
     return args
   }
 
@@ -332,6 +427,149 @@
           </label>
         </div>
       </div>
+
+      {#if task === 'simulation'}
+        <div class="space-y-3 border-t border-border pt-3" data-testid="simulation-params">
+          <div class="grid grid-cols-1 items-center gap-2 sm:grid-cols-12">
+            <label for="run-num-steps" class="text-sm text-muted-foreground sm:col-span-3">Time steps</label>
+            <div class="flex flex-wrap items-center gap-2 sm:col-span-9">
+              <input
+                id="run-num-steps"
+                data-testid="sim-num-steps"
+                type="text"
+                inputmode="numeric"
+                bind:value={numSteps}
+                placeholder="1"
+                class="w-24 rounded-md border border-border bg-white px-2.5 py-1.5 text-sm tabular-nums"
+              />
+              <div class="flex items-center gap-1">
+                {#each ['1', '5', '10', '30'] as preset (preset)}
+                  <button
+                    type="button"
+                    class={cn(
+                      'rounded border px-2 py-0.5 text-xs tabular-nums transition-colors',
+                      numSteps.trim() === preset
+                        ? 'border-accent bg-accent/10 font-semibold text-accent'
+                        : 'border-border bg-white text-muted-foreground hover:bg-muted',
+                    )}
+                    onclick={() => (numSteps = preset)}
+                  >
+                    {preset}
+                  </button>
+                {/each}
+              </div>
+              <span class="text-xs text-muted-foreground">
+                1–{MAX_SIMULATION_STEPS}; intermediate steps are saved for playback
+              </span>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 items-start gap-2 sm:grid-cols-12">
+            <span class="pt-1 text-sm text-muted-foreground sm:col-span-3">Gene perturbation</span>
+            <div class="space-y-2 sm:col-span-9">
+              {#if clampRows.length === 0}
+                <p class="text-xs text-muted-foreground">
+                  None (unperturbed). Clamp 1 or more genes to a fixed log1p expression on every cell across all steps.
+                </p>
+              {:else}
+                <div class="space-y-2">
+                  {#each clampRows as row (row.id)}
+                    {@const matches = activeGeneDropdown === row.id ? matchingGenes(row.gene) : []}
+                    <div class="flex flex-wrap items-center gap-2" data-testid="clamp-row">
+                      <div class="relative min-w-44 flex-1">
+                        <input
+                          type="text"
+                          data-testid="clamp-gene-input"
+                          bind:value={row.gene}
+                          onfocus={() => (activeGeneDropdown = row.id)}
+                          onblur={() => setTimeout(() => { if (activeGeneDropdown === row.id) activeGeneDropdown = null }, 150)}
+                          placeholder={genesLoading ? 'Loading genes…' : 'Gene symbol or ID'}
+                          class="w-full rounded-md border border-border bg-white px-2.5 py-1.5 font-mono text-xs"
+                          autocomplete="off"
+                        />
+                        {#if activeGeneDropdown === row.id && matches.length > 0}
+                          <div
+                            class="absolute left-0 right-0 top-full z-20 mt-1 max-h-48 overflow-y-auto rounded-md border border-border bg-white shadow-md"
+                            data-testid="clamp-gene-dropdown"
+                          >
+                            {#each matches as g (g.id)}
+                              <button
+                                type="button"
+                                class="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs hover:bg-muted"
+                                onmousedown={(e) => {
+                                  e.preventDefault()
+                                  row.gene = g.id
+                                  activeGeneDropdown = null
+                                }}
+                              >
+                                <span class="font-mono font-medium">{g.symbol ?? g.id}</span>
+                                {#if g.symbol}
+                                  <span class="font-mono text-[11px] text-muted-foreground">{g.id}</span>
+                                {/if}
+                              </button>
+                            {/each}
+                          </div>
+                        {/if}
+                      </div>
+
+                      <select
+                        data-testid="clamp-mode-select"
+                        bind:value={row.mode}
+                        class="rounded-md border border-border bg-white px-2.5 py-1.5 text-xs"
+                      >
+                        <option value="knockdown">Knockdown (NKD, −9.21)</option>
+                        <option value="overexpress">Overexpress (1e4, +9.21)</option>
+                        <option value="custom">Custom (log1p)</option>
+                      </select>
+
+                      {#if row.mode === 'custom'}
+                        <input
+                          type="text"
+                          data-testid="clamp-value-input"
+                          bind:value={row.customValue}
+                          placeholder="0.0"
+                          class="w-20 rounded-md border border-border bg-white px-2 py-1.5 font-mono text-xs tabular-nums"
+                        />
+                      {/if}
+
+                      <button
+                        type="button"
+                        class="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+                        title="Remove perturbation"
+                        aria-label="Remove perturbation"
+                        onclick={() => removeClampRow(row.id)}
+                      >
+                        <X class="h-4 w-4" />
+                      </button>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  class="btn text-xs"
+                  data-testid="add-clamp-btn"
+                  onclick={addClampRow}
+                >
+                  <Plus class="h-3.5 w-3.5" />
+                  {clampRows.length === 0 ? 'Add gene perturbation' : 'Add another gene'}
+                </button>
+                {#if simulationCheck.spec}
+                  <span class="font-mono text-xs text-muted-foreground" data-testid="clamp-spec-preview">
+                    clamps={simulationCheck.spec}
+                  </span>
+                {/if}
+              </div>
+
+              {#if simulationCheck.error}
+                <p class="text-xs text-red-700" role="alert">{simulationCheck.error}</p>
+              {/if}
+            </div>
+          </div>
+        </div>
+      {/if}
 
       {#if task === 'classification'}
         <div class="grid grid-cols-1 items-start gap-2 sm:grid-cols-12">
@@ -549,6 +787,29 @@
                 {excludedObs.length ? `obs: ${excludedObs.join(', ')}` : 'none'}
               </td>
             </tr>
+            {#if task === 'simulation'}
+              <tr class="border-b border-border">
+                <td class="py-2 text-muted-foreground">Time steps</td>
+                <td class="py-2 text-right tabular-nums">{numSteps.trim() || '1'}</td>
+              </tr>
+              <tr class="border-b border-border">
+                <td class="py-2 text-muted-foreground">Perturbation</td>
+                <td class="py-2 text-right font-mono text-xs">
+                  {#if simulationCheck.spec}
+                    {clampRows
+                      .filter((r) => r.gene.trim())
+                      .map((r) => {
+                        const label = geneLabelById.get(r.gene.trim()) ?? r.gene.trim()
+                        const tok = r.mode === 'knockdown' ? 'NKD' : r.mode === 'overexpress' ? '1e4' : r.customValue.trim()
+                        return `${label}: ${tok}`
+                      })
+                      .join(' + ')}
+                  {:else}
+                    none
+                  {/if}
+                </td>
+              </tr>
+            {/if}
             <tr>
               <td class="py-2 text-muted-foreground">Runs ahead</td>
               <td class="py-2 text-right tabular-nums">{runsAhead}</td>
@@ -597,7 +858,7 @@
           <button
             type="submit"
             class="btn btn-accent"
-            disabled={submitting || !selectedSample || !model || hasBlockingError}
+            disabled={submitting || !selectedSample || !model || hasBlockingError || Boolean(simulationCheck.error)}
           >
             <Play class="h-4 w-4" />
             {submitting ? 'Starting…' : 'Start the run'}

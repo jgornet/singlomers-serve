@@ -311,6 +311,32 @@ export interface ViewGene {
   symbol: string | null
 }
 
+export interface SampleGenesResponse {
+  gene_key: string
+  genes: ViewGene[]
+}
+
+export interface SimulationClamp {
+  id: string
+  symbol: string | null
+  value: number
+  token: string
+}
+
+export interface SimulationScores {
+  cells: number
+  model: { gene_r: number | null; cell_r: number | null }
+  baseline: { gene_r: number | null; cell_r: number | null }
+}
+
+export interface SimulationStepView {
+  step: number
+  scores: SimulationScores
+  gene_r: {
+    model: (number | null)[]
+  }
+}
+
 export type ClassificationColorMode = 'pred_class' | 'confidence' | 'margin' | `prob:${number}`
 
 export interface ClassificationCompare {
@@ -331,11 +357,10 @@ export interface RunView {
   genes: ViewGene[]
   clusters?: { method: string; flavor: string; resolution: number; count: number }
   classification?: { labels: string[]; counts: number[]; mean_confidence: number }
-  scores?: {
-    cells: number
-    model: { gene_r: number | null; cell_r: number | null }
-    baseline: { gene_r: number | null; cell_r: number | null }
-  }
+  num_steps?: number
+  steps?: SimulationStepView[]
+  clamps?: SimulationClamp[]
+  scores?: SimulationScores
   gene_r?: {
     model: (number | null)[]
     baseline: (number | null)[]
