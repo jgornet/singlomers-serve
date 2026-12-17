@@ -126,6 +126,7 @@ def build_settings(argv: list[str] | None = None, env: dict[str, str] | None = N
         default_train_image=args.default_train_image,
         public_url=args.public_url.rstrip("/") if args.public_url else None,
         session_secret=environ.get("SESSION_SECRET") or None,
+        mcp_key=environ.get("MCP_KEY") or None,
         google_client_id=args.google_client_id or None,
         google_client_secret=environ.get("GOOGLE_CLIENT_SECRET") or None,
         github_client_id=args.github_client_id or None,

@@ -76,6 +76,17 @@ gateway:
 
 # The most stored values of the matrix of 1 Preprocess & QC call. A call at 240,000,000 values had a peak of 8,001 MB
 # (designs/qc-and-normalization.org, Measurement, Memory spike). Change it together with resources.limits.memory.
+# The OAuth 2.1 and MCP sidecar singlomers-mcp (designs/agent-mcp.org). GKE only: it needs gateway.enabled for its
+# HTTPRoute rule and auth.existingSecret for SERVER_KEY and MCP_KEY.
+mcp:
+  enabled: false
+  image:
+    repository: ""  # default: <image.repository>-mcp
+    tag: ""         # default: image.tag
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {memory: 256Mi}
+
 maxPreprocessNnz: 240000000
 
 resources:

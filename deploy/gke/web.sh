@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Deploys singlomers-web on the GKE singlomer Token Factory cluster of singlomer-gke.org.
 # kubectl must point at that cluster. The subcommands, in order:
-#   web.sh image         build web/Dockerfile at HEAD and push it to Artifact Registry
+#   web.sh image         build web/Dockerfile and mcp/Dockerfile at HEAD and push them to Artifact Registry
 #   web.sh workload      apply the Workload singlomers-web, Policy singlomers-trained, and viewer binding
-#   web.sh secrets       make the 2 Secrets (Workload key + S3 file, and Google + GitHub OAuth credentials)
+#   web.sh secrets       make the 2 Secrets (Workload key + S3 file, and OAuth credentials + SERVER_KEY + MCP_KEY)
 #   web.sh lifecycle     put the 7-day rule on runs/ of the bucket
 #   web.sh deploy        helm upgrade --install, then wait for the pod, the certificate and the host
 #   web.sh stage-dataset sync an LMDB bundle from S3/GCS onto Filestore NFS and register it
@@ -48,7 +48,8 @@ require_project() {
 
 cmd_image() {
   require_project
-  git -C "$ROOT" diff --quiet HEAD -- web || die "web/ has changes that are not in a commit"
+  local mcp_repo="${IMAGE_REPO}-mcp"
+  git -C "$ROOT" diff --quiet HEAD -- web mcp || die "web/ or mcp/ has changes that are not in a commit"
   gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
   # web/Dockerfile reads the private repository jgornet/singlomers through --mount=type=ssh. BUILD_SSH names the
   # agent (default) or a key file, as in default=$HOME/.ssh/id_ed25519. The key is in no layer of the image.
@@ -64,8 +65,12 @@ cmd_image() {
   fi
   docker buildx build --ssh "$ssh_spec" --load \
     -f "$ROOT/web/Dockerfile" -t "${IMAGE_REPO}:${IMAGE_TAG}" "$ROOT"
+  # The sidecar singlomers-mcp (designs/agent-mcp.org): the chart takes <image.repository>-mcp with the same tag.
+  docker buildx build --load --build-arg VERSION="$IMAGE_TAG" \
+    -f "$ROOT/mcp/Dockerfile" -t "${mcp_repo}:${IMAGE_TAG}" "$ROOT"
   docker push "${IMAGE_REPO}:${IMAGE_TAG}"
-  log "image: ${IMAGE_REPO}:${IMAGE_TAG}"
+  docker push "${mcp_repo}:${IMAGE_TAG}"
+  log "images: ${IMAGE_REPO}:${IMAGE_TAG} and ${mcp_repo}:${IMAGE_TAG}"
 }
 
 cmd_workload() {
@@ -122,6 +127,17 @@ cmd_secrets() {
     if [[ -z "$local_session" ]]; then
       local_session="$(openssl rand -base64 48 | tr -d '\n')"
     fi
+    # SERVER_KEY and MCP_KEY of singlomers-mcp (designs/agent-mcp.org): a second call keeps them.
+    keep_or_make() {
+      local value=""
+      if kubectl -n "$NAMESPACE" get secret singlomers-web-oauth >/dev/null 2>&1; then
+        value="$(kubectl -n "$NAMESPACE" get secret singlomers-web-oauth -o "jsonpath={.data.$1}" | base64 -d)"
+      fi
+      [[ -n "$value" ]] || value="$(openssl rand -base64 48 | tr -d '\n')"
+      printf '%s' "$value"
+    }
+    local_server_key="$(keep_or_make SERVER_KEY)"
+    local_mcp_key="$(keep_or_make MCP_KEY)"
 
     kubectl -n "$NAMESPACE" create secret generic singlomers-web-oauth \
       --from-literal=SESSION_SECRET="$local_session" \
@@ -129,9 +145,11 @@ cmd_secrets() {
       --from-literal=GOOGLE_CLIENT_SECRET="$GOOGLE_CLIENT_SECRET" \
       --from-literal=GITHUB_CLIENT_ID="$GITHUB_CLIENT_ID" \
       --from-literal=GITHUB_CLIENT_SECRET="$GITHUB_CLIENT_SECRET" \
+      --from-literal=SERVER_KEY="$local_server_key" \
+      --from-literal=MCP_KEY="$local_mcp_key" \
       --dry-run=client -o yaml | kubectl apply -f - >/dev/null
   )
-  log "Secret singlomers-web-oauth configured (Google + GitHub OAuth)"
+  log "Secret singlomers-web-oauth configured (Google + GitHub OAuth, SERVER_KEY and MCP_KEY)"
 }
 
 cmd_lifecycle() {
@@ -190,6 +208,11 @@ cmd_deploy() {
     sleep 15
   done
   log "https://${host} answers with Google + GitHub OAuth enabled"
+  until curl -fsS "https://${host}/.well-known/oauth-authorization-server" 2>/dev/null | jq -e '.issuer' >/dev/null 2>&1; do
+    (( $(date +%s) <= deadline )) || die "timed out waiting for the OAuth metadata of singlomers-mcp on https://${host}"
+    sleep 15
+  done
+  log "https://${host}/mcp answers through singlomers-mcp"
 }
 
 cmd_stage_dataset() {

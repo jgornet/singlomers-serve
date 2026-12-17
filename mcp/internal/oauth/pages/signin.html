@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in to connect</title>{{template "style"}}</head>
+<body><main>
+<h1>Sign in to connect {{.ClientName}}</h1>
+<div class="sub">https://{{.Host}}/mcp</div>
+<div class="box">
+  <div class="row"><span class="label">Client</span><span class="value">{{.ClientName}}</span></div>
+</div>
+<div class="hint">Sign in to singlomers.com first. You then come back to this page and choose what the client can do.</div>
+<div class="buttons">{{range .Providers}}<a class="button primary" href="{{.URL}}">Continue with {{.Name}}</a>{{else}}<span class="hint">No sign-in is configured on this server.</span>{{end}}</div>
+</main></body>
+</html>

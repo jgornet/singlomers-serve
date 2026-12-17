@@ -167,6 +167,25 @@ async def _run_t23_t24(tmp_path: Path) -> None:
             assert np.allclose(np.frombuffer(margin_bytes, dtype="<f4"), 0.7)
             assert np.frombuffer(prob0_bytes, dtype="<f4").shape == (30,)
 
+            # agent-mcp T3: the digest of a classification, with the comparison of the obs column that matches.
+            digest = json.loads((tmp_path / "data" / "runs" / str(rid) / "agent.json").read_text())
+            cls = digest["classification"]
+            assert cls["classifier"]["id"] == clf_id and cls["classifier"]["class_count"] == 3
+            assert cls["summary"]["cells"] == 30 and cls["summary"]["low_confidence_cells_lt_0_5"] == 0
+            assert sum(item["cells"] for item in cls["per_class"]) == 30
+            assert cls["top_confusion_boundaries"] == []  # each margin is 0.7: no pair is ambiguous
+            assert [c["obs"] for c in cls["auto_obs_comparisons"]] == ["cell_type"]
+            assert cls["auto_obs_comparisons"][0]["accuracy"] == 0.9
+            assert len(cls["auto_obs_comparisons"][0]["top_confusions"]) == 3
+
+            recs = await api.get(f"/api/runs/{rid}/records.jsonl?pred_class=immune&max_margin=0.9&sort=confidence:desc")
+            assert recs.status_code == 200, recs.text
+            lines = [json.loads(line) for line in recs.text.splitlines()]
+            assert lines[0]["_meta"]["scope"] == "cells" and lines[0]["_meta"]["total_matching"] == len(lines) - 1
+            assert len(lines) > 1 and all(row["pred_class"] == "immune" for row in lines[1:])
+            served = (await api.get(f"/api/runs/{rid}/agent")).json()
+            assert served["run"]["state"] == "done" and served["run"]["classifier_id"] == clf_id
+
             # T24: Ground-truth obs comparison.
             cmp_res = await api.get(f"/api/runs/{rid}/compare?obs=cell_type")
             assert cmp_res.status_code == 200, cmp_res.text

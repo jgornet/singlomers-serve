@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -94,6 +95,7 @@ def derive_embedding(folder: Path, cells: int, resolution: float = 1.0) -> dict:
     graph = holder.obsp["connectivities"].tocsr()
     scipy.sparse.save_npz(folder / "graph.npz", graph)
     np.save(folder / "pca.npy", components)  # the annotated download reads it
+    np.save(folder / "pca_var.npy", np.asarray(pca.explained_variance_ratio_, dtype=np.float32))
     np.save(folder / "umap.npy", holder.obsm["X_umap"].astype(np.float32))
     columns = folder / "columns"
     write_column(columns, "umap_1", holder.obsm["X_umap"][:, 0], "<f4")
@@ -120,8 +122,25 @@ def derive_embedding(folder: Path, cells: int, resolution: float = 1.0) -> dict:
     }
 
 
-def clusters_again(folder: Path, resolution: float) -> dict:
-    """Compute the column `cluster` again from graph.npz, and write the new part of view.json."""
+def write_digest_or_log(settings: Settings, store: Store, run_id: int) -> None:
+    """Write agent.json. A fault does not fail the caller: the first read of the digest builds the file again."""
+    from singlomers_web.agent_format import write_run_agent_digest
+
+    try:
+        write_run_agent_digest(settings, store, run_id)
+    except Exception:
+        logging.getLogger(__name__).exception("agent.json of run %s is not written", run_id)
+        (settings.data_dir / "runs" / str(run_id) / "agent.json").unlink(missing_ok=True)  # no stale digest stays
+
+
+def clusters_again(
+    folder: Path,
+    resolution: float,
+    settings: Settings | None = None,
+    store: Store | None = None,
+    run_id: int | None = None,
+) -> dict:
+    """Compute the column `cluster` again from graph.npz, and refresh view.json and agent.json."""
     labels = leiden(scipy.sparse.load_npz(folder / "graph.npz"), resolution)
     write_column(folder / "columns", "cluster", labels, "<u2")
     view = json.loads((folder / "view.json").read_text())
@@ -131,6 +150,8 @@ def clusters_again(folder: Path, resolution: float) -> dict:
         if column["name"] == "cluster":
             column["categories"] = [str(i) for i in range(count)]
     write_json(folder / "view.json", view)  # a write to a temporary file, then os.replace
+    if settings is not None and store is not None and run_id is not None:
+        write_digest_or_log(settings, store, run_id)
     return view["clusters"]
 
 
@@ -286,6 +307,7 @@ def derive_simulation(
 
     if num_steps > 1:
         write_column(folder / "columns", "cell_r", last_cell_r, "<f4")
+    write_column(folder / "columns", "baseline_cell_r", baseline_cell_r, "<f4")
     write_column(folder / "columns", "neighbours", np.minimum(number, 65_535), "<u2")
     np.save(folder / "gene_r.npy", np.stack([last_gene_r, baseline_gene_r]).astype(np.float32))
 
@@ -507,6 +529,7 @@ def derive(settings: Settings, store: Store, run_id: int, body: Path) -> None:
         },
     }
     write_json(folder / "view.json", view)
+    write_digest_or_log(settings, store, run_id)
 
 
 def run_column(settings: Settings, run: dict, name: str) -> bytes:

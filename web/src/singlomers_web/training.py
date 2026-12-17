@@ -113,13 +113,15 @@ def default_hyperparams(recipe: str, hyper: dict) -> dict:
     return out
 
 
-def format_training_job(row: dict) -> dict:
+def format_training_job(row: dict, store: Store | None = None) -> dict:
     out = dict(row)
     out["sanity_report"] = json.loads(row["sanity_report"]) if row.get("sanity_report") else None
     out["sample_ids"] = json.loads(row["sample_ids"])
     out["hyperparams"] = json.loads(row["hyperparams"])
     out["progress"] = json.loads(row["progress"]) if row.get("progress") else None
     out["metrics"] = json.loads(row["metrics"]) if row.get("metrics") else None
+    clf = store.one("SELECT id FROM classifiers WHERE job_id = ? LIMIT 1", row["id"]) if store else None
+    out["classifier_id"] = clf["id"] if clf else None
     return out
 
 
@@ -258,7 +260,7 @@ class TrainingManager:
         if report is not None:
             self.store.set_training_job(job_id, sanity_report=json.dumps(report.to_dict(include_stats=False)))
         self._spawn(self.submit(job_id))
-        return format_training_job(self.store.get_training_job(job_id))
+        return format_training_job(self.store.get_training_job(job_id), self.store)
 
     async def check_preflight(self, payload: dict) -> SanityReport:
         """The checks of a training form: the .h5ad samples, or the files of a registered NFS LMDB dataset."""
@@ -768,7 +770,7 @@ class TrainingManager:
         self.store.set_training_job(job_id, state="cancelled")
         if job.get("scavenger_name") and self.settings.spoke_url:
             await self.client.delete_scavenger(job["scavenger_name"])
-        return format_training_job(self.store.get_training_job(job_id))
+        return format_training_job(self.store.get_training_job(job_id), self.store)
 
     async def delete(self, job_id: int) -> None:
         job = self.store.get_training_job(job_id)
@@ -828,7 +830,7 @@ class TrainingManager:
         spec["tolerations"] = tolerations
         await self.client.create_model(target, spec, start=True)
         self.store.set_training_job(job_id, deployed_model=target)
-        return format_training_job(self.store.get_training_job(job_id))
+        return format_training_job(self.store.get_training_job(job_id), self.store)
 
     async def undeploy_model(self, job_id: int) -> dict:
         job = self.store.get_training_job(job_id)
@@ -839,7 +841,7 @@ class TrainingManager:
             raise TrainingError(409, f"training job {job_id} is not deployed")
         await self.client.delete_model(alias)
         self.store.set_training_job(job_id, deployed_model=None)
-        return format_training_job(self.store.get_training_job(job_id))
+        return format_training_job(self.store.get_training_job(job_id), self.store)
 
     def build_download_tarball(self, job_id: int) -> tuple[Path, str]:
         job = self.store.get_training_job(job_id)

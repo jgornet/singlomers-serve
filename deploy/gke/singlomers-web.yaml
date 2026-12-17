@@ -49,3 +49,8 @@ gateway:
   existing:
     name: switchyard-gateway
     namespace: cedana-token-factory
+
+# The OAuth 2.1 and MCP sidecar singlomers-mcp on :8081 (designs/agent-mcp.org). deploy/gke/web.sh builds its
+# image as <image.repository>-mcp with the same tag, and web.sh secrets keeps SERVER_KEY and MCP_KEY.
+mcp:
+  enabled: true

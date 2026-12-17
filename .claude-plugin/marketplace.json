@@ -1,0 +1,14 @@
+{
+  "name": "singlomers",
+  "description": "The singlomers plugin: the remote MCP server of https://singlomers.com and its workflow skills",
+  "owner": {
+    "name": "jgornet"
+  },
+  "plugins": [
+    {
+      "name": "singlomers",
+      "source": "./",
+      "description": "Remote Streamable HTTP MCP connector and the singlomers-inference and singlomers-training skills"
+    }
+  ]
+}

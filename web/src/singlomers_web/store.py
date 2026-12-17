@@ -367,6 +367,9 @@ class Store:
             now,
         )
 
+    def get_user(self, user_id: int) -> dict | None:
+        return self.one("SELECT * FROM users WHERE id = ?", user_id)
+
     def record_action(self, user_id: int | None, action: str, target: str) -> None:
         if user_id is None:
             return

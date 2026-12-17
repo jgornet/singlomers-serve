@@ -326,6 +326,17 @@ def test_t19_t20_t21_t22_training_lifecycle_preemption_recovery_deploy_and_cpu_c
         assert cur["metrics"]["accuracy"] >= 0.9
         clfs = client.get("/api/classifiers").json()["classifiers"]
         assert any(c["name"] == "breast-cls" and c["hidden_size"] == 16 for c in clfs)
+        # agent-mcp T6: the classifier of the job, and the training digest
+        made = next(c for c in clfs if c["name"] == "breast-cls")
+        assert cur["classifier_id"] == made["id"]
+        assert any(j["classifier_id"] == made["id"] for j in client.get("/api/training").json()["jobs"])
+        agent = client.get(f"/api/training/{cls_jid}/agent")
+        assert agent.status_code == 200, agent.text
+        tdig = agent.json()
+        assert tdig["schema"] == "singlomers.agent_training.v1" and tdig["classifier_id"] == made["id"]
+        assert tdig["eval_summary"]["accuracy"] >= 0.9
+        assert len(agent.content) <= 8192
+        assert client.get("/api/training/99999/agent").status_code == 404
 
         # Upload a valid .skops classifier and verify untrusted/corrupt rejection.
         pipe = make_pipeline(StandardScaler(), LogisticRegression(class_weight="balanced")).fit(emb, ["a", "b"] * 40)

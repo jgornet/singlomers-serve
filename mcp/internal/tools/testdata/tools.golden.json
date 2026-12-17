@@ -1,0 +1,1037 @@
+[
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "Analyze run"
+    },
+    "description": "Re-cluster an embedding run at a new Leiden resolution, or compare a classification run with an obs column of true labels.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "compareObs": {
+          "description": "obs column with the true labels of a classification run.",
+          "type": "string"
+        },
+        "resolution": {
+          "description": "New Leiden resolution 0.1..5 of an embedding run.",
+          "type": [
+            "null",
+            "number"
+          ]
+        },
+        "runId": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "runId"
+      ],
+      "type": "object"
+    },
+    "name": "singlomers_analyze_run",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "title": "Analyze run"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "Cancel run"
+    },
+    "description": "Cancel an active run, or delete a run and its files.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "delete": {
+          "description": "Delete the run and its files instead of a cancel.",
+          "type": "boolean"
+        },
+        "runId": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "runId"
+      ],
+      "type": "object"
+    },
+    "name": "singlomers_cancel_run",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "title": "Cancel run"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "Delete sample"
+    },
+    "description": "Delete a sample and its files.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "sampleId": {
+          "description": "The sample ID.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sampleId"
+      ],
+      "type": "object"
+    },
+    "name": "singlomers_delete_sample",
+    "outputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "deleted": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "title": "Delete sample"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "Get run"
+    },
+    "description": "1 run. It holds up to waitSeconds (0..55) until the run ends. A done run has its agent digest (singlomers.agent_run.v1, 16 KiB or less) or digestError.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "includeMarkdown": {
+          "description": "Also include rendered report.md text when state is done.",
+          "type": "boolean"
+        },
+        "runId": {
+          "description": "Numeric run ID returned by singlomers_start_run.",
+          "type": "integer"
+        },
+        "waitSeconds": {
+          "description": "Hold up to 0..55 seconds (default 25) until the run reaches done, failed, or cancelled.",
+          "type": [
+            "null",
+            "integer"
+          ]
+        }
+      },
+      "required": [
+        "runId"
+      ],
+      "type": "object"
+    },
+    "name": "singlomers_get_run",
+    "outputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "digest": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "digestError": {
+          "type": "string"
+        },
+        "hint": {
+          "type": "string"
+        },
+        "reportMarkdown": {
+          "type": "string"
+        },
+        "run": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "stillActive": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "title": "Get run"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "Get sample"
+    },
+    "description": "1 sample by sampleId, or the sample that the upload of a ticketId made.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "sampleId": {
+          "description": "The sample ID.",
+          "type": "string"
+        },
+        "ticketId": {
+          "description": "The ticketId of singlomers_prepare_upload: the sample that its upload made.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "singlomers_get_sample",
+    "outputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "hint": {
+          "type": "string"
+        },
+        "sample": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "title": "Get sample"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "Get training"
+    },
+    "description": "1 training job as its digest (singlomers.agent_training.v1), held up to waitSeconds (0..55); or 1 page of jobs when jobId is omitted. preempted is an active state.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "jobId": {
+          "description": "The job. Omit it to list the jobs.",
+          "type": [
+            "null",
+            "integer"
+          ]
+        },
+        "limit": {
+          "description": "Rows of the list: 1..100 (default 20).",
+          "type": [
+            "null",
+            "integer"
+          ]
+        },
+        "offset": {
+          "type": [
+            "null",
+            "integer"
+          ]
+        },
+        "waitSeconds": {
+          "description": "Hold up to 0..55 seconds (default 45) until the job is done, failed, or cancelled. A preempted job is active.",
+          "type": [
+            "null",
+            "integer"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "name": "singlomers_get_training",
+    "outputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "hint": {
+          "type": "string"
+        },
+        "job": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "jobs": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": [
+            "null",
+            "array"
+          ]
+        },
+        "stillActive": {
+          "type": "boolean"
+        },
+        "total": {
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "title": "Get training"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "List models"
+    },
+    "description": "The models of the Token Factory with their state (a cold GPU model can take 509 s to wake) and kind: base or fine-tuned (ft-*).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "type": "object"
+    },
+    "name": "singlomers_list_models",
+    "outputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "listError": {
+          "type": "string"
+        },
+        "models": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": [
+            "null",
+            "array"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "title": "List models"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "List runs"
+    },
+    "description": "1 page of run summaries, newest first. singlomers_get_run gives the arguments and the digest of 1 run.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "activeOnly": {
+          "description": "Only the runs that are not done, failed or cancelled.",
+          "type": "boolean"
+        },
+        "limit": {
+          "description": "Rows of the page: 1..100 (default 20).",
+          "type": [
+            "null",
+            "integer"
+          ]
+        },
+        "offset": {
+          "description": "Rows to skip (default 0). The newest run is first.",
+          "type": [
+            "null",
+            "integer"
+          ]
+        },
+        "sampleId": {
+          "description": "Only the runs of this sample.",
+          "type": "string"
+        },
+        "task": {
+          "description": "Only 'embedding', 'simulation' or 'classification' runs.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "singlomers_list_runs",
+    "outputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "runs": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": [
+            "null",
+            "array"
+          ]
+        },
+        "total": {
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "title": "List runs"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "List samples"
+    },
+    "description": "1 page of the samples, newest first, without their scatter preview. ready_for_inference and needs_preprocess say what to do next.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "description": "Rows of the page: 1..100 (default 20).",
+          "type": [
+            "null",
+            "integer"
+          ]
+        },
+        "offset": {
+          "description": "Rows to skip (default 0).",
+          "type": [
+            "null",
+            "integer"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "name": "singlomers_list_samples",
+    "outputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "samples": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": [
+            "null",
+            "array"
+          ]
+        },
+        "total": {
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "title": "List samples"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "List training resources"
+    },
+    "description": "The training recipes, the GPU budget cap, the registered datasets and the classifiers.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "type": "object"
+    },
+    "name": "singlomers_list_training_resources",
+    "outputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "classifiers": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": [
+            "null",
+            "array"
+          ]
+        },
+        "datasets": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": [
+            "null",
+            "array"
+          ]
+        },
+        "maxGpuSecondsCap": true,
+        "recipes": {
+          "items": true,
+          "type": [
+            "null",
+            "array"
+          ]
+        },
+        "trainingEnabled": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "title": "List training resources"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "Manage training"
+    },
+    "description": "cancel or delete a job, deploy its model as ft-\u003calias\u003e or undeploy it, or delete a classifier.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "description": "One of: 'cancel', 'delete', 'deploy', 'undeploy', or 'delete_classifier'.",
+          "type": "string"
+        },
+        "alias": {
+          "description": "Optional model alias for 'deploy' (slugified with ft- prefix).",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "classifierId": {
+          "description": "Classifier ID when action is 'delete_classifier'.",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "jobId": {
+          "description": "Training job ID (required except for delete_classifier).",
+          "type": [
+            "null",
+            "integer"
+          ]
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "type": "object"
+    },
+    "name": "singlomers_manage_training",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "title": "Manage training"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "Prepare download"
+    },
+    "description": "A single-use URL and a curl command for 1 artifact of a run, sample or training job. It expires in 15 minutes. The file never goes through this tool.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact": {
+          "description": "run: output, annotated_h5ad, table_csv, view, agent_json, report_md. sample: file. training: model.",
+          "type": "string"
+        },
+        "filename": {
+          "description": "Local file for curl -o (default: the name that singlomers.com gives).",
+          "type": "string"
+        },
+        "id": {
+          "description": "The run ID, sample ID or training job ID.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "'run', 'sample' or 'training'.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "artifact"
+      ],
+      "type": "object"
+    },
+    "name": "singlomers_prepare_download",
+    "outputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "curlCommand": {
+          "type": "string"
+        },
+        "downloadUrl": {
+          "type": "string"
+        },
+        "expiresAt": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "title": "Prepare download"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "Prepare upload"
+    },
+    "description": "A single-use URL for 1 file: a curl command, and a browser page for a client with no shell. It expires in 30 minutes. Then call singlomers_get_sample with ticketId.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "baseModel": {
+          "description": "Optional base model name when kind is 'classifier'.",
+          "type": [
+            "null",
+            "string"
+          ]
+        },
+        "filename": {
+          "description": "Local file name used to determine format (.h5ad, .zip, .tar, .tar.gz, .tgz, or .skops).",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Upload target: 'sample' (.h5ad or Xenium archive) or 'classifier' (.skops).",
+          "type": "string"
+        },
+        "minCounts": {
+          "description": "Minimum transcript counts for Xenium archive conversion (default 20).",
+          "type": [
+            "null",
+            "integer"
+          ]
+        },
+        "name": {
+          "description": "Display name on singlomers.com. Defaults to filename.",
+          "type": [
+            "null",
+            "string"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "filename"
+      ],
+      "type": "object"
+    },
+    "name": "singlomers_prepare_upload",
+    "outputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "browserUploadUrl": {
+          "type": "string"
+        },
+        "curlCommand": {
+          "type": "string"
+        },
+        "expiresAt": {
+          "type": "string"
+        },
+        "format": {
+          "type": "string"
+        },
+        "hint": {
+          "type": "string"
+        },
+        "maxBytes": {
+          "type": "integer"
+        },
+        "ticketId": {
+          "type": "string"
+        },
+        "uploadUrl": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "title": "Prepare upload"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "Preprocess \u0026 QC"
+    },
+    "description": "Preprocess \u0026 QC of a raw sample: dryRun gives the report; a run stores a derived CP10K log1p sample (1 hop from the raw sample).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "coordinatesKey": {
+          "description": "obsm key of the coordinates (default spatial).",
+          "type": "string"
+        },
+        "dryRun": {
+          "description": "Only report what Preprocess \u0026 QC would do.",
+          "type": "boolean"
+        },
+        "geneKey": {
+          "description": "var column of the gene IDs, if not the index.",
+          "type": "string"
+        },
+        "normalization": {
+          "additionalProperties": true,
+          "description": "Normalization overrides.",
+          "type": "object"
+        },
+        "preset": {
+          "description": "QC preset: 'visium', 'xenium', 'minimal' or 'custom' (the default).",
+          "type": "string"
+        },
+        "qc": {
+          "additionalProperties": true,
+          "description": "QC overrides.",
+          "type": "object"
+        },
+        "sampleId": {
+          "description": "The raw sample.",
+          "type": "string"
+        },
+        "sampleKey": {
+          "description": "obs column of the sections, if any.",
+          "type": "string"
+        },
+        "targetModel": {
+          "description": "Model whose gene vocabulary the derived sample keeps.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sampleId"
+      ],
+      "type": "object"
+    },
+    "name": "singlomers_preprocess_sample",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "title": "Preprocess \u0026 QC"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "Query run records"
+    },
+    "description": "Filtered, sorted rows of cells or genes of a done run (1..500 rows), for a question that the digest does not answer.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "bbox": {
+          "description": "min_x,min_y,max_x,max_y.",
+          "type": "string"
+        },
+        "cluster": {
+          "description": "Cells of 1 Leiden cluster; with scope genes, the fold change of each gene in it.",
+          "type": [
+            "null",
+            "integer"
+          ]
+        },
+        "genes": {
+          "description": "Gene symbols or IDs (8 or fewer with scope cells).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "null",
+            "array"
+          ]
+        },
+        "limit": {
+          "description": "Rows: 1..500 (default 50).",
+          "type": [
+            "null",
+            "integer"
+          ]
+        },
+        "maxCellR": {
+          "type": [
+            "null",
+            "number"
+          ]
+        },
+        "maxConfidence": {
+          "type": [
+            "null",
+            "number"
+          ]
+        },
+        "maxMargin": {
+          "type": [
+            "null",
+            "number"
+          ]
+        },
+        "minCellR": {
+          "type": [
+            "null",
+            "number"
+          ]
+        },
+        "minConfidence": {
+          "type": [
+            "null",
+            "number"
+          ]
+        },
+        "minDeltaR": {
+          "type": [
+            "null",
+            "number"
+          ]
+        },
+        "minMean": {
+          "type": [
+            "null",
+            "number"
+          ]
+        },
+        "minRModel": {
+          "type": [
+            "null",
+            "number"
+          ]
+        },
+        "obsFilter": {
+          "description": "\u003cobs column\u003e:\u003cvalue\u003e.",
+          "type": "string"
+        },
+        "offset": {
+          "type": [
+            "null",
+            "integer"
+          ]
+        },
+        "predClass": {
+          "description": "Cells of 1 predicted class.",
+          "type": "string"
+        },
+        "runId": {
+          "description": "The run.",
+          "type": "integer"
+        },
+        "scope": {
+          "description": "'cells' or 'genes' (default: genes for a simulation, else cells).",
+          "type": "string"
+        },
+        "section": {
+          "description": "Cells of 1 sample_key section.",
+          "type": "string"
+        },
+        "sort": {
+          "description": "\u003cfield\u003e:asc|desc, such as r_model:desc or gene:\u003cid\u003e:desc.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "runId"
+      ],
+      "type": "object"
+    },
+    "name": "singlomers_query_run_records",
+    "outputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "meta": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "records": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": [
+            "null",
+            "array"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "title": "Query run records"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "Start run"
+    },
+    "description": "Queue an embedding, simulation or classification run, or only check it with dryRun. Poll with singlomers_get_run.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "arguments": {
+          "additionalProperties": true,
+          "description": "Pipeline arguments, such as radius (150 for Visium, 20 for subcellular) and with_centre_cells.",
+          "type": "object"
+        },
+        "classifierId": {
+          "description": "Classifier for a classification run.",
+          "type": "string"
+        },
+        "dryRun": {
+          "description": "Only run the pre-flight checks: no model is woken.",
+          "type": "boolean"
+        },
+        "input": {
+          "additionalProperties": true,
+          "description": "coordinates_key (default spatial), gene_key (default index), sample_key, normalize.",
+          "type": "object"
+        },
+        "model": {
+          "description": "Model name from singlomers_list_models.",
+          "type": "string"
+        },
+        "sampleId": {
+          "description": "A sample that is CP10K log1p (ready_for_inference).",
+          "type": "string"
+        },
+        "task": {
+          "description": "'embedding', 'simulation' or 'classification'.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sampleId",
+        "model",
+        "task"
+      ],
+      "type": "object"
+    },
+    "name": "singlomers_start_run",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "title": "Start run"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false,
+      "title": "Start training"
+    },
+    "description": "Start a training job on a Scavenger GPU pod, or only check it with dryRun. Poll with singlomers_get_training.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "baseModel": {
+          "description": "Base model (none for als-pretrain).",
+          "type": "string"
+        },
+        "datasetId": {
+          "type": "string"
+        },
+        "dryRun": {
+          "description": "Only run the pre-flight checks.",
+          "type": "boolean"
+        },
+        "hyperparams": {
+          "additionalProperties": true,
+          "description": "Such as max_gpu_seconds, or embedding_run_id and label_key for classifier-fit (with_centre_cells false).",
+          "type": "object"
+        },
+        "name": {
+          "description": "1 to 80 characters.",
+          "type": "string"
+        },
+        "recipe": {
+          "description": "'fine-tune', 'als-finetune', 'als-pretrain' or 'classifier-fit'.",
+          "type": "string"
+        },
+        "sampleIds": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "null",
+            "array"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "recipe"
+      ],
+      "type": "object"
+    },
+    "name": "singlomers_start_training",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "title": "Start training"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "Status"
+    },
+    "description": "The limits and features of singlomers.com, the models with their state, and the counts of active runs and training jobs.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "type": "object"
+    },
+    "name": "singlomers_status",
+    "outputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "activeRuns": {
+          "type": "integer"
+        },
+        "activeTraining": {
+          "type": "integer"
+        },
+        "config": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "models": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": [
+            "null",
+            "array"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "title": "Status"
+  }
+]

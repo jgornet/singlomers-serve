@@ -33,6 +33,7 @@ from singlomers.data.preprocessing import (
     read_h5ad_slots,
 )
 from singlomers.data.sanity import check_common_inputs, gene_id_stats, public_stats, read_column, scan_h5ad_stats
+from singlomers.data.scale import CP10K_STATES
 
 from singlomers_web.settings import Settings
 from singlomers_web.store import Store
@@ -118,6 +119,15 @@ def write_csc(matrix_path: Path, matrix: scipy.sparse.spmatrix | np.ndarray) -> 
     np.save(matrix_path / "indptr.npy", csc.indptr.astype("<i8", copy=False))
     np.save(matrix_path / "indices.npy", csc.indices.astype("<i4", copy=False))
     np.save(matrix_path / "data.npy", csc.data.astype("<f4", copy=False))
+
+
+def read_csc(matrix_path: Path) -> scipy.sparse.csc_matrix:
+    """All of a CSC copy that `write_csc` wrote. A file that is not there gives FileNotFoundError."""
+    shape = tuple(int(v) for v in np.load(matrix_path / "shape.npy"))
+    data = np.load(matrix_path / "data.npy", mmap_mode="r")
+    indices = np.load(matrix_path / "indices.npy", mmap_mode="r")
+    indptr = np.load(matrix_path / "indptr.npy", mmap_mode="r")
+    return scipy.sparse.csc_matrix((data, indices, indptr), shape=shape)
 
 
 def gene_slice(matrix_path: Path, index: int) -> np.ndarray:
@@ -207,12 +217,20 @@ def scan_summary(path: Path, gene_key: str | None) -> dict:
     }
 
 
-def format_sample(store: Store, row: dict) -> dict:
-    """Hydrate JSON columns and run count for API responses."""
+def format_sample(store: Store, row: dict, *, compact: bool = False) -> dict:
+    """Hydrate JSON columns and run count for API responses.
+
+    `compact` leaves out summary.preview (20,000 points, about 320 KiB) for an agent (designs/agent-mcp.org).
+    """
     counts = store.one("SELECT COUNT(*) AS n FROM runs WHERE sample_id = ?", row["id"])
     summary = json.loads(row["summary"])
     for check in summary.get("checks") or []:  # a row stored before the sanity checks uses the key "check"
         check.setdefault("code", check.get("check"))
+    scale = summary.get("detected_scale")
+    has_error = any(c.get("level") == "error" for c in (summary.get("checks") or []))
+    ready = scale in CP10K_STATES and not has_error  # the scales that strict_scale lets run
+    if compact:
+        summary = {key: value for key, value in summary.items() if key != "preview"}
     preprocessing = row.get("preprocessing")
     return {
         "id": row["id"],
@@ -222,6 +240,8 @@ def format_sample(store: Store, row: dict) -> dict:
         "bytes": row["bytes"],
         "cells": row["cells"],
         "genes": row["genes"],
+        "ready_for_inference": ready,
+        "needs_preprocess": not ready and not has_error,
         "summary": summary,
         "created_at": row["created_at"],
         "runs": int(counts["n"]) if counts else 0,

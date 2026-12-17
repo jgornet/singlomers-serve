@@ -178,3 +178,21 @@ uv run --project web singlomers-web --endpoint local=http://127.0.0.1:8000
 ```
 
 See `deploy/cluster/README.md` for deploying `singlomers-web` to `dispatcher.k8s` with Argo CD and registering `deploy/token-factory/singlomers-web.yaml` on the GKE Token Factory cluster.
+
+## Agents: the MCP server and the plugin
+
+`https://singlomers.com/mcp` is a remote MCP server (`mcp/`, the `singlomers-mcp` sidecar of the GKE pod). A client signs in to singlomers.com with Google or GitHub, and the consent page gives it `read` or `read write`. The design is in `designs/agent-mcp.org`.
+
+The plugin `singlomers` connects that server and adds the skills `singlomers-inference` and `singlomers-training` (`skills/`). This repository is its marketplace. Claude Code clones it with your git credentials, so you need read access to `jgornet/singlomers-serve`.
+
+```bash
+# In Claude Code 2.1.275 or later:
+/plugin install singlomers --marketplace jgornet/singlomers-serve
+# Or in 2 steps:
+/plugin marketplace add jgornet/singlomers-serve
+/plugin install singlomers@singlomers
+# Only the tools, with no skill:
+claude mcp add --transport http singlomers https://singlomers.com/mcp
+```
+
+`claude plugin validate .` checks `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json`. Antigravity reads the same skills from `.agents/skills/`.

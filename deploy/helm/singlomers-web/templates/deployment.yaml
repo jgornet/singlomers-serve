@@ -149,6 +149,13 @@ spec:
                   name: {{ .Values.auth.existingSecret }}
                   key: GITHUB_CLIENT_SECRET
                   optional: true
+            {{- if .Values.mcp.enabled }}
+            - name: MCP_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret }}
+                  key: MCP_KEY
+            {{- end }}
             {{- end }}
             {{- if .Values.auth.adminEmails }}
             - name: ADMIN_EMAILS
@@ -196,6 +203,50 @@ spec:
               subPath: datasets
               readOnly: true
             {{- end }}
+        {{- if .Values.mcp.enabled }}
+        {{- if not (and .Values.gateway.enabled .Values.auth.existingSecret) }}
+        {{- fail "mcp.enabled needs gateway.enabled and auth.existingSecret" }}
+        {{- end }}
+        - name: mcp
+          image: {{ include "sw.mcpImage" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["--addr", ":8081"]
+          ports:
+            - name: mcp
+              containerPort: 8081
+          env:
+            - name: PUBLIC_URL
+              value: {{ include "sw.publicURL" . | quote }}
+            - name: UPSTREAM_URL
+              value: "http://127.0.0.1:8080"
+            - name: MCP_DATA_DIR
+              value: "/data/singlomers-web/mcp"
+            - name: SERVER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret }}
+                  key: SERVER_KEY
+            - name: MCP_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret }}
+                  key: MCP_KEY
+          # A liveness probe and no readiness probe: readiness belongs to the pod, and the web UI must not
+          # leave its Service because the sidecar is slow (designs/agent-mcp.org, consideration 30).
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: mcp
+            periodSeconds: 20
+            failureThreshold: 3
+          resources: {{- toYaml .Values.mcp.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: data
+              mountPath: /data
+        {{- end }}
       volumes:
         - name: data
           persistentVolumeClaim:

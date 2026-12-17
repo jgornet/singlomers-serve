@@ -55,6 +55,7 @@ class Settings:
     default_train_image: str | None = None
     public_url: str | None = None
     session_secret: str | None = None
+    mcp_key: str | None = None  # MCP_KEY: the shared secret of singlomers-mcp. None: no call of it is accepted.
     google_client_id: str | None = None
     google_client_secret: str | None = None
     github_client_id: str | None = None
@@ -120,6 +121,8 @@ class Settings:
                 raise ValueError("SESSION_SECRET must be at least 32 characters when OAuth is enabled")
             if self.public_url and not self.insecure_key and not key_may_go_to(self.public_url):
                 raise ValueError(f"--public-url must use HTTPS outside localhost, got {self.public_url!r}")
+        if self.mcp_key is not None and len(self.mcp_key) < 32:
+            raise ValueError("MCP_KEY must have 32 characters or more")
         if self.insecure_key:
             return
         if self.key and not key_may_go_to(self.switchyard_url):

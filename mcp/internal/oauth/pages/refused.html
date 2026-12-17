@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{.Title}}</title>{{template "style"}}</head>
+<body><main>
+<h1>{{.Title}}</h1>
+<div class="sub">{{.Host}}</div>
+<div class="box">
+  <div class="row"><span class="label">Reason</span><span class="value">{{.Reason}}</span></div>
+</div>
+<div class="hint">No grant was made, and the server kept no token. You can close this page.</div>
+</main></body>
+</html>
