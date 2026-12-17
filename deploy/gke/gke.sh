@@ -893,6 +893,11 @@ cmd_weights() {
 # home CIDRs, applies peer-workload.yaml, ensures a peer key, writes home Secrets, updates home
 # spoke.peers + switchyard.peerKeys, and restarts home switchyard + tokenfactory.
 cmd_peer() {
+  if [[ "${1:-}" == "--check" ]]; then
+    shift
+    cmd_peer_check "$@"
+    return
+  fi
   [[ "$PEER" == "true" && -n "$PEER_NAME" ]] || die "run gke.sh peer with a peer region env (PEER=true, PEER_NAME=usw4|euw4)"
   local router_addr="${CLUSTER}-router-ip" sy_addr="${CLUSTER}-switchyard-ip"
   for addr in "$router_addr" "$sy_addr"; do
@@ -979,6 +984,54 @@ PY
   kubectl -n cedana-token-factory rollout status deploy/tokenfactory --timeout=300s
   kubectl -n cedana-token-factory rollout status deploy/switchyard --timeout=300s
   log "peer $PEER_NAME wired into $HOME_CLUSTER"
+}
+
+# Compares spoke, Switchyard, cedana-helper and cedana-csx image pins plus static Model specDigests
+# across home (singlomers-tf) and both peers (singlomers-usw4, singlomers-euw4). Exits 0 only when
+# every cluster matches home.
+cmd_peer_check() {
+  local base_pins="" base_digests="" rc=0 envfile f
+  for envfile in "" "$DIR/regions/us-west4.env" "$DIR/regions/europe-west4.env"; do
+    local tag="home"
+    [[ -n "$envfile" ]] && tag="$(basename "$envfile" .env)"
+    (
+      GKE_TMP_KUBECONFIG=""
+      if [[ -n "$envfile" ]]; then
+        set -a
+        # shellcheck disable=SC1090
+        . "$envfile"
+        set +a
+      fi
+      use_cluster "$CLUSTER" "$ZONE"
+      local pins gw_tok pf digests imgs
+      pins="$(kubectl -n cedana-token-factory get deploy tokenfactory switchyard -o jsonpath='{range .items[*]}{.metadata.name}={.spec.template.spec.containers[0].image}{" "}{end}'; \
+              kubectl -n cedana-system get ds cedana-helper cedana-csx -o jsonpath='{range .items[*]}{.metadata.name}={.spec.template.spec.containers[0].image}{" "}{end}')"
+      gw_tok="$(kubectl -n cedana-token-factory get secret tokenfactory-gateway -o jsonpath='{.data.token}' | base64 -d)"
+      kubectl -n cedana-token-factory port-forward svc/tokenfactory 18190:8090 >/dev/null 2>&1 &
+      pf=$!
+      trap 'kill "$pf" 2>/dev/null || true; [[ -z "$GKE_TMP_KUBECONFIG" ]] || rm -f "$GKE_TMP_KUBECONFIG"' EXIT
+      sleep 2
+      digests="$(curl -fsS -H "Authorization: Bearer $gw_tok" http://127.0.0.1:18190/v1/router/routes \
+        | jq -r '[.routes[].targets[] | select((.cluster == null or .cluster == "") and (.model | contains("/ft-") | not)) | "\(.model)=\(.specDigest)"] | unique | join(",")')"
+      imgs="$(kubectl -n cedana-inference get models.tokenfactory.cedana.ai -o json \
+        | jq -r '[.items[] | select(.metadata.name | startswith("ft-") | not) | "\(.metadata.name)=\(.spec.image // "")"] | sort | join(",")')"
+      printf '%s\tpins=%s\tdigests=%s\timages=%s\n' "$CLUSTER" "$pins" "$digests" "$imgs"
+    ) >"$WORKDIR/check-${tag}.out"
+  done
+  base_pins="$(cut -f2 "$WORKDIR/check-home.out")"
+  base_digests="$(cut -f3 "$WORKDIR/check-home.out")"
+  for f in "$WORKDIR/check-home.out" "$WORKDIR/check-us-west4.out" "$WORKDIR/check-europe-west4.out"; do
+    cat "$f"
+    if [[ "$(cut -f2 "$f")" != "$base_pins" ]]; then
+      log "MISMATCH pins in $(cut -f1 "$f")"
+      rc=1
+    fi
+    if [[ "$(cut -f3 "$f")" != "$base_digests" ]]; then
+      log "MISMATCH digests in $(cut -f1 "$f")"
+      rc=1
+    fi
+  done
+  return "$rc"
 }
 
 # Resizes the TPU pool to 1 node when it has none, and waits up to TPU_UP_TIMEOUT seconds (900)
