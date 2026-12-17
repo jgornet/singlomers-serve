@@ -241,6 +241,7 @@
         <NewTrainingJob
           {config}
           models={modelsResp.models}
+          initialEmbeddingBatchId={route.embeddingBatchId}
           onStarted={(job) => (route = { kind: 'training-detail', job })}
           onCancel={() => (route = { kind: 'training' })}
         />

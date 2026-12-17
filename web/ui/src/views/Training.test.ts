@@ -2,10 +2,14 @@ import { describe, expect, it } from 'vitest'
 import {
   buildPreemptionChart,
   canDeleteJob,
+  classifierFitSources,
   compatibleClassifiers,
   defaultBudgetSeconds,
   is1BBaseModel,
+  showsSampleChecklist,
+  sourceId,
 } from '../lib/training.svelte'
+import type { Batch, Run } from '../lib/types'
 
 describe('training UI helpers (T25)', () => {
   it('computes per-recipe GPU budget defaults', () => {
@@ -69,5 +73,33 @@ describe('training UI helpers (T25)', () => {
     ]
     expect(compatibleClassifiers(list, 512).map((c) => c.id)).toEqual(['c1'])
     expect(compatibleClassifiers(list, null).map((c) => c.id)).toEqual(['c1', 'c2'])
+  })
+})
+
+describe('classifier-fit sources (T20)', () => {
+  const noCentre = { with_centre_cells: 'false' }
+  const run = (id: number, extra: Partial<Run> = {}) =>
+    ({ id, sample_id: `s${id}`, sample_name: `s${id}.h5ad`, model: 'm', task: 'embedding', state: 'done', arguments: noCentre, batch_id: null, ...extra }) as Run
+  const batch = (id: number, extra: Partial<Batch> = {}) =>
+    ({ id, model: 'm', task: 'embedding', state: 'done', done_runs: 8, total_runs: 8, arguments: noCentre, ...extra }) as Batch
+
+  it('lists done embedding batches and standalone runs without centre cells', () => {
+    const sources = classifierFitSources(
+      [run(1), run(2, { batch_id: 3 }), run(4, { arguments: { with_centre_cells: 'true' } }), run(5, { state: 'running' })],
+      [batch(3), batch(6, { state: 'deriving' }), batch(7, { task: 'classification' })],
+    )
+    expect(sources.map((s) => s.value)).toEqual(['batch:3', 'run:1'])
+    expect(sources[0].label).toBe('Batch #B3 · 8 samples · m')
+    expect(sources[1].label).toBe('Run #1 · s1.h5ad · m')
+  })
+
+  it('reads the source and shows the sample checklist for None (GPU)', () => {
+    expect(sourceId('batch:3', 'batch')).toBe(3)
+    expect(sourceId('batch:3', 'run')).toBeNull()
+    expect(sourceId('', 'run')).toBeNull()
+    expect(showsSampleChecklist('classifier-fit', '')).toBe(true)
+    expect(showsSampleChecklist('classifier-fit', 'batch:3')).toBe(false)
+    expect(showsSampleChecklist('fine-tune', '')).toBe(true)
+    expect(showsSampleChecklist('als-finetune', '')).toBe(false)
   })
 })
