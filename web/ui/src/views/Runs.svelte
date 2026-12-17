@@ -109,7 +109,19 @@
               >
                 <td class="td text-right font-mono tabular-nums">{run.id}</td>
                 <td class="td">{run.sample_name ?? run.sample_id}</td>
-                <td class="td">{run.task}</td>
+                <td class="td">
+                  <span>{run.task}</span>
+                  {#if run.task === 'simulation' && (run.arguments.num_steps || run.arguments.clamps)}
+                    <div class="mt-0.5 flex flex-wrap items-center gap-1 font-mono text-[11px] text-muted-foreground">
+                      {#if run.arguments.num_steps && run.arguments.num_steps !== '1'}
+                        <span>{run.arguments.num_steps} steps</span>
+                      {/if}
+                      {#if run.arguments.clamps}
+                        <span class="truncate max-w-44" title={run.arguments.clamps}>{run.arguments.clamps}</span>
+                      {/if}
+                    </div>
+                  {/if}
+                </td>
                 <td class="td">
                   <span class={cn('badge font-semibold', statePillClass(run.state))}>{run.state}</span>
                   {#if run.state === 'queued'}

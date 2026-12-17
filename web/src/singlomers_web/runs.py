@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import math
@@ -10,8 +11,9 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from singlomers.data.sanity import SanityReport, check_inference_inputs
+from singlomers.data.sanity import SanityCheckItem, SanityReport, check_inference_inputs
 
+from singlomers_web.clamps import MAX_SIMULATION_STEPS, format_clamps, parse_clamps, resolve_clamps_for_sample
 from singlomers_web.client import CallResult, EndpointClient, RunFailed
 from singlomers_web.derive import derive as default_derive
 from singlomers_web.objects import ObjectStore
@@ -30,7 +32,7 @@ ARGUMENTS: dict[str, type] = {
 }
 TASK_ARGUMENTS: dict[str, dict[str, type]] = {
     "embedding": {"with_centre_cells": bool},
-    "simulation": {},
+    "simulation": {"num_steps": int, "clamps": str},
     "classification": {},
 }
 
@@ -51,6 +53,8 @@ def validate_arguments(task: str, given: dict) -> dict[str, str]:
         if kind is bool and isinstance(value, bool):
             out[name] = "true" if value else "false"
         elif kind is int and isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            if name == "num_steps" and not 1 <= value <= MAX_SIMULATION_STEPS:
+                raise ValueError(f"bad argument num_steps: must be from 1 to {MAX_SIMULATION_STEPS}, got {value!r}")
             out[name] = str(value)
         elif (
             kind is float
@@ -60,6 +64,11 @@ def validate_arguments(task: str, given: dict) -> dict[str, str]:
             and value > 0
         ):
             out[name] = repr(float(value))
+        elif kind is str and isinstance(value, str):
+            if name == "clamps":
+                out[name] = format_clamps(parse_clamps(value))
+            else:
+                out[name] = value
         else:
             raise ValueError(f"bad argument {name}: {value!r} is not a {kind.__name__} that the pipeline takes")
     return out
@@ -105,7 +114,7 @@ async def check_run_preflight(state, payload: dict) -> SanityReport:
     model = payload.get("model") or None
     vocabulary = await resolve_model_vocabulary(state.training, model)
     arguments = validate_arguments(payload["task"], payload.get("arguments") or {})
-    return check_inference_inputs(
+    report = check_inference_inputs(
         stats,
         target_vocabulary=vocabulary,
         vocabulary_known=vocabulary is not None,
@@ -114,6 +123,19 @@ async def check_run_preflight(state, payload: dict) -> SanityReport:
         radius=None if arguments.get("knn") or arguments.get("knn_radius") else float(arguments.get("radius", 20.0)),
         strict_scale=True,  # the web blocks a run on a scale that is not CP10K log1p (open question 29)
     )
+    if payload["task"] == "simulation" and "clamps" in arguments:
+        sample_file = state.settings.data_dir / "samples" / sample["id"] / "sample.h5ad"
+        try:
+            await asyncio.to_thread(resolve_clamps_for_sample, sample_file, chosen["gene_key"], arguments["clamps"])
+        except ValueError as error:
+            item = SanityCheckItem(
+                code="clamp_gene_invalid",
+                level="error",
+                scope="inference",
+                message=str(error),
+            )
+            report = dataclasses.replace(report, passed=False, checks=[*report.checks, item])
+    return report
 
 
 def write_body(settings: Settings, store: Store, run: dict, out: Path) -> int:

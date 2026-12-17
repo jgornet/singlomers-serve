@@ -8,8 +8,11 @@ import json
 import anndata
 import h5py
 import numpy as np
+import scipy.sparse
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
+
+from singlomers_web.clamps import parse_clamps
 
 
 def make_fake(
@@ -101,8 +104,37 @@ def _run_task(app: FastAPI, body: bytes, path: str, request: Request):
         np.save(buffer, output)
         media = "application/x-npy"
     else:
+        query = dict(request.query_params)
+        num_steps = int(query.get("num_steps", "1"))
+        clamps_spec = query.get("clamps")
+        out_adata = adata.copy()
+        if num_steps > 1 or clamps_spec:
+            base = (adata.X.toarray() if scipy.sparse.issparse(adata.X) else np.asarray(adata.X)).astype(
+                np.float32, copy=True
+            )
+            gene_ids = [str(g) for g in adata.var_names]
+            clamp_cols: list[tuple[int, float]] = []
+            if clamps_spec:
+                for clamp in parse_clamps(clamps_spec):
+                    clamp_cols.append((gene_ids.index(clamp.gene), float(clamp.value)))
+            mean_col = base.mean(axis=0, keepdims=True)
+            steps_mats = []
+            for step in range(1, num_steps + 1):
+                alpha = min(0.8, 0.1 * step) if num_steps > 1 else 0.0
+                mat = (1.0 - alpha) * base + alpha * mean_col
+                for col_idx, val in clamp_cols:
+                    mat[:, col_idx] = val
+                steps_mats.append(scipy.sparse.csr_matrix(mat.astype(np.float32)))
+            out_adata.X = steps_mats[-1]
+            if num_steps > 1:
+                for idx, mat in enumerate(steps_mats, start=1):
+                    out_adata.layers[f"step_{idx}"] = mat
+            out_adata.uns["singlomers_simulation"] = {
+                "num_steps": num_steps,
+                "clamps": clamps_spec or "",
+            }
         buffer = io.BytesIO()
         with h5py.File(buffer, "w") as file:
-            anndata.io.write_elem(file, "/", adata)  # the simulation of the fake is the measured expression
+            anndata.io.write_elem(file, "/", out_adata)
         media = "application/x-hdf5"
     return Response(buffer.getvalue(), media_type=media, headers={"x-singlomers-cells": str(adata.n_obs)})

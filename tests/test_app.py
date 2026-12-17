@@ -83,6 +83,74 @@ def test_simulation_returns_an_h5ad(client, body, tissue_adata):
     assert adata.shape == tissue_adata.shape
 
 
+def test_simulation_multistep_returns_all_step_layers(client, body, tissue_adata):
+    params = {**GRAPH, "num_steps": "3", "gene_key": "index"}
+    response = client.post("/v1/tissue/simulation", params=params, content=body, headers=H5AD)
+    assert response.status_code == 200, response.text
+    adata = tissue.read_h5ad(response.content)
+    assert adata.shape == tissue_adata.shape
+    step_keys = sorted(k for k in adata.layers if isinstance(k, str) and k.startswith("step_"))
+    assert step_keys == ["step_1", "step_2", "step_3"]
+    assert np.allclose(adata.X.toarray(), adata.layers["step_3"].toarray())
+    assert adata.uns["singlomers_simulation"]["num_steps"] == 3
+    assert adata.uns["singlomers_simulation"]["clamps"] == ""
+
+
+def test_simulation_clamps_freeze_genes_across_steps(client, body, tissue_adata):
+    import math
+
+    params = {**GRAPH, "num_steps": "3", "clamps": "G0:NKD+G1:1e4+G2:2.5", "gene_key": "index"}
+    response = client.post("/v1/tissue/simulation", params=params, content=body, headers=H5AD)
+    assert response.status_code == 200, response.text
+    adata = tissue.read_h5ad(response.content)
+    step_keys = sorted(k for k in adata.layers if isinstance(k, str) and k.startswith("step_"))
+    assert step_keys == ["step_1", "step_2", "step_3"]
+    expected_nkd = -math.log1p(1e4)
+    expected_oe = math.log1p(1e4)
+    for key in ("step_1", "step_2", "step_3"):
+        mat = adata.layers[key].toarray()
+        assert np.allclose(mat[:, 0], expected_nkd, atol=1e-4)
+        assert np.allclose(mat[:, 1], expected_oe, atol=1e-4)
+        assert np.allclose(mat[:, 2], 2.5, atol=1e-4)
+    assert adata.uns["singlomers_simulation"]["clamps"] == "G0:NKD+G1:1e4+G2:2.5"
+
+
+def test_simulation_single_step_with_clamp(client, body, tissue_adata):
+    import math
+
+    params = {**GRAPH, "clamps": "G3:NKD", "gene_key": "index"}
+    response = client.post("/v1/tissue/simulation", params=params, content=body, headers=H5AD)
+    assert response.status_code == 200, response.text
+    adata = tissue.read_h5ad(response.content)
+    step_keys = sorted(k for k in adata.layers if isinstance(k, str) and k.startswith("step_"))
+    assert step_keys == []
+    assert np.allclose(adata.X.toarray()[:, 3], -math.log1p(1e4), atol=1e-4)
+
+
+def test_simulation_clamp_unknown_gene_is_422(client, body):
+    params = {**GRAPH, "clamps": "NOT_A_GENE:NKD", "gene_key": "index"}
+    response = client.post("/v1/tissue/simulation", params=params, content=body, headers=H5AD)
+    assert response.status_code == 422
+
+
+def test_simulation_bad_steps_and_clamps_are_400(client, body):
+    for params in (
+        {**GRAPH, "num_steps": "0"},
+        {**GRAPH, "num_steps": "-2"},
+        {**GRAPH, "num_steps": "101"},
+        {**GRAPH, "num_steps": "abc"},
+        {**GRAPH, "clamps": "G0"},
+        {**GRAPH, "clamps": "G0:NKD,G1:1e4"},
+        {**GRAPH, "clamps": "G0:BADVAL"},
+    ):
+        response = client.post("/v1/tissue/simulation", params=params, content=body, headers=H5AD)
+        assert response.status_code == 400, params
+    # Simulation-only args are rejected on embedding
+    for params in ({**GRAPH, "num_steps": "2"}, {**GRAPH, "clamps": "G0:NKD"}):
+        response = client.post("/v1/tissue/embedding", params=params, content=body, headers=H5AD)
+        assert response.status_code == 400, params
+
+
 def test_classification_returns_probabilities(client, body, tissue_adata):
     response = client.post("/v1/tissue/classification", params=GRAPH, content=body, headers=H5AD)
     assert response.status_code == 200, response.text

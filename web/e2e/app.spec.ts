@@ -63,17 +63,49 @@ test('upload sample with XSS column name, run embedding with lasso, and run simu
 
   await expect(page.getByTestId('selection-count')).not.toContainText(/^0 of 48 cells/)
 
-  // Navigate back and run simulation task
+  // Navigate back and run multi-step simulation task with gene perturbations
   await page.getByRole('button', { name: '← Runs' }).click()
   await page.getByRole('button', { name: 'New run' }).click()
   await page.getByLabel('Simulation').check()
+  await expect(page.getByTestId('simulation-params')).toBeVisible()
+
+  // Set 3 time steps
+  await page.getByTestId('sim-num-steps').fill('3')
+
+  // Add 2 gene perturbations: GENE0 knockdown (NKD) via autocomplete + GENE1 overexpress (1e4)
+  await page.getByTestId('add-clamp-btn').click()
+  const firstGeneInput = page.getByTestId('clamp-gene-input').nth(0)
+  await firstGeneInput.fill('GENE0')
+  await page.getByTestId('clamp-gene-dropdown').getByRole('button', { name: /GENE0/ }).click()
+
+  await page.getByTestId('add-clamp-btn').click()
+  const secondGeneInput = page.getByTestId('clamp-gene-input').nth(1)
+  await secondGeneInput.fill('GENE1')
+  await page.getByTestId('clamp-gene-dropdown').getByRole('button', { name: /GENE1/ }).click()
+  await page.getByTestId('clamp-mode-select').nth(1).selectOption('overexpress')
+
+  await expect(page.getByTestId('clamp-spec-preview')).toContainText('ENSG00000000000:NKD+ENSG00000000001:1e4')
   await page.getByRole('button', { name: 'Start the run' }).click()
 
   const simDoneRow = page.locator('tbody tr', { hasText: 'simulation' }).filter({ hasText: 'done' }).first()
   await expect(simDoneRow).toBeVisible({ timeout: 90_000 })
+  await expect(simDoneRow).toContainText('3 steps')
   await simDoneRow.getByRole('button', { name: 'Open' }).click()
 
   await expect(page.getByText('Median r of a gene, model')).toBeVisible()
+  await expect(page.getByTestId('sim-clamps-badges')).toContainText('GENE0: NKD')
+  await expect(page.getByTestId('sim-clamps-badges')).toContainText('GENE1: 1e4')
+  await expect(page.getByTestId('step-scrubber')).toBeVisible()
+  await expect(page.getByTestId('step-label')).toHaveText('Step 3 / 3')
+
+  // Scrub back through intermediate steps
+  await page.getByTestId('step-prev').click()
+  await expect(page.getByTestId('step-label')).toHaveText('Step 2 / 3')
+  await page.getByTestId('step-prev').click()
+  await expect(page.getByTestId('step-label')).toHaveText('Step 1 / 3')
+  await page.getByTestId('step-next').click()
+  await expect(page.getByTestId('step-label')).toHaveText('Step 2 / 3')
+
   await expect(page.getByTestId('map-measured')).toBeVisible()
   await expect(page.getByTestId('map-simulated')).toBeVisible()
   await expect(page.getByTestId('map-diff')).toBeVisible()

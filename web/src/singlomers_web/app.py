@@ -33,6 +33,7 @@ from singlomers_web.auth import (
     require_user,
     session_cookie_name,
 )
+from singlomers_web.clamps import resolve_clamps_for_sample, sample_genes
 from singlomers_web.client import EndpointClient, RunFailed
 from singlomers_web.derive import annotated, clusters_again, compare_classification_obs, run_column
 from singlomers_web.runs import (
@@ -231,6 +232,23 @@ async def get_sample(request: Request, sample_id: str):
     return format_sample(store, row)
 
 
+@api_router.get("/samples/{sample_id}/genes")
+async def get_sample_genes(request: Request, sample_id: str, gene_key: str | None = None):
+    store: Store = request.app.state.store
+    settings: Settings = request.app.state.settings
+    row = store.one("SELECT * FROM samples WHERE id = ?", sample_id)
+    if row is None:
+        return fail(404, f"unknown sample {sample_id!r}")
+    summary = json.loads(row["summary"])
+    chosen_key = gene_key or summary.get("gene_key") or "index"
+    sample_h5ad = settings.data_dir / "samples" / sample_id / "sample.h5ad"
+    try:
+        genes = await asyncio.to_thread(sample_genes, sample_h5ad, chosen_key)
+    except ValueError as error:
+        return fail(400, str(error))
+    return {"gene_key": chosen_key, "genes": genes}
+
+
 @api_router.get("/samples/{sample_id}/columns/{name:path}")
 async def get_sample_column(request: Request, sample_id: str, name: str, coordinates_key: str | None = None):
     store: Store = request.app.state.store
@@ -366,6 +384,15 @@ async def post_run(request: Request):
         return fail(400, f"bad input: {error}")
     if not report.passed:  # the run would fail on the GPU, or it would read raw counts (open question 29)
         return blocked(report)
+    if task == "simulation" and "clamps" in arguments:
+        sample_file = state.settings.data_dir / "samples" / sample["id"] / "sample.h5ad"
+        try:
+            canonical_clamps, _ = await asyncio.to_thread(
+                resolve_clamps_for_sample, sample_file, chosen["gene_key"], arguments["clamps"]
+            )
+        except ValueError as error:
+            return fail(400, f"bad clamps: {error}")
+        arguments["clamps"] = canonical_clamps
     if await asyncio.to_thread(used_bytes, state.settings.data_dir) >= state.settings.max_data_bytes:
         return fail(507, f"the data directory is at its limit of {state.settings.max_data_bytes} bytes")
     arguments["gene_key"] = "index"  # the gene IDs are in the index of the body
@@ -577,7 +604,7 @@ async def get_download(run_id: int, request: Request):
     )
 
 
-def _iter_table_csv(settings: Settings, run: dict, sample: dict):
+def _iter_table_csv(settings: Settings, run: dict, sample: dict, *, step: int | None = None):
     folder = settings.data_dir / "runs" / str(run["id"])
     view = json.loads((folder / "view.json").read_text())
     buf = io.StringIO()
@@ -634,7 +661,11 @@ def _iter_table_csv(settings: Settings, run: dict, sample: dict):
     else:
         writer.writerow(["gene_id", "symbol", "r_model", "r_baseline", "mean"])
         genes = view["genes"]
-        model_r = view["gene_r"]["model"]
+        steps = view.get("steps") or []
+        if step is not None and steps:
+            model_r = steps[step - 1]["gene_r"]["model"]
+        else:
+            model_r = view["gene_r"]["model"]
         base_r = view["gene_r"]["baseline"]
         means = view["gene_r"].get("mean", [None] * len(genes))
         for g, mr, br, mn in zip(genes, model_r, base_r, means, strict=True):
@@ -651,16 +682,21 @@ def _iter_table_csv(settings: Settings, run: dict, sample: dict):
 
 
 @api_router.get("/runs/{run_id}/table.csv")
-async def get_table_csv(run_id: int, request: Request):
+async def get_table_csv(run_id: int, request: Request, step: int | None = None):
     state = request.app.state
     run = state.store.one("SELECT * FROM runs WHERE id = ? AND state = 'done'", run_id)
     if run is None:
         return fail(404, f"no run {run_id} in the state done")
+    if step is not None and run["task"] == "simulation":
+        view = json.loads((state.settings.data_dir / "runs" / str(run_id) / "view.json").read_text())
+        num_steps = int(view.get("num_steps") or 1)
+        if not 1 <= step <= num_steps:
+            return fail(400, f"step must be from 1 to {num_steps}")
     sample = state.store.one("SELECT * FROM samples WHERE id = ?", run["sample_id"])
     assert sample is not None
     filename = download_name(sample["name"], run["task"], run_id, "csv")
     return StreamingResponse(
-        _iter_table_csv(state.settings, run, sample),
+        _iter_table_csv(state.settings, run, sample, step=step),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )

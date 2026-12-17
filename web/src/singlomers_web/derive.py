@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 import anndata
@@ -13,6 +14,7 @@ import pandas as pd
 import scipy.sparse
 from scipy.spatial import cKDTree
 
+from singlomers_web.clamps import SYMBOL_COLUMNS, parse_clamps
 from singlomers_web.client import RunFailed
 from singlomers_web.samples import gene_slice, sample_column, write_csc
 from singlomers_web.settings import Settings
@@ -175,8 +177,21 @@ class Moments:
         )
 
 
-def derive_simulation(folder: Path, body: Path, radius: float) -> dict:
-    """Write the columns of a simulation into `folder/columns`. Return the part of view.json for them."""
+def _step_layer_keys(output: anndata.AnnData) -> list[str]:
+    """Sorted `step_1..step_N` layer names of a multi-step simulation output."""
+    keys = [k for k in output.layers if isinstance(k, str) and re.fullmatch(r"step_\d+", k)]
+    return sorted(keys, key=lambda k: int(k.split("_")[1]))
+
+
+def derive_simulation(
+    folder: Path,
+    body: Path,
+    radius: float,
+    *,
+    clamps: str | None = None,
+    symbols: dict[str, str] | None = None,
+) -> dict:
+    """Write the columns of a 1-step or multi-step simulation into `folder/columns`. Return the part of view.json."""
     with h5py.File(body, "r") as file:
         measured = scipy.sparse.csr_matrix(anndata.io.read_elem(file["X"]), dtype=np.float32)
         positions = np.asarray(file["obsm"]["spatial"][:], dtype=np.float64)
@@ -190,6 +205,10 @@ def derive_simulation(folder: Path, body: Path, radius: float) -> dict:
                 f"the output has {output.n_obs} cells and {output.n_vars} genes, "
                 f"and the request has {cells} and {genes}",
             )
+        step_keys = _step_layer_keys(output)
+        step_matrices = [output.layers[k] for k in step_keys] if step_keys else [output.X]
+        num_steps = len(step_matrices)
+
         pairs = cKDTree(positions).query_pairs(radius, output_type="ndarray")
         rows = np.r_[pairs[:, 0], pairs[:, 1]] if pairs.size else np.empty(0, dtype=np.int64)
         columns = np.r_[pairs[:, 1], pairs[:, 0]] if pairs.size else np.empty(0, dtype=np.int64)
@@ -199,47 +218,100 @@ def derive_simulation(folder: Path, body: Path, radius: float) -> dict:
         counts = measured.astype(np.float64)
         with np.errstate(over="ignore"):
             counts.data = np.expm1(counts.data)  # the baseline of demo_tasks.py: the mean of the counts
-        model, baseline = Moments(genes), Moments(genes)
-        cell_r, baseline_cell_r = np.full(cells, np.nan, np.float32), np.full(cells, np.nan, np.float32)
-        simulated_blocks = []
+
+        baseline = Moments(genes)
+        baseline_cell_r = np.full(cells, np.nan, np.float32)
         for start in range(0, cells, ROWS):
             stop = min(start + ROWS, cells)
             keep = scored[start:stop]
-            truth, predicted = dense(measured, start, stop), dense(output.X, start, stop)
-            if not np.isfinite(predicted).all():
-                raise RunFailed(None, "the output has a value that is not finite")
+            if not keep.any():
+                continue
+            truth = dense(measured, start, stop)
             mean = np.log1p((graph[start:stop] @ counts).toarray() / np.maximum(number[start:stop], 1)[:, None])
-            if keep.any():
-                model.add(predicted[keep], truth[keep])
-                cell_r[start:stop][keep] = pearson_rows(predicted[keep], truth[keep])
-                if np.isfinite(mean[keep]).all():  # raw counts in the body give values that are not finite
-                    baseline.add(mean[keep], truth[keep])
-                    baseline_cell_r[start:stop][keep] = pearson_rows(mean[keep], truth[keep])
-            simulated_blocks.append(scipy.sparse.csr_matrix(predicted.astype(np.float32)))
+            if np.isfinite(mean[keep]).all():  # raw counts in the body give values that are not finite
+                baseline.add(mean[keep], truth[keep])
+                baseline_cell_r[start:stop][keep] = pearson_rows(mean[keep], truth[keep])
+        baseline_gene_r = baseline.r()
+        gene_mean = np.asarray(measured.mean(axis=0)).ravel()
+
+        def median(values: np.ndarray) -> float | None:
+            return float(np.nanmedian(values)) if np.isfinite(values).any() else None
+
+        baseline_scores = {"gene_r": median(baseline_gene_r), "cell_r": median(baseline_cell_r)}
+
+        steps_info: list[dict] = []
+        last_gene_r = np.full(genes, np.nan)
+        last_cell_r = np.full(cells, np.nan, np.float32)
+
+        for step_num, matrix in enumerate(step_matrices, start=1):
+            model = Moments(genes)
+            step_cell_r = np.full(cells, np.nan, np.float32)
+            simulated_blocks = []
+            for start in range(0, cells, ROWS):
+                stop = min(start + ROWS, cells)
+                keep = scored[start:stop]
+                truth, predicted = dense(measured, start, stop), dense(matrix, start, stop)
+                if not np.isfinite(predicted).all():
+                    raise RunFailed(None, "the output has a value that is not finite")
+                if keep.any():
+                    model.add(predicted[keep], truth[keep])
+                    step_cell_r[start:stop][keep] = pearson_rows(predicted[keep], truth[keep])
+                simulated_blocks.append(scipy.sparse.csr_matrix(predicted.astype(np.float32)))
+
+            csc_name = "sim.csc" if num_steps == 1 else f"sim_step_{step_num}.csc"
+            write_csc(folder / "columns" / csc_name, scipy.sparse.vstack(simulated_blocks).tocsc())
+            if num_steps == 1:
+                write_column(folder / "columns", "cell_r", step_cell_r, "<f4")
+            else:
+                write_column(folder / "columns", f"cell_r_step_{step_num}", step_cell_r, "<f4")
+
+            step_gene_r = model.r()
+            last_gene_r = step_gene_r
+            last_cell_r = step_cell_r
+            steps_info.append(
+                {
+                    "step": step_num,
+                    "scores": {
+                        "cells": int(scored.sum()),
+                        "model": {"gene_r": median(step_gene_r), "cell_r": median(step_cell_r)},
+                        "baseline": baseline_scores,
+                    },
+                    "gene_r": {
+                        "model": [None if np.isnan(v) else round(float(v), 4) for v in step_gene_r],
+                    },
+                }
+            )
     finally:
         output.file.close()
-    write_csc(folder / "columns" / "sim.csc", scipy.sparse.vstack(simulated_blocks).tocsc())
-    write_column(folder / "columns", "cell_r", cell_r, "<f4")
-    write_column(folder / "columns", "neighbours", np.minimum(number, 65_535), "<u2")
-    gene_r, baseline_gene_r = model.r(), baseline.r()
-    gene_mean = np.asarray(measured.mean(axis=0)).ravel()
-    np.save(folder / "gene_r.npy", np.stack([gene_r, baseline_gene_r]).astype(np.float32))
 
-    def median(values: np.ndarray) -> float | None:
-        return float(np.nanmedian(values)) if np.isfinite(values).any() else None
+    if num_steps > 1:
+        write_column(folder / "columns", "cell_r", last_cell_r, "<f4")
+    write_column(folder / "columns", "neighbours", np.minimum(number, 65_535), "<u2")
+    np.save(folder / "gene_r.npy", np.stack([last_gene_r, baseline_gene_r]).astype(np.float32))
+
+    clamp_entries: list[dict] = []
+    if clamps:
+        for clamp in parse_clamps(clamps):
+            clamp_entries.append(
+                {
+                    "id": clamp.gene,
+                    "symbol": (symbols or {}).get(clamp.gene),
+                    "value": clamp.value,
+                    "token": clamp.token,
+                }
+            )
 
     return {
-        "scores": {
-            "cells": int(scored.sum()),
-            "model": {"gene_r": median(gene_r), "cell_r": median(cell_r)},
-            "baseline": {"gene_r": median(baseline_gene_r), "cell_r": median(baseline_cell_r)},
-        },
+        "num_steps": num_steps,
+        "steps": steps_info,
+        "clamps": clamp_entries,
+        "scores": steps_info[-1]["scores"],
         "columns": [
             {"name": "cell_r", "kind": "number", "dtype": "float32"},
             {"name": "neighbours", "kind": "number", "dtype": "uint16"},
         ],
         "gene_r": {
-            "model": [None if np.isnan(v) else round(float(v), 4) for v in gene_r],
+            "model": steps_info[-1]["gene_r"]["model"],
             "baseline": [None if np.isnan(v) else round(float(v), 4) for v in baseline_gene_r],
             "mean": [round(float(v), 4) for v in gene_mean],
         },
@@ -378,13 +450,14 @@ def view_obs_columns(summary: dict) -> list[dict]:
 
 
 def gene_symbols(sample_h5ad: Path, gene_key: str) -> dict[str, str]:
-    """Map gene IDs (from `gene_key`) to `var['symbol']` when present."""
+    """Map gene IDs (from `gene_key`) to a gene symbol column when present."""
     with h5py.File(sample_h5ad, "r") as file:
         var = anndata.io.read_elem(file["var"])
-    if "symbol" not in var.columns:
+    sym_col = next((col for col in SYMBOL_COLUMNS if col in var.columns and col != gene_key), None)
+    if sym_col is None:
         return {}
     ids = var.index if gene_key == "index" else var[gene_key]
-    return {str(gid): str(sym) for gid, sym in zip(ids, var["symbol"], strict=True)}
+    return {str(gid): str(sym) for gid, sym in zip(ids, var[sym_col], strict=True)}
 
 
 def derive(settings: Settings, store: Store, run_id: int, body: Path) -> None:
@@ -398,18 +471,24 @@ def derive(settings: Settings, store: Store, run_id: int, body: Path) -> None:
         request = scipy.sparse.csc_matrix(anndata.io.read_elem(file["X"]), dtype=np.float32)
         ids = [str(value) for value in anndata.io.read_elem(file["var"]).index]
     write_csc(folder / "columns" / "X.csc", request)  # the gene columns of the view: X of the request
+    summary = json.loads(sample["summary"])
+    symbols = gene_symbols(
+        settings.data_dir / "samples" / sample["id"] / "sample.h5ad",
+        json.loads(run["input"])["gene_key"],
+    )
     arguments = json.loads(run["arguments"])
     if run["task"] == "embedding":
         part = derive_embedding(folder, sample["cells"])
     elif run["task"] == "classification":
         part = derive_classification(folder, sample["cells"])
     else:
-        part = derive_simulation(folder, body, float(arguments.get("radius", 20.0)))
-    summary = json.loads(sample["summary"])
-    symbols = gene_symbols(
-        settings.data_dir / "samples" / sample["id"] / "sample.h5ad",
-        json.loads(run["input"])["gene_key"],
-    )
+        part = derive_simulation(
+            folder,
+            body,
+            float(arguments.get("radius", 20.0)),
+            clamps=arguments.get("clamps"),
+            symbols=symbols,
+        )
     view = {
         "cells": sample["cells"],
         "task": run["task"],
@@ -421,13 +500,17 @@ def derive(settings: Settings, store: Store, run_id: int, body: Path) -> None:
         + view_obs_columns(summary)
         + part["columns"],
         "genes": [{"id": gene, "symbol": symbols.get(gene)} for gene in ids],
-        **{key: part[key] for key in ("clusters", "scores", "gene_r", "classification") if key in part},
+        **{
+            key: part[key]
+            for key in ("clusters", "scores", "gene_r", "classification", "num_steps", "steps", "clamps")
+            if key in part
+        },
     }
     write_json(folder / "view.json", view)
 
 
 def run_column(settings: Settings, run: dict, name: str) -> bytes:
-    """Read a derived column, gene slice (`gene:<id>`, `sim:<id>`), or sample column (`x`, `y`, `obs:<name>`)."""
+    """Read a derived column, gene slice (`gene:<id>`, `sim:<id>`, `sim:step:<k>:<id>`), or sample column."""
     folder = settings.data_dir / "runs" / str(run["id"])
     sample_dir = settings.data_dir / "samples" / run["sample_id"]
     if name in ("x", "y") or name.startswith("obs:"):
@@ -437,11 +520,39 @@ def run_column(settings: Settings, run: dict, name: str) -> bytes:
     if sep and kind in ("gene", "sim"):
         view = json.loads((folder / "view.json").read_text())
         ids = [g["id"] for g in view["genes"]]
-        idx = ids.index(rest)
-        csc_dir = folder / "columns" / ("X.csc" if kind == "gene" else "sim.csc")
+        num_steps = int(view.get("num_steps") or 1)
+        if kind == "gene":
+            idx = ids.index(rest)
+            csc_dir = folder / "columns" / "X.csc"
+        elif rest.startswith("step:"):
+            _, _, step_and_gene = rest.partition(":")
+            step_str, sep2, gene_id = step_and_gene.partition(":")
+            if not sep2 or not step_str.isdigit():
+                raise KeyError(name)
+            step_num = int(step_str)
+            if not 1 <= step_num <= num_steps:
+                raise KeyError(name)
+            idx = ids.index(gene_id)
+            step_dir = folder / "columns" / f"sim_step_{step_num}.csc"
+            csc_dir = step_dir if step_dir.is_dir() else (folder / "columns" / "sim.csc" if step_num == 1 else step_dir)
+        else:
+            idx = ids.index(rest)
+            default_dir = folder / "columns" / "sim.csc"
+            csc_dir = default_dir if default_dir.is_dir() else folder / "columns" / f"sim_step_{num_steps}.csc"
         if not csc_dir.is_dir():
             raise KeyError(name)
         return gene_slice(csc_dir, idx).tobytes()
+    if sep and kind == "cell_r" and rest.startswith("step:"):
+        step_str = rest.partition(":")[2]
+        if not step_str.isdigit():
+            raise KeyError(name)
+        step_num = int(step_str)
+        step_file = folder / "columns" / f"cell_r_step_{step_num}.bin"
+        if step_file.is_file():
+            return step_file.read_bytes()
+        if step_num == 1 and (folder / "columns" / "cell_r.bin").is_file():
+            return (folder / "columns" / "cell_r.bin").read_bytes()
+        raise KeyError(name)
     # Derived binary column (umap_1, umap_2, pca_1, pca_2, cluster, cell_r, neighbours)
     if "/" in name or "\\" in name or ".." in name:
         raise KeyError(name)
@@ -489,7 +600,10 @@ def annotated(settings: Settings, run: dict, sample: dict, target: Path) -> None
             record["classifier_id"] = run["classifier_id"]
     else:
         # The genes of the request are the genes of the sample in its order, so the layer has the shape of X.
-        adata.layers["singlomers_simulation"] = scipy.sparse.csr_matrix(anndata.read_h5ad(folder / "output.h5ad").X)
+        out_ad = anndata.read_h5ad(folder / "output.h5ad")
+        adata.layers["singlomers_simulation"] = scipy.sparse.csr_matrix(out_ad.X)
+        for step_key in _step_layer_keys(out_ad):
+            adata.layers[f"singlomers_simulation_{step_key}"] = scipy.sparse.csr_matrix(out_ad.layers[step_key])
         gene_r = np.load(folder / "gene_r.npy")
         adata.var["singlomers_gene_r"], adata.var["singlomers_baseline_gene_r"] = gene_r[0], gene_r[1]
         adata.obs["singlomers_cell_r"] = np.fromfile(folder / "columns" / "cell_r.bin", dtype="<f4")

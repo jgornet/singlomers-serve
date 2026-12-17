@@ -24,6 +24,8 @@ GRAPH_ARGUMENTS = {
 }
 CALL_ARGUMENTS = {"cells_per_batch": int, "num_hops": int}
 WARM_UP_ARGUMENTS = {"radius": 20.0, "min_cells_per_sample": 1}
+MAX_SIMULATION_STEPS = 100
+_SYMBOL_COLUMNS = ("symbol", "gene_names", "gene_symbol", "feature_name")
 
 
 class TaskError(Exception):
@@ -147,10 +149,15 @@ class Server:
         gene_key = arguments.pop("gene_key", None)
         if gene_key is not None:
             arguments["gene_vocabulary"] = _gene_ids(adata, gene_key)
+        num_steps = arguments.pop("num_steps", 1) if task == "simulation" else 1
+        clamps = arguments.pop("clamps", None) if task == "simulation" else None
         self._check_input(adata, arguments, gene_key)
         try:
             # The input check ran above, and the output check runs below (consideration 27).
-            output = self._call(task, adata, {**arguments, "sanity_mode": "off"}, classifier=classifier, pipe=pipe)
+            if task == "simulation" and (num_steps > 1 or clamps is not None):
+                output = self._simulate(adata, arguments, num_steps=num_steps, clamps=clamps, gene_key=gene_key)
+            else:
+                output = self._call(task, adata, {**arguments, "sanity_mode": "off"}, classifier=classifier, pipe=pipe)
         except (ValueError, KeyError, IndexError) as error:
             raise TaskError(422, str(error)) from error
         self._check_output(task, output)
@@ -193,12 +200,97 @@ class Server:
 
         from singlomers.data.sanity import check_inference_outputs
 
-        values = output if task == "embedding" else output.X if task == "simulation" else None
-        if values is None:
+        if task == "embedding":
+            matrices = [output]
+        elif task == "simulation":
+            step_keys = sorted(k for k in output.layers if isinstance(k, str) and k.startswith("step_"))
+            matrices = [output.layers[k] for k in step_keys] if step_keys else [output.X]
+        else:
             return
-        bad = [asdict(item) for item in check_inference_outputs(task, values) if item.level == "error"]
-        if bad:
-            raise TaskError(500, "; ".join(item["message"] for item in bad), checks=bad)
+        for values in matrices:
+            bad = [asdict(item) for item in check_inference_outputs(task, values) if item.level == "error"]
+            if bad:
+                raise TaskError(500, "; ".join(item["message"] for item in bad), checks=bad)
+
+    def _simulate(self, adata, arguments: dict, *, num_steps: int, clamps: str | None, gene_key: str | None):
+        """Multi-step and/or gene-clamped simulation returning all intermediate steps in `layers["step_1..N"]`."""
+        import numpy as np
+        from scipy.sparse import csr_matrix
+        from singlomers.data.tissue_graph import build_tissue_graph
+        from singlomers.generation import (
+            ClampSet,
+            DropoutThresholdProcessor,
+            FrozenGenesProcessor,
+            Log1pRenormalizeProcessor,
+            SimulationOptions,
+            SubgraphPlan,
+            apply_gene_clamps,
+            simulate_iter,
+        )
+
+        graph_args = {name: arguments[name] for name in GRAPH_ARGUMENTS if name in arguments}
+        cells_per_batch = arguments.get("cells_per_batch", 512)
+        num_hops = arguments.get("num_hops", 2)
+        gene_vocabulary = arguments.get("gene_vocabulary")
+        if cells_per_batch < 1:
+            raise ValueError(f"cells_per_batch must be 1 or more, got {cells_per_batch}")
+        if num_hops < 0:
+            raise ValueError(f"num_hops must be 0 or more, got {num_hops}")
+
+        graph = build_tissue_graph(adata, **graph_args, sanity_mode="off")
+        projection = None
+        if gene_vocabulary is not None:
+            vocab = self.model.gene_vocab
+            if vocab is None:
+                raise ValueError("The configuration of the model has no gene_vocabulary to match the genes with.")
+            projection = vocab.project(gene_vocabulary)
+
+        resolved_clamp_set = None
+        processors = [DropoutThresholdProcessor(0.5), Log1pRenormalizeProcessor()]
+        if clamps is not None:
+            primary_names = _gene_ids(adata, gene_key) if gene_key is not None else [str(g) for g in adata.var_names]
+            (raw_clamp_set,) = ClampSet.parse(clamps)
+            resolved_clamp_set = _resolve_clamp_set(raw_clamp_set, primary_names, adata.var)
+            graph, gene_mask = apply_gene_clamps(graph, resolved_clamp_set, gene_names=primary_names)
+            processors.append(FrozenGenesProcessor(gene_mask))
+
+        options = SimulationOptions(processors=processors, num_hops=num_hops)
+        step_matrices: list[csr_matrix] = []
+        full_order = np.arange(adata.n_obs, dtype=np.int64)
+        base_x = csr_matrix(adata.X, dtype=np.float32)
+        try:
+            plan = SubgraphPlan.build(graph, batch_size=cells_per_batch, num_hops=num_hops, num_workers=0)
+            for _step, update in simulate_iter(
+                self.model,
+                graph,
+                options=options,
+                num_steps=num_steps,
+                gene_projection=projection,
+                batch_size=cells_per_batch,
+                num_workers=0,
+                plan=plan,
+            ):
+                cells_np = update.cells.numpy()
+                expr = update.expressions.astype(np.float32)
+                if cells_np.size == adata.n_obs and np.array_equal(cells_np, full_order):
+                    step_matrices.append(expr)
+                else:
+                    mat = base_x.copy().tolil()
+                    mat[cells_np] = expr
+                    step_matrices.append(mat.tocsr())
+        finally:
+            release_gpu_cache()
+
+        result = adata.copy()
+        result.X = step_matrices[-1]
+        if num_steps > 1:
+            for idx, mat in enumerate(step_matrices, start=1):
+                result.layers[f"step_{idx}"] = mat
+        result.uns["singlomers_simulation"] = {
+            "num_steps": int(num_steps),
+            "clamps": resolved_clamp_set.spec() if resolved_clamp_set is not None else "",
+        }
+        return result
 
     def _call(self, task: str, adata, arguments: dict, *, classifier=None, pipe=None):
         active_pipe = pipe or self.pipelines[task]
@@ -234,11 +326,45 @@ def _gene_ids(adata, gene_key: str) -> list[str]:
     return [str(gene) for gene in adata.var[gene_key]]
 
 
+def _resolve_clamp_set(clamp_set, primary_names: list[str], var):
+    """Resolve clamp gene names against `primary_names`, falling back to unique matches in symbol columns."""
+    from singlomers.generation.clamp import ClampSet, GeneClamp
+
+    primary_set = set(primary_names)
+    symbol_maps: list[dict[str, list[int]]] = []
+    for col in _SYMBOL_COLUMNS:
+        if col in var.columns:
+            mapping: dict[str, list[int]] = {}
+            for idx, val in enumerate(var[col]):
+                mapping.setdefault(str(val), []).append(idx)
+            symbol_maps.append(mapping)
+
+    resolved = []
+    for clamp in clamp_set.clamps:
+        gene = clamp.gene
+        if gene in primary_set:
+            resolved.append(clamp)
+            continue
+        matched = None
+        for mapping in symbol_maps:
+            indices = mapping.get(gene)
+            if indices is not None:
+                if len(indices) > 1:
+                    raise ValueError(f"the gene symbol {gene!r} matches {len(indices)} genes in the tissue")
+                matched = primary_names[indices[0]]
+                break
+        resolved.append(GeneClamp(matched if matched is not None else gene, clamp.value))
+    return ClampSet(tuple(resolved))
+
+
 def parse_arguments(task: str, query: dict) -> dict:
     """The pipeline arguments of a request, from its query string. Raises `TaskError` for a bad value."""
     types = {**GRAPH_ARGUMENTS, **CALL_ARGUMENTS, "gene_key": str}
     if task == "embedding":
         types["with_centre_cells"] = _boolean
+    if task == "simulation":
+        types["num_steps"] = _positive_steps
+        types["clamps"] = _clamps_spec
     unknown = sorted(set(query) - set(types))
     if unknown:
         raise TaskError(400, f"unknown arguments {unknown}. The arguments are {sorted(types)}")
@@ -246,6 +372,22 @@ def parse_arguments(task: str, query: dict) -> dict:
         return {name: types[name](value) for name, value in query.items()}
     except ValueError as error:
         raise TaskError(400, f"bad argument: {error}") from error
+
+
+def _positive_steps(value: str) -> int:
+    steps = int(value)
+    if not 1 <= steps <= MAX_SIMULATION_STEPS:
+        raise ValueError(f"num_steps must be from 1 to {MAX_SIMULATION_STEPS}, got {steps}")
+    return steps
+
+
+def _clamps_spec(value: str) -> str:
+    from singlomers.generation.clamp import ClampSet
+
+    clamp_sets = ClampSet.parse(value)
+    if len(clamp_sets) != 1:
+        raise ValueError("simulation takes 1 clamp set; join multiple genes with '+'")
+    return clamp_sets[0].spec()
 
 
 def _boolean(value: str) -> bool:

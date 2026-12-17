@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { Download } from 'lucide-svelte'
+  import { ChevronLeft, ChevronRight, Download, Pause, Play } from 'lucide-svelte'
   import { column, getJson } from '../lib/api'
+  import { formatClampToken } from '../lib/clamps'
   import { DIVERGING, SEQUENTIAL } from '../lib/colors'
   import { fit, singleMap, type PlotController } from '../lib/maps'
   import { difference, histogram2d, sortGenes, unit, type GeneRow } from '../lib/simulation'
@@ -20,6 +21,9 @@
   let sortKey = $state<'model' | 'baseline' | 'gain'>('model')
   let descending = $state(true)
   let selectedGeneId = $state('')
+  let selectedStep = $state(1)
+  let playing = $state(false)
+  let drawToken = 0
 
   let exprLimit = $state(1)
   let diffLimit = $state(1)
@@ -32,11 +36,17 @@
   let plots: [PlotController, PlotController, PlotController] | null = null
   let posTissue = $state<[Float32Array, Float32Array] | null>(null)
 
+  const numSteps = $derived(view?.num_steps ?? 1)
+  const activeStepInfo = $derived(view?.steps?.find((s) => s.step === selectedStep) ?? null)
+  const activeScores = $derived(activeStepInfo?.scores ?? view?.scores ?? null)
+  const activeGeneModelR = $derived(activeStepInfo?.gene_r?.model ?? view?.gene_r?.model ?? [])
+  const clampedById = $derived(new Map((view?.clamps ?? []).map((c) => [c.id, c])))
+
   const allGenes = $derived<GeneRow[]>(
     (view?.genes ?? []).map((g, i) => ({
       id: g.id,
       symbol: g.symbol,
-      model: view?.gene_r?.model?.[i] ?? null,
+      model: activeGeneModelR[i] ?? null,
       baseline: view?.gene_r?.baseline?.[i] ?? null,
       mean: view?.gene_r?.mean?.[i] ?? null,
     })),
@@ -64,14 +74,17 @@
     return value == null || !Number.isFinite(value) ? '—' : value.toFixed(2)
   }
 
-  async function drawGene(geneId: string) {
+  async function drawGene(geneId: string, step: number) {
     if (!view || !plots || !posTissue || !geneId) return
+    const token = ++drawToken
     error = ''
     try {
+      const simCol = (view.num_steps ?? 1) > 1 ? `sim:step:${step}:${geneId}` : `sim:${geneId}`
       const [measured, simulated] = (await Promise.all([
         column(`/runs/${run.id}`, `gene:${geneId}`, 'float32', view.cells),
-        column(`/runs/${run.id}`, `sim:${geneId}`, 'float32', view.cells),
+        column(`/runs/${run.id}`, simCol, 'float32', view.cells),
       ])) as [Float32Array, Float32Array]
+      if (token !== drawToken || !plots || !posTissue) return
       let top = 0
       for (let i = 0; i < measured.length; i++) {
         if (measured[i] > top) top = measured[i]
@@ -88,7 +101,7 @@
         plots[2].draw(posTissue, { kind: 'number', values: diff.values, scale: DIVERGING }),
       ])
     } catch (cause) {
-      error = cause instanceof Error ? cause.message : String(cause)
+      if (token === drawToken) error = cause instanceof Error ? cause.message : String(cause)
     }
   }
 
@@ -97,6 +110,7 @@
     try {
       const v = await getJson<RunView>(`/runs/${run.id}/view`)
       view = v
+      selectedStep = v.num_steps ?? 1
       const [x, y] = (await Promise.all([
         column(`/runs/${run.id}`, 'x', 'float32', v.cells),
         column(`/runs/${run.id}`, 'y', 'float32', v.cells),
@@ -114,7 +128,7 @@
         true,
       )
       selectedGeneId = sorted[0]?.id ?? ''
-      if (selectedGeneId) await drawGene(selectedGeneId)
+      if (selectedGeneId) await drawGene(selectedGeneId, selectedStep)
     } catch (cause) {
       error = cause instanceof Error ? cause.message : String(cause)
     }
@@ -150,8 +164,16 @@
 
   $effect(() => {
     if (selectedGeneId && posTissue && plots) {
-      void drawGene(selectedGeneId)
+      void drawGene(selectedGeneId, selectedStep)
     }
+  })
+
+  $effect(() => {
+    if (!playing || numSteps <= 1) return
+    const timer = setInterval(() => {
+      selectedStep = selectedStep >= numSteps ? 1 : selectedStep + 1
+    }, 900)
+    return () => clearInterval(timer)
   })
 </script>
 
@@ -163,9 +185,19 @@
     <span class="text-xs text-muted-foreground">
       {run.sample_name ?? run.sample_id} · {(view?.cells ?? run.cells ?? 0).toLocaleString()} cells ·
       {(view?.genes.length ?? 0).toLocaleString()} genes
+      {#if numSteps > 1}· {numSteps} steps{/if}
       {#if run.request_seconds != null}· request {Math.round(run.request_seconds)} s{/if}
       {#if run.derive_seconds != null}· derive {Math.round(run.derive_seconds)} s{/if}
     </span>
+    {#if (view?.clamps?.length ?? 0) > 0}
+      <div class="flex flex-wrap items-center gap-1.5" data-testid="sim-clamps-badges">
+        {#each view?.clamps ?? [] as c (c.id)}
+          <span class="badge bg-indigo-100 font-mono text-xs font-medium text-indigo-900">
+            {c.symbol ?? c.id}: {formatClampToken(c.token)}
+          </span>
+        {/each}
+      </div>
+    {/if}
     <div class="ml-auto flex flex-wrap items-center gap-2">
       <a class="btn" href={`/api/runs/${run.id}/output`} download>
         <Download class="h-4 w-4" />
@@ -175,12 +207,73 @@
         <Download class="h-4 w-4" />
         Annotated h5ad
       </a>
-      <a class="btn" href={`/api/runs/${run.id}/table.csv`} download>
+      <a class="btn" href={numSteps > 1 ? `/api/runs/${run.id}/table.csv?step=${selectedStep}` : `/api/runs/${run.id}/table.csv`} download>
         <Download class="h-4 w-4" />
         Table (CSV)
       </a>
     </div>
   </div>
+
+  {#if numSteps > 1}
+    <div class="card flex flex-wrap items-center gap-3 px-4 py-2.5" data-testid="step-scrubber">
+      <span class="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Time step</span>
+      <div class="flex items-center gap-1">
+        <button
+          type="button"
+          class="btn px-2 py-1"
+          data-testid="step-play"
+          title={playing ? 'Pause playback' : 'Play across steps'}
+          onclick={() => (playing = !playing)}
+        >
+          {#if playing}
+            <Pause class="h-3.5 w-3.5" />
+          {:else}
+            <Play class="h-3.5 w-3.5" />
+          {/if}
+        </button>
+        <button
+          type="button"
+          class="btn px-2 py-1"
+          data-testid="step-prev"
+          disabled={selectedStep <= 1}
+          aria-label="Previous step"
+          onclick={() => {
+            playing = false
+            selectedStep = Math.max(1, selectedStep - 1)
+          }}
+        >
+          <ChevronLeft class="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          class="btn px-2 py-1"
+          data-testid="step-next"
+          disabled={selectedStep >= numSteps}
+          aria-label="Next step"
+          onclick={() => {
+            playing = false
+            selectedStep = Math.min(numSteps, selectedStep + 1)
+          }}
+        >
+          <ChevronRight class="h-3.5 w-3.5" />
+        </button>
+      </div>
+      <input
+        type="range"
+        min="1"
+        max={numSteps}
+        step="1"
+        bind:value={selectedStep}
+        oninput={() => (playing = false)}
+        data-testid="step-slider"
+        class="h-2 min-w-40 flex-1 accent-accent"
+        aria-label="Simulation time step"
+      />
+      <span class="font-mono text-xs font-semibold tabular-nums" data-testid="step-label">
+        Step {selectedStep} / {numSteps}
+      </span>
+    </div>
+  {/if}
 
   {#if error}
     <div class="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800" role="alert">
@@ -191,26 +284,26 @@
   <div class="grid grid-cols-2 gap-3 lg:grid-cols-5">
     <div class="card p-3">
       <div class="text-xs text-muted-foreground">Median r of a gene, model</div>
-      <div class="mt-1 text-2xl font-semibold tabular-nums">{fmtScore(view?.scores?.model.gene_r)}</div>
+      <div class="mt-1 text-2xl font-semibold tabular-nums">{fmtScore(activeScores?.model.gene_r)}</div>
     </div>
     <div class="card p-3">
       <div class="text-xs text-muted-foreground">Median r of a gene, mean of the neighbours</div>
-      <div class="mt-1 text-2xl font-semibold tabular-nums">{fmtScore(view?.scores?.baseline.gene_r)}</div>
+      <div class="mt-1 text-2xl font-semibold tabular-nums">{fmtScore(activeScores?.baseline.gene_r)}</div>
     </div>
     <div class="card p-3">
       <div class="text-xs text-muted-foreground">Median r of a cell, model</div>
-      <div class="mt-1 text-2xl font-semibold tabular-nums">{fmtScore(view?.scores?.model.cell_r)}</div>
+      <div class="mt-1 text-2xl font-semibold tabular-nums">{fmtScore(activeScores?.model.cell_r)}</div>
     </div>
     <div class="card p-3">
       <div class="text-xs text-muted-foreground">Median r of a cell, mean of the neighbours</div>
-      <div class="mt-1 text-2xl font-semibold tabular-nums">{fmtScore(view?.scores?.baseline.cell_r)}</div>
+      <div class="mt-1 text-2xl font-semibold tabular-nums">{fmtScore(activeScores?.baseline.cell_r)}</div>
     </div>
     <div class="card p-3">
       <div class="text-xs text-muted-foreground">
         Cells with a neighbour within {run.arguments.radius ?? '20'} um
       </div>
       <div class="mt-1 text-2xl font-semibold tabular-nums">
-        {view?.scores?.cells != null ? view.scores.cells.toLocaleString() : '—'}
+        {activeScores?.cells != null ? activeScores.cells.toLocaleString() : '—'}
       </div>
     </div>
   </div>
@@ -258,7 +351,14 @@
                   )}
                   onclick={() => (selectedGeneId = g.id)}
                 >
-                  <td class="td font-mono text-xs">{g.symbol ?? g.id}</td>
+                  <td class="td font-mono text-xs">
+                    {g.symbol ?? g.id}
+                    {#if clampedById.has(g.id)}
+                      <span class="ml-1 rounded bg-indigo-100 px-1 py-0.5 text-[10px] font-semibold text-indigo-900">
+                        {clampedById.get(g.id)?.token}
+                      </span>
+                    {/if}
+                  </td>
                   <td class="td whitespace-nowrap tabular-nums">
                     {#if g.model != null}
                       <span class="mr-1.5 inline-block h-2 w-10 overflow-hidden rounded bg-border align-middle">
@@ -284,11 +384,17 @@
 
     <div class="space-y-4 lg:col-span-8">
       {#if currentGene}
+        {@const activeClamp = clampedById.get(currentGene.id)}
         <div class="flex flex-wrap items-baseline gap-2 text-sm">
           <span class="font-mono font-semibold">{currentGene.symbol ?? currentGene.id}</span>
           <span class="font-mono text-xs text-muted-foreground">{currentGene.id}</span>
+          {#if activeClamp}
+            <span class="badge bg-indigo-100 font-mono text-xs font-medium text-indigo-900">
+              clamped {formatClampToken(activeClamp.token)}
+            </span>
+          {/if}
           <span class="text-xs text-muted-foreground">
-            · r {fmtScore(currentGene.model)} over {(view?.scores?.cells ?? 0).toLocaleString()} cells
+            · r {fmtScore(currentGene.model)} over {(activeScores?.cells ?? 0).toLocaleString()} cells
           </span>
         </div>
       {/if}
@@ -302,7 +408,7 @@
         </div>
         <div class="relative h-64 overflow-hidden rounded-lg border border-border bg-muted/40">
           <span class="pointer-events-none absolute left-2 top-2 z-10 rounded border border-border bg-white/90 px-2 py-0.5 text-xs font-semibold">
-            Simulated
+            {numSteps > 1 ? `Simulated · step ${selectedStep}` : 'Simulated'}
           </span>
           <canvas bind:this={simulatedCanvas} class="h-full w-full" data-testid="map-simulated"></canvas>
         </div>
