@@ -424,6 +424,7 @@ async def post_run(request: Request):
         json.dumps(report.to_dict(include_stats=False)),
         actor,
     )
+    state.store.join_ring(actor or 0, model)  # a user with no queued run joins the user ring at its tail
     state.store.record_action(actor, "start_run", f"#{run_id} ({task})")
     state.queue.submit(model)
     row = state.store.one("SELECT * FROM runs WHERE id = ?", run_id)

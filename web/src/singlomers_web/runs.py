@@ -20,7 +20,7 @@ from singlomers_web.objects import ObjectStore
 from singlomers_web.samples import BadSample, request_body, stats_for_chosen_keys
 from singlomers_web.settings import BODY_LIMIT, Settings
 from singlomers_web.store import Store
-from singlomers_web.vocab import resolve_model_vocabulary
+from singlomers_web.vocab import resolve_model_hidden_size, resolve_model_vocabulary
 
 ARGUMENTS: dict[str, type] = {
     "radius": float,
@@ -75,18 +75,22 @@ def validate_arguments(task: str, given: dict) -> dict[str, str]:
 
 
 def input_options(summary: dict, options: dict) -> dict:
-    """Validate coordinates_key, gene_key and sample_key against the sample summary.
+    """Validate coordinates_key, gene_key and sample_key against the sample summary. "auto" resolves per sample.
 
-    A new run has `normalize: False`: Preprocess & QC replaces the per-run toggle (open question 12). A run that was
-    queued before keeps its flag, and `write_body()` still reads it.
+    A new run has `normalize: False`: Preprocess & QC replaces the per-run toggle. A run that was queued before keeps
+    its flag, and the derive step still reads it.
     """
     coords = summary.get("coordinates") or []
-    coordinates_key = options.get("coordinates_key") or (coords[0] if coords else None)
+    coordinates_key = options.get("coordinates_key") or "auto"
+    if coordinates_key == "auto":  # a stored sample from before C1 can still list "X_umap" first
+        coordinates_key = "spatial" if "spatial" in coords else (coords[0] if coords else None)
     if coordinates_key not in coords:
         raise ValueError(f"unknown coordinates_key {coordinates_key!r}; valid: {coords}")
 
     var_names = [entry["name"] for entry in summary.get("var") or []]
-    gene_key = options.get("gene_key") or summary.get("gene_key") or "index"
+    gene_key = options.get("gene_key") or "auto"
+    if gene_key == "auto":
+        gene_key = summary.get("gene_key") or "index"
     if gene_key not in var_names:
         raise ValueError(f"unknown gene_key {gene_key!r}; valid: {var_names}")
 
@@ -96,12 +100,53 @@ def input_options(summary: dict, options: dict) -> dict:
         if sample_key not in obs_names:
             raise ValueError(f"unknown sample_key {sample_key!r}")
 
-    return {
-        "coordinates_key": coordinates_key,
-        "gene_key": gene_key,
-        "sample_key": sample_key,
-        "normalize": False,
-    }
+    return {"coordinates_key": coordinates_key, "gene_key": gene_key, "sample_key": sample_key, "normalize": False}
+
+
+async def classifier_checks(state, payload: dict, width: int | None) -> list[SanityCheckItem]:
+    """The checks of the classifier of a classification run against the width of the model."""
+    if payload["task"] != "classification" or not payload.get("classifier_id"):
+        return []
+    clf = state.store.get_classifier(payload["classifier_id"])
+    if clf is None:
+        return [
+            SanityCheckItem(
+                code="classifier_missing",
+                level="error",
+                scope="inference",
+                message=f"no classifier {payload['classifier_id']}",
+            )
+        ]
+    if width is None:
+        return [
+            SanityCheckItem(
+                code="classifier_dim_unverified",
+                level="info",
+                scope="inference",
+                message=f"the width of {payload.get('model')} is not known before its first "
+                f"embedding run; the classifier takes {clf['hidden_size']} values",
+            )
+        ]
+    if int(clf["hidden_size"]) != width:
+        return [
+            SanityCheckItem(
+                code="classifier_dim_mismatch",
+                level="error",
+                scope="inference",
+                message=f"the classifier takes {clf['hidden_size']} values, and {payload.get('model')} gives {width}",
+                metric={"model_hidden_size": width, "classifier_hidden_size": clf["hidden_size"]},
+            )
+        ]
+    if clf.get("base_model") and clf["base_model"] != payload.get("model"):
+        return [
+            SanityCheckItem(
+                code="classifier_model_mismatch",
+                level="warning",
+                scope="inference",
+                message=f"the classifier was fit on {clf['base_model']}",
+            )
+        ]
+    return []
 
 
 async def check_run_preflight(state, payload: dict) -> SanityReport:
@@ -123,6 +168,13 @@ async def check_run_preflight(state, payload: dict) -> SanityReport:
         radius=None if arguments.get("knn") or arguments.get("knn_radius") else float(arguments.get("radius", 20.0)),
         strict_scale=True,  # the web blocks a run on a scale that is not CP10K log1p (open question 29)
     )
+    # `_width` is a key that only check_sample_for_batch() sets, so a batch resolves the width 1 time.
+    width = payload["_width"] if "_width" in payload else await resolve_model_hidden_size(state.training, model)
+    checks = list(report.checks)
+    if payload["task"] in ("embedding", "classification"):  # the derive step needs each cell (consideration 5)
+        checks = [dataclasses.replace(c, level="error") if c.code == "sample_min_cells" else c for c in checks]
+    checks += await classifier_checks(state, payload, width)
+    report = dataclasses.replace(report, passed=all(c.level != "error" for c in checks), checks=checks)
     if payload["task"] == "simulation" and "clamps" in arguments:
         sample_file = state.settings.data_dir / "samples" / sample["id"] / "sample.h5ad"
         try:

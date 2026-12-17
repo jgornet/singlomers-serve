@@ -183,6 +183,8 @@ def summarize(path: Path) -> dict:
                 and np.isfinite(values).all()
             ):
                 coordinates.append(key)
+        if "spatial" in coordinates:  # HDF5 lists obsm keys in alphabetical order: "X_umap" comes before "spatial"
+            coordinates.insert(0, coordinates.pop(coordinates.index("spatial")))
         step = max(1, math.ceil(adata.n_obs / 20_000))
         preview = np.asarray(adata.obsm[coordinates[0]])[::step, :2].astype(np.float32) if coordinates else None
         genes = gene_candidates(adata)
@@ -529,6 +531,22 @@ def preprocess_sample(
     return _persist_derived_sample(settings, store, parent_row, payload, preset, qc, norm, out_adata, report)
 
 
+def unique_display_name(store: Store, name: str, sample_id: str) -> str:
+    """`name`, or `name (#k)` with the smallest k >= 2 that no other sample uses. The same sample keeps its name."""
+    used = {
+        row["name"]
+        for row in store.all(
+            "SELECT name FROM samples WHERE id != ? AND (name = ? OR name LIKE ?)", sample_id, name, f"{name} (#%)"
+        )
+    }
+    if name not in used:
+        return name
+    k = 2
+    while f"{name} (#{k})" in used:  # bounded: at most len(used) + 1 tries
+        k += 1
+    return f"{name} (#{k})"
+
+
 def _persist_derived_sample(settings, store, parent_row, payload, preset, qc, norm, out_adata, report) -> dict:
     temp = settings.data_dir / "tmp" / f"{uuid.uuid4().hex}.h5ad"
     temp.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -536,6 +554,7 @@ def _persist_derived_sample(settings, store, parent_row, payload, preset, qc, no
         out_adata.write_h5ad(temp)
         sample_id = _sha256_file(temp)[:16]
         name = str(payload.get("name") or "").strip() or f"{Path(parent_row['name']).stem} ({preset})"
+        name = unique_display_name(store, name, sample_id)  # the same content keeps its row (store_sample_file)
         provenance = {
             "preset": preset,
             "qc": dataclasses.asdict(qc),

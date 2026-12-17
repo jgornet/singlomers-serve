@@ -64,6 +64,18 @@ def build_settings(argv: list[str] | None = None, env: dict[str, str] | None = N
         default=int(environ.get("MAX_PREPROCESS_NNZ", "240000000")),
         help="the most stored values of the matrix of 1 Preprocess & QC call; set it with the memory limit",
     )
+    parser.add_argument(
+        "--max-batch-embedding-cells",
+        type=int,
+        default=int(environ.get("MAX_BATCH_EMBEDDING_CELLS", "1000000")),
+        help="the most cells of the joint UMAP and Leiden of an embedding batch; above it they use landmarks",
+    )
+    parser.add_argument(
+        "--max-cpu-fit-cells",
+        type=int,
+        default=int(environ.get("MAX_CPU_FIT_CELLS", "500000")),
+        help="the most labeled cells of a CPU classifier-fit from an embedding batch; set it with the memory limit",
+    )
     parser.add_argument("--insecure-key", action="store_true")
     parser.add_argument("--training-s3-prefix", default=environ.get("TRAINING_S3_PREFIX", "training"))
     parser.add_argument("--datasets-s3-prefix", default=environ.get("DATASETS_S3_PREFIX", "datasets"))
@@ -114,6 +126,8 @@ def build_settings(argv: list[str] | None = None, env: dict[str, str] | None = N
         max_uri_bytes=args.max_uri_bytes,
         max_data_bytes=args.max_data_bytes,
         max_preprocess_nnz=args.max_preprocess_nnz,
+        max_batch_embedding_cells=args.max_batch_embedding_cells,
+        max_cpu_fit_cells=args.max_cpu_fit_cells,
         insecure_key=args.insecure_key,
         training_s3_prefix=args.training_s3_prefix.strip("/"),
         datasets_s3_prefix=args.datasets_s3_prefix.strip("/"),
