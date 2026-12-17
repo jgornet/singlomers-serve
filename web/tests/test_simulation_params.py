@@ -154,6 +154,13 @@ async def test_sample_genes_preflight_and_multistep_clamped_simulation(tmp_path:
 
             # Verify view.json includes all steps and clamp metadata
             view = (await api.get(f"/api/runs/{rid}/view")).json()
+            # designs/agent-mcp.org: a multi-step run has a digest of its last step
+            assert (data / "runs" / str(rid) / "agent.json").is_file()
+            digest = (await api.get(f"/api/runs/{rid}/agent")).json()
+            assert (
+                digest["run"]["state"] == "done"
+                and digest["simulation"]["scores"]["gene_pearson_r"]["evaluated_genes"] >= 1
+            )
             assert view["num_steps"] == 4
             assert len(view["steps"]) == 4
             assert [s["step"] for s in view["steps"]] == [1, 2, 3, 4]
