@@ -13,7 +13,9 @@ s3:
 
 training:
   enabled: true
+  trainImage: "us-central1-docker.pkg.dev/caltech-thomson-cifm-retrain/singlomers/singlomers-serve@sha256:1741f2f6b172a0e56a516970ff855eeb0a5fa82e6100db867735f914a5a178ff"
   s3Prefix: training
+  datasetsS3Prefix: datasets
   classifiersPrefix: classifiers
   filestoreNfsServer: ""
   filestoreNfsPath: "/cedana_csx"
@@ -21,16 +23,29 @@ training:
   datasetsPrefix: "/mnt/cedana-csx/datasets"
   xlaCacheDir: "/mnt/cedana-csx/xla-cache"
   maxGpuSecondsCap: 43200
-  preemptMode: criu
+  preemptMode: graceful_sigterm
 
 secret:
   existingSecret: singlomers-web-secrets
+
+auth:
+  required: true
+  existingSecret: singlomers-web-oauth
+  publicURL: "https://singlomers.com"
+  adminGitHubLogins: "jgornet"
 
 storage:
   size: 50Gi
   storageClass: standard-rwo
 
+# GKE routes https://singlomers.com through the Switchyard Gateway (which keeps /v1, /health and /metrics)
+# directly to singlomers-web, where Google and GitHub OAuth protect the UI and /api/*.
 ingress:
   enabled: false
-  authSecret: singlomers-web-auth
-  authRealm: singlomers-web
+
+gateway:
+  enabled: true
+  host: singlomers.com
+  existing:
+    name: switchyard-gateway
+    namespace: cedana-token-factory

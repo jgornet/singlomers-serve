@@ -53,10 +53,41 @@ class Settings:
     max_gpu_seconds_cap: int = 43200
     preempt_mode: str = "criu"
     default_train_image: str | None = None
+    public_url: str | None = None
+    session_secret: str | None = None
+    google_client_id: str | None = None
+    google_client_secret: str | None = None
+    github_client_id: str | None = None
+    github_client_secret: str | None = None
+    admin_emails: tuple[str, ...] = ()
+    admin_github_logins: tuple[str, ...] = ()
+    revoked_users: tuple[str, ...] = ()
+    require_auth: bool = False
 
     @property
     def training_enabled(self) -> bool:
         return bool(self.spoke_url and self.s3_bucket)
+
+    @property
+    def google_enabled(self) -> bool:
+        return bool(self.google_client_id and self.google_client_secret)
+
+    @property
+    def github_enabled(self) -> bool:
+        return bool(self.github_client_id and self.github_client_secret)
+
+    @property
+    def oauth_providers(self) -> tuple[str, ...]:
+        out: list[str] = []
+        if self.google_enabled:
+            out.append("google")
+        if self.github_enabled:
+            out.append("github")
+        return tuple(out)
+
+    @property
+    def auth_enabled(self) -> bool:
+        return bool(self.require_auth or self.oauth_providers)
 
     def read_spoke_token(self) -> str | None:
         """The token of the spoke API. The file is read at each call, so a new token needs no restart."""
@@ -72,10 +103,23 @@ class Settings:
         urls.update({f"--endpoint {name}": url for name, url in self.endpoints.items()})
         if self.spoke_url:
             urls["--spoke-url"] = self.spoke_url
+        if self.public_url:
+            urls["--public-url"] = self.public_url
         for flag, url in urls.items():
             parts = urlsplit(url)
             if parts.scheme not in ("http", "https") or not parts.hostname:
                 raise ValueError(f"{flag} must be http:// or https:// with a host, got {url!r}")
+        if bool(self.google_client_id) != bool(self.google_client_secret):
+            raise ValueError("GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET must be set together")
+        if bool(self.github_client_id) != bool(self.github_client_secret):
+            raise ValueError("GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET must be set together")
+        if self.auth_enabled:
+            if not self.oauth_providers:
+                raise ValueError("OAuth is required (--require-auth), so configure Google and/or GitHub OAuth")
+            if not self.session_secret or len(self.session_secret) < 32:
+                raise ValueError("SESSION_SECRET must be at least 32 characters when OAuth is enabled")
+            if self.public_url and not self.insecure_key and not key_may_go_to(self.public_url):
+                raise ValueError(f"--public-url must use HTTPS outside localhost, got {self.public_url!r}")
         if self.insecure_key:
             return
         if self.key and not key_may_go_to(self.switchyard_url):

@@ -18,11 +18,21 @@ import anndata
 import h5py
 import httpx
 import numpy as np
-from fastapi import APIRouter, FastAPI, Request
+from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
+from singlomers_web.auth import (
+    AuthError,
+    api_auth_router,
+    api_users_router,
+    clear_cookie,
+    is_secure_request,
+    oauth_router,
+    require_user,
+    session_cookie_name,
+)
 from singlomers_web.client import EndpointClient, RunFailed
 from singlomers_web.derive import annotated, clusters_again, compare_classification_obs, run_column
 from singlomers_web.runs import (
@@ -58,9 +68,14 @@ from singlomers_web.training import (
 from singlomers_web.vocab import resolve_model_vocabulary
 from singlomers_web.xenium import add_xenium
 
-api_router = APIRouter()
+api_router = APIRouter(dependencies=[Depends(require_user)])
 BUSY_CLUSTERS: set[int] = set()  # the runs whose clusters are computed now
 STATE_TYPES = ("application/json", "application/x-hdf5", "application/zip", "application/x-tar", "application/gzip")
+
+
+def _actor_id(request: Request) -> int | None:
+    user = getattr(request.state, "user", None)
+    return int(user["id"]) if user is not None else None
 
 
 def blocked(report) -> JSONResponse:
@@ -191,6 +206,12 @@ async def put_sample(request: Request, name: str, min_counts: int = 20):
         return fail(413, str(error))
     finally:
         path.unlink(missing_ok=True)  # add_h5ad moved the file when it kept it
+    actor = _actor_id(request)
+    if actor is not None:
+        store.run(
+            "UPDATE samples SET created_by_user_id = COALESCE(created_by_user_id, ?) WHERE id = ?", actor, row["id"]
+        )
+        store.record_action(actor, "upload_sample", str(row["id"]))
     return row
 
 
@@ -263,6 +284,7 @@ async def delete_sample(request: Request, sample_id: str):
         shutil.rmtree(settings.data_dir / "runs" / str(run["id"]), ignore_errors=True)
     shutil.rmtree(settings.data_dir / "samples" / sample_id, ignore_errors=True)
     invalidate_used_bytes(settings.data_dir)
+    store.record_action(_actor_id(request), "delete_sample", f"{sample_id} ({row['name']})")
     return {"deleted": sample_id}
 
 
@@ -295,6 +317,16 @@ async def post_preprocess_sample(request: Request, sample_id: str):
             return fail(507, str(error))
         finally:
             state.preprocessing.discard(sample_id)
+    actor = _actor_id(request)
+    if actor is not None and isinstance(result, dict) and isinstance(result.get("sample"), dict):
+        derived_id = result["sample"].get("id")
+        if derived_id:
+            state.store.run(
+                "UPDATE samples SET created_by_user_id = COALESCE(created_by_user_id, ?) WHERE id = ?",
+                actor,
+                derived_id,
+            )
+            state.store.record_action(actor, "preprocess_sample", str(derived_id))
     return result
 
 
@@ -340,9 +372,10 @@ async def post_run(request: Request):
     if chosen["sample_key"]:
         arguments["sample_key"] = chosen["sample_key"]
     now = datetime.now(UTC).isoformat(timespec="seconds")
+    actor = _actor_id(request)
     run_id = state.store.run(
         "INSERT INTO runs (sample_id, model, task, arguments, input, state, created_at, classifier_id, "
-        "sanity_report) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)",
+        "sanity_report, created_by_user_id) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)",
         sample_id,
         model,
         task,
@@ -351,7 +384,9 @@ async def post_run(request: Request):
         now,
         classifier_id if task == "classification" else None,
         json.dumps(report.to_dict(include_stats=False)),
+        actor,
     )
+    state.store.record_action(actor, "start_run", f"#{run_id} ({task})")
     state.queue.submit(model)
     row = state.store.one("SELECT * FROM runs WHERE id = ?", run_id)
     assert row is not None
@@ -429,6 +464,7 @@ async def delete_run(request: Request, run_id: int):
     store.run("DELETE FROM runs WHERE id = ?", run_id)
     shutil.rmtree(settings.data_dir / "runs" / str(run_id), ignore_errors=True)
     invalidate_used_bytes(settings.data_dir)
+    store.record_action(_actor_id(request), "delete_run", f"#{run_id}")
     return {"deleted": run_id}
 
 
@@ -646,9 +682,14 @@ async def post_training_job(request: Request):
     if not isinstance(body, dict):
         return fail(400, "the body must be a JSON object")
     try:
-        return await tm.create_job(body)
+        created = await tm.create_job(body)
     except TrainingError as error:
         return fail(error.status, str(error))
+    actor = _actor_id(request)
+    if actor is not None and isinstance(created, dict) and created.get("id") is not None:
+        tm.store.run("UPDATE training_jobs SET created_by_user_id = ? WHERE id = ?", actor, int(created["id"]))
+        tm.store.record_action(actor, "start_training", f"#{created['id']} ({created.get('recipe', '')})")
+    return created
 
 
 @api_router.post("/training/check")
@@ -692,6 +733,7 @@ async def delete_training_job(job_id: int, request: Request):
         await tm.delete(job_id)
     except TrainingError as error:
         return fail(error.status, str(error))
+    tm.store.record_action(_actor_id(request), "delete_training", f"#{job_id}")
     return Response(status_code=204)
 
 
@@ -804,6 +846,7 @@ async def upload_classifier(request: Request, name: str, base_model: str | None 
         local.parent.mkdir(parents=True, exist_ok=True)
         local.write_bytes(raw)
         s3_uri = f"file://{local}"
+    actor = _actor_id(request)
     state.store.upsert_classifier(
         id=cid,
         name=name.strip() or cid,
@@ -815,7 +858,9 @@ async def upload_classifier(request: Request, name: str, base_model: str | None 
         s3_uri=s3_uri,
         sha256=sha256,
         created_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        created_by_user_id=actor,
     )
+    state.store.record_action(actor, "upload_classifier", cid)
     row = dict(state.store.get_classifier(cid))
     row["classes"] = classes
     return row
@@ -834,6 +879,7 @@ async def delete_classifier(classifier_id: str, request: Request):
     if active:
         return fail(409, "a classification run using this classifier is still active")
     state.store.run("DELETE FROM classifiers WHERE id = ?", classifier_id)
+    state.store.record_action(_actor_id(request), "delete_classifier", f"{classifier_id} ({row['name']})")
     return Response(status_code=204)
 
 
@@ -875,11 +921,22 @@ def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(AccessGuard, allowed_hosts=settings.allowed_hosts)
 
+    @app.exception_handler(AuthError)
+    async def handle_auth_error(request: Request, exc: AuthError) -> JSONResponse:
+        resp = fail(exc.status, exc.message)
+        if exc.clear_cookie:
+            secure = is_secure_request(request, settings)
+            clear_cookie(resp, session_cookie_name(secure), secure=secure)
+        return resp
+
     @app.get("/live")
     async def live() -> dict[str, str]:
         return {"status": "live"}
 
+    app.include_router(oauth_router, prefix="/auth")
+    app.include_router(api_auth_router, prefix="/api/auth")
     app.include_router(api_router, prefix="/api")
+    app.include_router(api_users_router, prefix="/api", dependencies=[Depends(require_user)])
     static = Path(__file__).parent / "static"
     if static.is_dir():  # the bundle of web/ui, from npm run build
         app.mount("/", StaticFiles(directory=static, html=True), name="ui")

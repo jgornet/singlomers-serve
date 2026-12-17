@@ -10,3 +10,5 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 {{- define "sw.image" -}}{{ .Values.image.repository }}:{{ .Values.image.tag }}{{- end -}}
 {{- define "sw.serviceAccountName" -}}{{ default "default" (and .Values.serviceAccount .Values.serviceAccount.name) }}{{- end -}}
+{{- define "sw.host" -}}{{ if .Values.gateway.enabled }}{{ required "gateway.host" .Values.gateway.host }}{{ else }}{{ .Values.ingress.host }}{{ end }}{{- end -}}
+{{- define "sw.publicURL" -}}{{ if .Values.auth.publicURL }}{{ .Values.auth.publicURL }}{{ else }}https://{{ include "sw.host" . }}{{ end }}{{- end -}}

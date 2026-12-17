@@ -27,11 +27,20 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - "--allowed-host"
-            - {{ .Values.ingress.host | quote }}
+            - {{ include "sw.host" . | quote }}
             - "--allowed-host"
             - "localhost"
             - "--max-preprocess-nnz"
             - {{ .Values.maxPreprocessNnz | int64 | quote }}
+            {{- if .Values.auth.required }}
+            - "--require-auth"
+            - "--public-url"
+            - {{ include "sw.publicURL" . | quote }}
+            {{- end }}
+            {{- if and .Values.spokeURL .Values.spokeTokenFile }}
+            - "--spoke-token-file"
+            - {{ .Values.spokeTokenFile | quote }}
+            {{- end }}
             {{- if .Values.s3.bucket }}
             - "--s3-credentials"
             - "/var/run/s3/credentials"
@@ -40,10 +49,12 @@ spec:
             - name: http
               containerPort: 8080
           env:
+            # A directory below the mount: the process makes and owns it. The root of a volume
+            # has the owner root, and the backend sets the mode of its data directory.
             - name: SINGLOMERS_WEB_DATA
-              value: "/data"
+              value: "/data/singlomers-web"
             - name: NUMBA_CACHE_DIR
-              value: "/data/cache/numba"
+              value: "/data/singlomers-web/cache/numba"
             - name: SWITCHYARD_URL
               value: {{ .Values.switchyardURL | quote }}
             {{- if .Values.spokeURL }}
@@ -60,17 +71,21 @@ spec:
               value: {{ .Values.training.enabled | quote }}
             {{- if .Values.training.enabled }}
             {{- if .Values.training.trainImage }}
-            - name: SINGLOMERS_TRAIN_IMAGE
+            - name: DEFAULT_TRAIN_IMAGE
               value: {{ .Values.training.trainImage | quote }}
             {{- end }}
-            - name: SINGLOMERS_TRAINING_S3_PREFIX
+            - name: TRAINING_S3_PREFIX
               value: {{ .Values.training.s3Prefix | default "training" | quote }}
-            - name: SINGLOMERS_CLASSIFIERS_S3_PREFIX
+            - name: DATASETS_S3_PREFIX
+              value: {{ .Values.training.datasetsS3Prefix | default "datasets" | quote }}
+            - name: CLASSIFIERS_S3_PREFIX
               value: {{ .Values.training.classifiersPrefix | default "classifiers" | quote }}
-            - name: SINGLOMERS_MAX_GPU_SECONDS_CAP
+            - name: MAX_GPU_SECONDS_CAP
               value: {{ .Values.training.maxGpuSecondsCap | default 43200 | quote }}
-            - name: SINGLOMERS_PREEMPT_MODE
+            - name: TRAINING_PREEMPT_MODE
               value: {{ .Values.training.preemptMode | default "criu" | quote }}
+            - name: TRAINING_NFS_HOST_PATH
+              value: {{ .Values.training.filestoreMountPath | default "/mnt/cedana-csx" | quote }}
             - name: SINGLOMERS_XLA_CACHE_DIR
               value: {{ .Values.training.xlaCacheDir | default "/mnt/cedana-csx/xla-cache" | quote }}
             {{- if .Values.training.filestoreNfsServer }}
@@ -80,6 +95,8 @@ spec:
               value: {{ .Values.training.filestoreNfsPath | quote }}
             - name: SINGLOMERS_FILESTORE_MOUNT_PATH
               value: {{ .Values.training.filestoreMountPath | quote }}
+            - name: DATASETS_NFS_DIR
+              value: {{ .Values.training.datasetsPrefix | default "/mnt/cedana-csx/datasets" | quote }}
             {{- end }}
             {{- end }}
             {{- if .Values.s3.bucket }}
@@ -101,6 +118,50 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.secret.existingSecret }}
                   key: INFERENCE_KEY
+            {{- if .Values.auth.existingSecret }}
+            - name: SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret }}
+                  key: SESSION_SECRET
+                  optional: {{ not .Values.auth.required }}
+            - name: GOOGLE_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret }}
+                  key: GOOGLE_CLIENT_ID
+                  optional: true
+            - name: GOOGLE_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret }}
+                  key: GOOGLE_CLIENT_SECRET
+                  optional: true
+            - name: GITHUB_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret }}
+                  key: GITHUB_CLIENT_ID
+                  optional: true
+            - name: GITHUB_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret }}
+                  key: GITHUB_CLIENT_SECRET
+                  optional: true
+            {{- end }}
+            {{- if .Values.auth.adminEmails }}
+            - name: ADMIN_EMAILS
+              value: {{ .Values.auth.adminEmails | quote }}
+            {{- end }}
+            {{- if .Values.auth.adminGitHubLogins }}
+            - name: ADMIN_GITHUB_LOGINS
+              value: {{ .Values.auth.adminGitHubLogins | quote }}
+            {{- end }}
+            {{- if .Values.auth.revokedUsers }}
+            - name: REVOKED_USERS
+              value: {{ .Values.auth.revokedUsers | quote }}
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /live

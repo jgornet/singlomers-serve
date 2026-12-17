@@ -9,6 +9,12 @@ export class ApiError extends Error {
   }
 }
 
+let unauthorizedHandler: (() => void) | null = null
+
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+  unauthorizedHandler = fn
+}
+
 async function checked(response: Response): Promise<Response> {
   if (response.ok) return response
   let message = `${response.status} ${response.statusText}`
@@ -16,6 +22,9 @@ async function checked(response: Response): Promise<Response> {
     message = (await response.json()).error ?? message
   } catch {
     /* the answer is not JSON */
+  }
+  if (response.status === 401) {
+    unauthorizedHandler?.()
   }
   throw new ApiError(response.status, message)
 }
@@ -82,7 +91,10 @@ export function upload(
         /* not JSON */
       }
       if (request.status >= 200 && request.status < 300 && answer) resolve(answer as unknown as Sample)
-      else reject(new ApiError(request.status, String(answer?.error ?? `${request.status} ${request.statusText}`)))
+      else {
+        if (request.status === 401) unauthorizedHandler?.()
+        reject(new ApiError(request.status, String(answer?.error ?? `${request.status} ${request.statusText}`)))
+      }
     }
     request.send(body)
   })

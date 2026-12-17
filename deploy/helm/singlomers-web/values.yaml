@@ -20,6 +20,7 @@ training:
   enabled: true
   trainImage: ""
   s3Prefix: "training"
+  datasetsS3Prefix: "datasets"
   classifiersPrefix: "classifiers"
   filestoreNfsServer: ""
   filestoreNfsPath: "/cedana_csx"
@@ -39,6 +40,16 @@ secret:
   # The chart makes no Secret. Create this Secret with kubectl before deploying.
   existingSecret: "singlomers-web-secrets"
 
+auth:
+  required: true
+  # Create this Secret with SESSION_SECRET, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,
+  # GITHUB_CLIENT_ID, and GITHUB_CLIENT_SECRET before deploying.
+  existingSecret: "singlomers-web-oauth"
+  publicURL: ""
+  adminEmails: ""
+  adminGitHubLogins: ""
+  revokedUsers: ""
+
 storage:
   size: 50Gi
   storageClass: ""
@@ -48,9 +59,20 @@ ingress:
   className: nginx
   host: singlomers.example.com
   clusterIssuer: letsencrypt
-  authSecret: "singlomers-web-auth"
-  authRealm: "singlomers-web"
   annotations: {}
+
+# GKE Gateway API: a Global external Application Load Balancer on a reserved global address
+# with a Google-managed certificate, or attached to an existing Gateway (ingress.enabled: false).
+gateway:
+  enabled: false
+  className: gke-l7-global-external-managed
+  host: ""
+  ipName: ""
+  certName: ""
+  timeoutSec: 3600
+  existing:
+    name: ""
+    namespace: ""
 
 # The most stored values of the matrix of 1 Preprocess & QC call. A call at 240,000,000 values had a peak of 8,001 MB
 # (designs/qc-and-normalization.org, Measurement, Memory spike). Change it together with resources.limits.memory.

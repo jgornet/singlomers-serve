@@ -73,11 +73,13 @@ kubectl -n singlomers-web create secret generic singlomers-web-secrets \
   --from-literal=INFERENCE_KEY="${INFERENCE_KEY}" \
   --from-file=credentials=/path/to/s3-credentials.ini
 
-# Secret 2: HTTP basic authentication for the Ingress (htpasswd file under key "auth")
-htpasswd -nbB singlomers "${BASIC_AUTH_PASSWORD}" > /tmp/auth
-kubectl -n singlomers-web create secret generic singlomers-web-auth \
-  --from-file=auth=/tmp/auth
-rm -f /tmp/auth
+# Secret 2: Google and GitHub OAuth credentials + session signing secret
+kubectl -n singlomers-web create secret generic singlomers-web-oauth \
+  --from-literal=SESSION_SECRET="$(openssl rand -base64 48 | tr -d '\n')" \
+  --from-literal=GOOGLE_CLIENT_ID="${GOOGLE_CLIENT_ID}" \
+  --from-literal=GOOGLE_CLIENT_SECRET="${GOOGLE_CLIENT_SECRET}" \
+  --from-literal=GITHUB_CLIENT_ID="${GITHUB_CLIENT_ID}" \
+  --from-literal=GITHUB_CLIENT_SECRET="${GITHUB_CLIENT_SECRET}"
 
 # Secret 3: Harbor pull secret for private project cr.jamesgornet.com/singlomers
 kubectl -n singlomers-web create secret docker-registry harbor-pull \
