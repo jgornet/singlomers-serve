@@ -1043,6 +1043,8 @@ def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = 
         if exc.clear_cookie:
             secure = is_secure_request(request, settings)
             clear_cookie(resp, session_cookie_name(secure), secure=secure)
+        if exc.revoked:
+            resp.headers["X-Singlomers-User"] = "revoked"
         return resp
 
     @app.get("/live")

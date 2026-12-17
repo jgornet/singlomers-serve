@@ -29,19 +29,24 @@ GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token"
 GITHUB_USER_URL = "https://api.github.com/user"
 GITHUB_EMAILS_URL = "https://api.github.com/user/emails"
 
+MCP_KEY_HEADER = "x-singlomers-mcp-key"
+MCP_USER_HEADER = "x-singlomers-mcp-user"
+LOOPBACK_PEERS = ("127.0.0.1", "::1")
+
 oauth_router = APIRouter()
 api_auth_router = APIRouter()
 api_users_router = APIRouter()
 
 
 class AuthError(Exception):
-    """Raised when an /api/* request lacks a valid, non-revoked user session."""
+    """Raised when an /api/* request lacks a valid, non-revoked user."""
 
-    def __init__(self, status: int, message: str, *, clear_cookie: bool = False):
+    def __init__(self, status: int, message: str, *, clear_cookie: bool = False, revoked: bool = False):
         super().__init__(message)
         self.status = status
         self.message = message
         self.clear_cookie = clear_cookie
+        self.revoked = revoked  # singlomers-mcp deletes the grants of the user when it sees this
 
 
 def _b64url_encode(raw: bytes) -> str:
@@ -232,12 +237,37 @@ def _resolve_session(request: Request) -> tuple[dict | None, str | None, bool]:
     return user, None, False
 
 
+def _resolve_mcp_user(request: Request) -> dict | None:
+    """The user of a call of singlomers-mcp (designs/agent-mcp.org). None when the request has no key header."""
+    settings: Settings = request.app.state.settings
+    key = request.headers.get(MCP_KEY_HEADER)
+    if key is None:
+        return None
+    # scope["client"] is the TCP peer. uvicorn changes it from X-Forwarded-For only for a loopback peer,
+    # so a loopback caller that sends that header fails this check, and a caller from outside cannot pass it.
+    peer = (request.scope.get("client") or ("", 0))[0]
+    if not settings.mcp_key or peer not in LOOPBACK_PEERS or not hmac.compare_digest(key, settings.mcp_key):
+        raise AuthError(403, "the MCP key header is not accepted")
+    raw_id = request.headers.get(MCP_USER_HEADER, "")
+    user = request.app.state.store.get_user(int(raw_id)) if raw_id.isdigit() else None
+    if user is None:
+        raise AuthError(403, "the user of this agent does not exist", revoked=True)
+    revoked, reason = user_is_revoked(user, settings)
+    if revoked:
+        raise AuthError(403, reason or "Your access to singlomers.com has been revoked.", revoked=True)
+    return user
+
+
 async def require_user(request: Request) -> dict | None:
-    """FastAPI dependency enforcing an active, non-revoked session when OAuth is enabled."""
+    """FastAPI dependency: a session cookie that is not revoked, or a call of singlomers-mcp for such a user."""
     settings: Settings = request.app.state.settings
     if not settings.auth_enabled:
         request.state.user = None
         return None
+    mcp_user = _resolve_mcp_user(request)
+    if mcp_user is not None:
+        request.state.user = mcp_user
+        return mcp_user
     user, revoked_reason, should_clear = _resolve_session(request)
     if revoked_reason:
         raise AuthError(403, revoked_reason, clear_cookie=should_clear)
@@ -573,3 +603,20 @@ async def unrevoke_user_api(user_id: int, request: Request):
     store.record_action(int(admin["id"]), "unrevoke_user", f"{updated['provider']}:{updated['login']}")
     full = next((u for u in store.list_users() if int(u["id"]) == user_id), updated)
     return format_admin_user(full, settings)
+
+
+@api_auth_router.post("/mcp-grant")
+async def record_mcp_grant(request: Request):
+    """singlomers-mcp calls this after a consent. It writes the audit row of the grant."""
+    user = _resolve_mcp_user(request)
+    if user is None:
+        raise AuthError(403, "only singlomers-mcp calls this route")
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "the body is a JSON object"}, status_code=400)
+    target = f"{str(body.get('client_name') or 'client')[:80]} ({str(body.get('scope') or '')[:40]})"
+    request.app.state.store.record_action(int(user["id"]), "mcp_authorize", target)
+    return {"recorded": True}
