@@ -10,6 +10,7 @@ import json
 import os
 import re
 import secrets
+from dataclasses import dataclass
 from pathlib import Path
 
 import anndata
@@ -19,7 +20,7 @@ import pandas as pd
 import scipy.sparse
 from scipy.spatial import cKDTree
 
-from singlomers_web.samples import read_csc
+from singlomers_web.samples import gene_slice, read_csc
 from singlomers_web.settings import Settings
 from singlomers_web.store import Store
 
@@ -669,3 +670,253 @@ def run_block(run: dict) -> dict:
             "derive": run["derive_seconds"],
         },
     }
+
+
+@dataclass(frozen=True)
+class RecordQuery:
+    scope: str | None = None
+    genes: tuple[str, ...] = ()
+    cluster: int | None = None
+    pred_class: str | None = None
+    obs_filter: tuple[str, str] | None = None
+    section: str | None = None
+    min_confidence: float | None = None
+    max_confidence: float | None = None
+    max_margin: float | None = None
+    min_cell_r: float | None = None
+    max_cell_r: float | None = None
+    bbox: tuple[float, float, float, float] | None = None
+    min_mean: float | None = None
+    min_r_model: float | None = None
+    min_delta_r: float | None = None
+    sort: str | None = None
+    limit: int = 50
+    offset: int = 0
+
+
+def iter_run_records_jsonl(settings: Settings, run: dict, sample: dict, q: RecordQuery):
+    """The line `_meta`, then 1 line for each row of the page. ValueError for a query that is not valid."""
+    if not 1 <= q.limit <= 500 or q.offset < 0:
+        raise ValueError("limit must be 1..500 and offset >= 0")
+    folder = settings.data_dir / "runs" / str(run["id"])
+    view = json.loads((folder / "view.json").read_text())
+    scope = q.scope or ("genes" if run["task"] == "simulation" else "cells")
+    if scope == "genes":
+        total, page = collect_gene_records(folder, view, run, q)
+    elif scope == "cells":
+        total, page = collect_cell_records(settings, run, sample, folder, view, q)
+    else:
+        raise ValueError("scope must be 'genes' or 'cells'")
+    meta = {"run_id": run["id"], "task": run["task"], "scope": scope, "total_matching": total}
+    meta |= {"returned": len(page), "offset": q.offset, "sort": q.sort}
+    yield json.dumps({"_meta": meta}) + "\n"
+    for item in page:  # 500 rows or fewer
+        yield json.dumps(item) + "\n"
+
+
+def parse_record_query(params) -> RecordQuery:
+    """The query of records.jsonl from the query parameters. ValueError names the parameter that is not valid."""
+
+    def number(name: str, cast=float):
+        raw = params.get(name)
+        if raw is None or raw == "":
+            return None
+        try:
+            return cast(raw)
+        except ValueError:
+            raise ValueError(f"{name} is not a number") from None
+
+    obs_filter = None
+    if raw := params.get("obs_filter"):
+        column, sep, value = raw.partition(":")
+        if not sep or not column:
+            raise ValueError("obs_filter is <column>:<value>")
+        obs_filter = (column, value)
+    bbox = None
+    if raw := params.get("bbox"):
+        try:
+            bbox = tuple(float(v) for v in raw.split(","))
+        except ValueError:
+            bbox = ()
+        if len(bbox) != 4:
+            raise ValueError("bbox is min_x,min_y,max_x,max_y")
+    limit, offset = number("limit", int), number("offset", int)
+    return RecordQuery(
+        scope=params.get("scope") or None,
+        genes=tuple(g.strip() for g in (params.get("genes") or "").split(",") if g.strip()),
+        cluster=number("cluster", int),
+        pred_class=params.get("pred_class") or None,
+        obs_filter=obs_filter,
+        section=params.get("section") or None,
+        min_confidence=number("min_confidence"),
+        max_confidence=number("max_confidence"),
+        max_margin=number("max_margin"),
+        min_cell_r=number("min_cell_r"),
+        max_cell_r=number("max_cell_r"),
+        bbox=bbox,
+        min_mean=number("min_mean"),
+        min_r_model=number("min_r_model"),
+        min_delta_r=number("min_delta_r"),
+        sort=params.get("sort") or None,
+        limit=50 if limit is None else limit,
+        offset=0 if offset is None else offset,
+    )
+
+
+def json_value(value: object) -> object:
+    if value is None:
+        return None
+    if isinstance(value, (float, np.floating)):
+        return round(float(value), 4) if np.isfinite(value) else None
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    return sanitize_label(value)
+
+
+def page_of(cols: dict[str, np.ndarray], mask: np.ndarray, q: RecordQuery, default_sort: str) -> tuple[int, list[dict]]:
+    """Sort the rows of `mask`, and make dicts for 1 page only. A value that is not finite sorts last."""
+    raw = q.sort or default_sort
+    field, _, direction = raw.rpartition(":")  # a field can have a colon: gene:<id>
+    if direction not in ("asc", "desc"):
+        field, direction = raw, "asc"
+    if field not in cols:
+        raise ValueError(f"sort is <field>:asc|desc, and the fields are {', '.join(cols)}")
+    rows = np.where(mask)[0]
+    keys = cols[field][rows]
+    if keys.dtype.kind == "f":
+        keys = np.where(np.isfinite(keys), keys, -np.inf if direction == "desc" else np.inf)
+    elif keys.dtype.kind == "O":
+        keys = np.asarray(["" if k is None else str(k) for k in keys])
+    order = np.argsort(keys, kind="stable")
+    picked = rows[order[::-1] if direction == "desc" else order][q.offset : q.offset + q.limit]
+    return int(rows.size), [{name: json_value(values[i]) for name, values in cols.items()} for i in picked]
+
+
+def cluster_gene_columns(folder: Path, x: scipy.sparse.csc_matrix, cluster: int) -> dict[str, np.ndarray]:
+    """The fields of the genes of 1 cluster that the digest leaves out (open question 32): fold change and pct_out."""
+    labels = np.fromfile(folder / "columns" / "cluster.bin", dtype="<u2")
+    inside = labels == cluster
+    if not inside.any():
+        raise ValueError(f"cluster {cluster} has no cell")
+    n_in, n_out = int(inside.sum()), max(1, int((~inside).sum()))
+    x_lin = x.astype(np.float64)
+    with np.errstate(over="ignore"):
+        x_lin.data = np.minimum(np.expm1(x_lin.data), 1e6)
+    lin_in, lin_all = np.asarray(x_lin[inside].sum(axis=0)).ravel(), np.asarray(x_lin.sum(axis=0)).ravel()
+    det_in = np.asarray((x[inside] > 0).sum(axis=0)).ravel()
+    det_all = np.diff(x.indptr)
+    mean_in, mean_out = lin_in / n_in, (lin_all - lin_in) / n_out
+    return {
+        "log2_fc": np.log2((mean_in + 0.1) / (mean_out + 0.1)),
+        "pct_in": det_in / n_in,
+        "pct_out": (det_all - det_in) / n_out,
+        "mean_log1p_in": np.asarray(x[inside].sum(axis=0), dtype=np.float64).ravel() / n_in,
+    }
+
+
+def collect_gene_records(folder: Path, view: dict, run: dict, q: RecordQuery) -> tuple[int, list[dict]]:
+    ids = [g["id"] for g in view["genes"]]
+    symbols = [g.get("symbol") for g in view["genes"]]
+    cols: dict[str, np.ndarray] = {
+        "gene_id": np.asarray(ids, dtype=object),
+        "symbol": np.asarray(symbols, dtype=object),
+    }
+    if run["task"] == "simulation":
+        gene_r = np.load(folder / "gene_r.npy").astype(np.float64)
+        cols["mean"] = np.asarray(view["gene_r"]["mean"], dtype=np.float64)
+        cols |= {"r_model": gene_r[0], "r_baseline": gene_r[1], "delta_r": gene_r[0] - gene_r[1]}
+    else:
+        x = read_csc(folder / "columns" / "X.csc")
+        cols["mean"] = np.asarray(x.mean(axis=0), dtype=np.float64).ravel()
+        cols["pct"] = np.diff(x.indptr) / max(1, x.shape[0])
+        if run["task"] == "embedding" and q.cluster is not None:
+            cols |= cluster_gene_columns(folder, x, q.cluster)
+    mask = np.ones(len(ids), dtype=bool)
+    if q.genes:
+        wanted = {g.lower() for g in q.genes}
+        mask &= np.asarray(
+            [i.lower() in wanted or str(s or "").lower() in wanted for i, s in zip(ids, symbols, strict=True)]
+        )
+    for name, low in (("mean", q.min_mean), ("r_model", q.min_r_model), ("delta_r", q.min_delta_r)):
+        if low is None:
+            continue
+        if name not in cols:
+            raise ValueError(f"{name} is not a field of the genes of a run of {run['task']}")
+        mask &= cols[name] >= low  # a comparison with NaN is false
+    default = "r_model:desc" if "r_model" in cols else ("log2_fc:desc" if "log2_fc" in cols else "mean:desc")
+    return page_of(cols, mask, q, default)
+
+
+TASK_COLUMNS = {
+    "embedding": (("cluster", "<u2"), ("umap_1", "<f4"), ("umap_2", "<f4")),
+    "simulation": (("cell_r", "<f4"), ("neighbours", "<u2")),
+    "classification": (("pred_class", "<u2"), ("confidence", "<f4"), ("margin", "<f4")),
+}
+
+
+def cell_mask(cols: dict[str, np.ndarray], q: RecordQuery) -> np.ndarray:
+    mask = np.ones(cols["index"].size, dtype=bool)
+    bounds = (
+        ("cluster", q.cluster, q.cluster),
+        ("confidence", q.min_confidence, q.max_confidence),
+        ("margin", None, q.max_margin),
+        ("cell_r", q.min_cell_r, q.max_cell_r),
+    )
+    for name, low, high in bounds:
+        if low is None and high is None:
+            continue
+        if name not in cols:
+            raise ValueError(f"{name} is not a field of the cells of this run")
+        mask &= (cols[name] >= (-np.inf if low is None else low)) & (cols[name] <= (np.inf if high is None else high))
+    equal = [("pred_class", q.pred_class), ("section", q.section)]
+    if q.obs_filter:
+        equal.append((f"obs:{q.obs_filter[0]}", q.obs_filter[1]))
+    for name, value in equal:
+        if value is None:
+            continue
+        if name not in cols:
+            raise ValueError(f"{name} is not a field of the cells of this run")
+        mask &= cols[name] == value
+    if q.bbox:
+        x0, y0, x1, y1 = q.bbox
+        mask &= (cols["x"] >= x0) & (cols["x"] <= x1) & (cols["y"] >= y0) & (cols["y"] <= y1)
+    return mask
+
+
+def collect_cell_records(
+    settings: Settings,
+    run: dict,
+    sample: dict,
+    folder: Path,
+    view: dict,
+    q: RecordQuery,
+) -> tuple[int, list[dict]]:
+    inp = json.loads(run["input"])
+    with h5py.File(settings.data_dir / "samples" / sample["id"] / "sample.h5ad", "r") as h5:
+        obs = anndata.io.read_elem(h5["obs"])
+        xy = np.asarray(h5["obsm"][inp["coordinates_key"]][:, :2], dtype=np.float64)
+    cols: dict[str, np.ndarray] = {"index": np.arange(xy.shape[0]), "x": xy[:, 0], "y": xy[:, 1]}
+    for name, dtype in TASK_COLUMNS[run["task"]]:
+        cols[name] = np.fromfile(folder / "columns" / f"{name}.bin", dtype=dtype)
+    if "pred_class" in cols:
+        cols["pred_class"] = np.asarray(view["classification"]["labels"], dtype=object)[cols["pred_class"]]
+    sample_key = inp.get("sample_key")
+    if sample_key in obs.columns:
+        cols["section"] = obs[sample_key].astype(str).to_numpy(dtype=object)
+    if q.obs_filter:
+        if q.obs_filter[0] not in obs.columns:
+            raise ValueError(f"unknown obs column {q.obs_filter[0]!r}")
+        cols[f"obs:{q.obs_filter[0]}"] = obs[q.obs_filter[0]].astype(str).to_numpy(dtype=object)
+    if len(q.genes) > 8:
+        raise ValueError("scope=cells takes 8 genes or fewer")
+    lookup: dict[str, int] = {}
+    for index, gene in enumerate(view["genes"]):
+        lookup.setdefault(gene["id"].lower(), index)
+        if gene.get("symbol"):
+            lookup.setdefault(str(gene["symbol"]).lower(), index)
+    for name in q.genes:
+        if name.lower() not in lookup:
+            raise ValueError(f"unknown gene {name!r}")
+        index = lookup[name.lower()]
+        cols[f"gene:{view['genes'][index]['id']}"] = gene_slice(folder / "columns" / "X.csc", index)
+    return page_of(cols, cell_mask(cols, q), q, "index:asc")

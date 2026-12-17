@@ -178,6 +178,14 @@ async def _run_t23_t24(tmp_path: Path) -> None:
             assert cls["auto_obs_comparisons"][0]["accuracy"] == 0.9
             assert len(cls["auto_obs_comparisons"][0]["top_confusions"]) == 3
 
+            recs = await api.get(f"/api/runs/{rid}/records.jsonl?pred_class=immune&max_margin=0.9&sort=confidence:desc")
+            assert recs.status_code == 200, recs.text
+            lines = [json.loads(line) for line in recs.text.splitlines()]
+            assert lines[0]["_meta"]["scope"] == "cells" and lines[0]["_meta"]["total_matching"] == len(lines) - 1
+            assert len(lines) > 1 and all(row["pred_class"] == "immune" for row in lines[1:])
+            served = (await api.get(f"/api/runs/{rid}/agent")).json()
+            assert served["run"]["state"] == "done" and served["run"]["classifier_id"] == clf_id
+
             # T24: Ground-truth obs comparison.
             cmp_res = await api.get(f"/api/runs/{rid}/compare?obs=cell_type")
             assert cmp_res.status_code == 200, cmp_res.text

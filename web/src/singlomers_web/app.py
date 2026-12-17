@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import csv
 import io
+import itertools
 import json
 import os
 import re
@@ -23,6 +24,13 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
+from singlomers_web.agent_format import (
+    iter_run_records_jsonl,
+    parse_record_query,
+    render_run_markdown,
+    run_block,
+    write_run_agent_digest,
+)
 from singlomers_web.auth import (
     AuthError,
     api_auth_router,
@@ -539,11 +547,70 @@ async def post_clusters(run_id: int, request: Request):
     BUSY_CLUSTERS.add(run_id)
     try:
         folder = state.settings.data_dir / "runs" / str(run_id)
-        return await asyncio.to_thread(clusters_again, folder, resolution)
+        return await asyncio.to_thread(clusters_again, folder, resolution, state.settings, state.store, run_id)
     except RunFailed as error:
         return fail(400, str(error))
     finally:
         BUSY_CLUSTERS.discard(run_id)
+
+
+async def ensure_run_agent_digest(state, run_id: int) -> dict:
+    agent_path = state.settings.data_dir / "runs" / str(run_id) / "agent.json"
+    if agent_path.is_file():
+        return json.loads(agent_path.read_text(encoding="utf-8"))
+    lock = state.agent_locks.setdefault(run_id, asyncio.Lock())
+    async with lock:
+        if agent_path.is_file():
+            return json.loads(agent_path.read_text(encoding="utf-8"))
+        return await asyncio.to_thread(write_run_agent_digest, state.settings, state.store, run_id)
+
+
+async def served_digest(state, run_id: int) -> dict | None:
+    """The digest of a done run with the run block of now. None when the run is not done."""
+    run = state.store.one("SELECT * FROM runs WHERE id = ? AND state = 'done'", run_id)
+    if run is None:
+        return None
+    digest = await ensure_run_agent_digest(state, run_id)
+    digest["run"] = {**digest.get("run", {}), **run_block(run)}
+    return digest
+
+
+@api_router.get("/runs/{run_id}/agent")
+async def get_run_agent(run_id: int, request: Request):
+    try:
+        digest = await served_digest(request.app.state, run_id)
+    except FileNotFoundError:
+        return fail(404, "sample or view file is missing")
+    return fail(404, f"no run {run_id} in the state done") if digest is None else JSONResponse(digest)
+
+
+@api_router.get("/runs/{run_id}/report.md")
+async def get_run_report_md(run_id: int, request: Request):
+    try:
+        digest = await served_digest(request.app.state, run_id)
+    except FileNotFoundError:
+        return fail(404, "sample or view file is missing")
+    if digest is None:
+        return fail(404, f"no run {run_id} in the state done")
+    return Response(render_run_markdown(digest), media_type="text/markdown; charset=utf-8")
+
+
+@api_router.get("/runs/{run_id}/records.jsonl")
+async def get_run_records_jsonl(run_id: int, request: Request):
+    state = request.app.state
+    run = state.store.one("SELECT * FROM runs WHERE id = ? AND state = 'done'", run_id)
+    if run is None:
+        return fail(404, f"no run {run_id} in the state done")
+    sample = state.store.one("SELECT * FROM samples WHERE id = ?", run["sample_id"])
+    if sample is None:
+        return fail(404, "sample file is missing")
+    try:
+        query = parse_record_query(request.query_params)
+        gen = iter_run_records_jsonl(state.settings, run, sample, query)
+        first = await asyncio.to_thread(next, gen)
+    except ValueError as error:
+        return fail(400, str(error))
+    return StreamingResponse(itertools.chain([first], gen), media_type="application/x-ndjson")
 
 
 @api_router.get("/runs/{run_id}/compare")
@@ -931,6 +998,7 @@ def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = 
         app.state.settings = settings
         app.state.store = Store(data / "web.db")
         app.state.matrix_lock = asyncio.Lock()  # Preprocess & QC, its dry run, and the storing of an upload
+        app.state.agent_locks = {}  # 1 asyncio.Lock for each run whose agent.json is built on a read
         app.state.preprocessing = set()  # the samples that a preprocess call reads
         app.state.http = httpx.AsyncClient(transport=transport, follow_redirects=False)
         app.state.client = EndpointClient(settings, app.state.http)
