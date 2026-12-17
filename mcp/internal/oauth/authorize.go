@@ -152,6 +152,11 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 	_ = pages.WriteConsent(w, d)
 }
 
+// CodeTTL is the lifetime of an authorization code: 10 minutes, the longest that RFC 6749 recommends.
+// A client on a machine with no browser (Claude Code over SSH) gets its code by a paste of the
+// redirect URL, which takes longer than a redirect. The code stays single-use and bound to PKCE.
+const CodeTTL = 10 * time.Minute
+
 func providerName(p string) string {
 	switch p {
 	case "github":
@@ -208,7 +213,7 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
 	g := Grant{ID: "sm_g_" + random(12), ClientID: req.ClientID, Scope: scope, UserID: req.UserID,
 		UserLabel: me.User.Provider + ":" + me.User.Login, CreatedAt: now}
 	code := random(32)
-	if err := s.cfg.Store.CreateGrant(ctx, req.ID, g, s.hash(code), now.Add(time.Minute)); err != nil {
+	if err := s.cfg.Store.CreateGrant(ctx, req.ID, g, s.hash(code), now.Add(CodeTTL)); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			s.refused(w, http.StatusBadRequest, "The authorization has expired or was used. Start again from the client.")
 			return
