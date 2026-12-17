@@ -6,6 +6,7 @@ import (
 	"embed"
 	"html/template"
 	"net/http"
+	"regexp"
 )
 
 //go:embed *.html
@@ -21,12 +22,15 @@ type Consent struct {
 	VerifiedHost string // the host of that document
 	RedirectHost string
 	RedirectURI  string
-	ShowWrite    bool // the client asked for write
-	WriteChecked bool
-	UserLogin    string
-	UserProvider string
-	RequestID    string
-	CSRF         string
+	// RedirectOrigin is the origin of RedirectURI. The form may redirect there: Chrome applies form-action to
+	// the redirect after a form post, so 'self' alone blocks the code on its way to the client.
+	RedirectOrigin string
+	ShowWrite      bool // the client asked for write
+	WriteChecked   bool
+	UserLogin      string
+	UserProvider   string
+	RequestID      string
+	CSRF           string
 }
 
 // Provider is 1 link to the sign-in of singlomers-web.
@@ -49,24 +53,31 @@ type Refused struct {
 	Reason string
 }
 
-func headers(w http.ResponseWriter) {
+// originPattern is an origin that a CSP source list can hold: no space, semicolon or comma.
+var originPattern = regexp.MustCompile(`^https?://[A-Za-z0-9.\-]+(:[0-9]{1,5})?$|^http://\[::1\](:[0-9]{1,5})?$`)
+
+func headers(w http.ResponseWriter, formOrigin string) {
+	formAction := "'self'"
+	if originPattern.MatchString(formOrigin) {
+		formAction += " " + formOrigin
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action "+formAction+"; frame-ancestors 'none'")
 }
 
 // WriteConsent renders the consent page.
 func WriteConsent(w http.ResponseWriter, d Consent) error {
-	headers(w)
+	headers(w, d.RedirectOrigin)
 	w.WriteHeader(http.StatusOK)
 	return tmpl.ExecuteTemplate(w, "consent.html", d)
 }
 
 // WriteSignIn renders the sign-in page.
 func WriteSignIn(w http.ResponseWriter, d SignIn) error {
-	headers(w)
+	headers(w, "")
 	w.WriteHeader(http.StatusOK)
 	return tmpl.ExecuteTemplate(w, "signin.html", d)
 }
@@ -76,7 +87,7 @@ func WriteRefused(w http.ResponseWriter, status int, d Refused) error {
 	if d.Title == "" {
 		d.Title = "This connection cannot continue"
 	}
-	headers(w)
+	headers(w, "")
 	w.WriteHeader(status)
 	return tmpl.ExecuteTemplate(w, "refused.html", d)
 }

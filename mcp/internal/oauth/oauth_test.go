@@ -327,6 +327,10 @@ func TestLoopbackRedirectWithAPort(t *testing.T) {
 	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "Signed in as") {
 		t.Fatalf("authorize with a port: %d %s", page.Code, page.Body)
 	}
+	// Chrome applies form-action to the redirect after the post: the origin of the redirect must be in it.
+	if csp := page.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "form-action 'self' http://localhost:51234;") {
+		t.Fatalf("CSP: %s", csp)
+	}
 	form := url.Values{"decision": {"approve"}}
 	for _, m := range hidden.FindAllStringSubmatch(page.Body.String(), -1) {
 		form.Set(m[1], m[2])
