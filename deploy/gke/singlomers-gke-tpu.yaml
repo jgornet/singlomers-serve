@@ -45,6 +45,7 @@ spec:
     models:
       - name: cifm-v1-100m-data-v1-23m-tpu
         share: 100
+    clusters: [usw4, euw4]
   speed: wake
   overrides:
     replicas: {min: 0, max: 1}
@@ -66,4 +67,16 @@ metadata:
   namespace: cedana-inference
 spec:
   dataClass: internal
-  aliases: [cifm-v1-100m-data-v1-23m, cifm-v1-100m-data-v1-23m-tpu]
+  aliases:
+    - cifm-v1-100m-data-v1-23m
+    - cifm-v1-100m-data-v1-23m-tpu
+    - cifm-v2-100m-data-v1-23m
+    - cifm-v2-100m-data-v2-33m
+    - cifm-v2-1b-data-v2-33m
+    - cifm-v2-100m-data-v1-23m-finetuned-als
+    - cifm-v2-100m-data-v1-23m-finetuned-ibd
+    - cifm-v2-100m-data-v1-23m-finetuned-prostate
+    - cifm-visiumspot-v1-100m-data-v1-23m
+    - cifm-visiumspot-v1-100m-data-v1-23m-finetuned-parkinsons
+    - cifm-visiumspot-v1-100m-data-v1-23m-finetuned-pnet
+    - cifm-visiumspot-v1-100m-data-v1-23m-finetuned-sinet

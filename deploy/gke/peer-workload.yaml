@@ -1,0 +1,22 @@
+# Workload owned by the home cluster (singlomers-tf) when forwarding requests to a peer cluster.
+# gke.sh peer fills __PEER_DATA_CLASS__ (restricted on usw4, internal on euw4) and applies it.
+apiVersion: tokenfactory.cedana.ai/v1alpha1
+kind: Workload
+metadata:
+  name: peer-singlomers-tf
+  namespace: cedana-inference
+spec:
+  dataClass: __PEER_DATA_CLASS__
+  aliases:
+    - cifm-v1-100m-data-v1-23m
+    - cifm-v1-100m-data-v1-23m-tpu
+    - cifm-v2-100m-data-v1-23m
+    - cifm-v2-100m-data-v2-33m
+    - cifm-v2-1b-data-v2-33m
+    - cifm-v2-100m-data-v1-23m-finetuned-als
+    - cifm-v2-100m-data-v1-23m-finetuned-ibd
+    - cifm-v2-100m-data-v1-23m-finetuned-prostate
+    - cifm-visiumspot-v1-100m-data-v1-23m
+    - cifm-visiumspot-v1-100m-data-v1-23m-finetuned-parkinsons
+    - cifm-visiumspot-v1-100m-data-v1-23m-finetuned-pnet
+    - cifm-visiumspot-v1-100m-data-v1-23m-finetuned-sinet
