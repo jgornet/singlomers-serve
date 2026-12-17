@@ -27,14 +27,15 @@ spec:
   rules:
     - backendRefs: [{name: switchyard, port: 4000}]
 ---
-# A cold start or a CSX restore takes longer than the load balancer's 30 s default.
+# A wake holds a request until its model is ready: up to the longest wakeTimeout of the contracts
+# (12 min), when a node of a pool that grows from 0 must boot first. Above it, with margin.
 apiVersion: networking.gke.io/v1
 kind: GCPBackendPolicy
 metadata: {name: switchyard-backend-policy, namespace: cedana-token-factory}
 spec:
   targetRef: {group: "", kind: Service, name: switchyard}
   default:
-    timeoutSec: 300
+    timeoutSec: 900
 ---
 # Switchyard answers 200 on /health, not on /.
 apiVersion: networking.gke.io/v1

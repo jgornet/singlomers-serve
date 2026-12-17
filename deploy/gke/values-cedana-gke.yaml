@@ -20,15 +20,16 @@ daemonHelper:
   tolerations:
     - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
     - {key: google.com/tpu, operator: Exists, effect: NoSchedule}
-# The main-branch watcher exits without RabbitMQ; v0.7.9 does not.
+# The controller of scale-to-zero.org step 37 (node-join ready sync, GPU and TPU gate): gke.sh cedana
+# sets its tag from CEDANA_CONTROLLER_TAG. The main-branch watcher exits without RabbitMQ; v0.7.9 does not.
 controllerManager:
   manager:
-    image: {repository: registry.cedana.ai/cedana/cedana-controller, tag: v0.7.9}
+    image: {repository: registry.cedana.ai/cedana/cedana-controller-test, tag: ""}
 dynamoWatcher:
   image: {repository: registry.cedana.ai/cedana/cedana-dynamo-watcher, tag: v0.7.9}
 # The CSX build of cedana/csx feat/singlomer-tpu, whose installer uses the COS paths (step 8b, open
-# question 51). nfsPath is the Filestore mount of node-prep on every node (open question 50);
-# gke.sh cedana sets it from CSX_MOUNT_PATH.
+# question 51). Its nfs-mount init container mounts the Filestore share (csx.nfsServer) at nfsPath on
+# each GPU and TPU node (open question 50); gke.sh cedana sets both from Filestore and CSX_MOUNT_PATH.
 csx:
   image: {repository: registry.cedana.ai/cedana/cedana-csx-test, tag: feat-singlomer-tpu, digest: "sha256:a0f063b982175cef196a38c7dac8c86f6f9c92533bf5912d1e7d55ffcb09826f"}
   nfsPath: /var/lib/cedana-csx

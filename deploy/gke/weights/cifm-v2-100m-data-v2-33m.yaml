@@ -1,0 +1,59 @@
+# The singlomers model cifm-v2-100m-data-v2-33m on the GKE Token Factory cluster (singlomer-gke.org).
+# Written by scripts/build-weight.sh from the row of deploy/token-factory/weights.tsv.
+# The weight: CIFM/CIFM, folder model_versions/Pretrained_models/CIFM-ModelV2#100M-DataV2#33M, at 5b2660cd9204956da7430b086912d8fe41703480 (source).
+# gke.sh weights copies the source image to Artifact Registry and fills in the placeholders.
+apiVersion: tokenfactory.cedana.ai/v1alpha1
+kind: Model
+metadata:
+  name: cifm-v2-100m-data-v2-33m
+  namespace: cedana-inference
+  labels:
+    app.kubernetes.io/part-of: cifm
+  annotations:
+    singlomers.cedana.ai/source-image: cr.jamesgornet.com/singlomers/singlomers-serve@sha256:541a9e6e0c8970cd7ae022a06a9e789f9931b72c2f867367ff4dfdc2ae298e2e
+spec:
+  engine: singlomers
+  repo: CIFM/CIFM
+  revision: 5b2660cd9204956da7430b086912d8fe41703480
+  image: __AR_REPOSITORY__/singlomers-serve@sha256:541a9e6e0c8970cd7ae022a06a9e789f9931b72c2f867367ff4dfdc2ae298e2e
+  gpus: 1
+  nodeSelector:
+    cloud.google.com/gke-accelerator: __ACCELERATOR__
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+  engineArgs:
+    - --s3-endpoint
+    - __S3_ENDPOINT__
+    - --s3-region
+    - __S3_REGION__
+---
+# 1 Policy for each alias: a Policy routes its aliases to the shares of its models. All the
+# singlomers Policies have priority 0, so a waiting model takes the GPU of a model that has been
+# quiet for 10 s (equal-priority preemption of cedana-token-factory #4).
+apiVersion: tokenfactory.cedana.ai/v1alpha1
+kind: Policy
+metadata:
+  name: cifm-v2-100m-data-v2-33m
+  namespace: cedana-inference
+spec:
+  description: Singlomers cifm-v2-100m-data-v2-33m on GKE; wakes on request and parks after 5 idle minutes.
+  order: 0
+  scope:
+    aliases: [cifm-v2-100m-data-v2-33m]
+  serve:
+    models:
+      - name: cifm-v2-100m-data-v2-33m
+        share: 100
+    clusters: [usw4, euw4]
+  speed: wake
+  overrides:
+    replicas: {min: 0, max: 1}
+    perReplica: 1
+    wakeQueue: 8
+    parkAfter: 5m
+    wakeTimeout: 12m
+  budget:
+    gpus: 1
+  priority: 0

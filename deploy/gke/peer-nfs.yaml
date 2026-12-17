@@ -1,0 +1,99 @@
+# In-cluster userspace NFSv4 server (nfs-ganesha v4.0.8) backed by a 100 GiB pd-balanced PVC.
+# Used on peer clusters (PEER=true) in place of a 1 TiB Filestore instance; home keeps Filestore.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: cedana-nfs-data
+  namespace: cedana-system
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: standard-rwo
+  resources:
+    requests:
+      storage: 100Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cedana-nfs-config
+  namespace: cedana-system
+data:
+  ganesha.conf: |
+    NFS_CORE_PARAM {
+      Protocols = 4;
+      Bind_addr = 0.0.0.0;
+      Enable_UDP = false;
+      Enable_NLM = false;
+      Enable_RQUOTA = false;
+    }
+    NFSv4 {
+      Grace_Period = 0;
+    }
+    EXPORT {
+      Export_Id = 1;
+      Path = /export/csx;
+      Pseudo = /export/csx;
+      Access_Type = RW;
+      Squash = No_Root_Squash;
+      Protocols = 4;
+      Transports = TCP;
+      SecType = sys;
+      FSAL {
+        Name = VFS;
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cedana-nfs
+  namespace: cedana-system
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: cedana-nfs
+  template:
+    metadata:
+      labels:
+        app: cedana-nfs
+    spec:
+      containers:
+        - name: ganesha
+          image: registry.k8s.io/sig-storage/nfs-provisioner:v4.0.8
+          command: ["/bin/sh", "-c"]
+          args:
+            - export PATH=/usr/sbin:/sbin:$PATH; mkdir -p /export/csx /usr/local/var/run/ganesha; exec ganesha.nfsd -F -L /dev/stderr -p /tmp/ganesha.pid -f /etc/ganesha/ganesha.conf
+          securityContext:
+            capabilities:
+              add: [DAC_READ_SEARCH, SYS_RESOURCE]
+          ports:
+            - name: nfs
+              containerPort: 2049
+          volumeMounts:
+            - name: data
+              mountPath: /export
+            - name: config
+              mountPath: /etc/ganesha
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: cedana-nfs-data
+        - name: config
+          configMap:
+            name: cedana-nfs-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cedana-nfs
+  namespace: cedana-system
+spec:
+  selector:
+    app: cedana-nfs
+  ports:
+    - name: nfs
+      port: 2049
+      targetPort: 2049

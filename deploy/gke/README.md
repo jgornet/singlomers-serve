@@ -19,10 +19,10 @@ While the GPU node runs, the deploy costs about 5.55 USD per hour (about
 | `gke.sh`                        | The subcommands below                                                       |
 | `gpu-operator-quota.yaml`       | Lets the GPU Operator's critical pods run outside `kube-system`             |
 | `gpu-operator-values.yaml`      | GPU Operator v26.7.3: driver container, toolkit fix for GKE, DCGM exporter |
-| `node-prep.yaml`                | DaemonSet: host `nfs-common` (Ubuntu) or `rpc.statd` (COS) and the Filestore mount at `/var/lib/cedana-csx` |
+| `node-shell.yaml`               | DaemonSet: a shell on the host of each GPU and TPU node for `gke.sh check` and `check-tpu`; it mounts nothing |
 | `values-token-factory-gke.yaml` | `cedana-token-factory` values: `-test` images, no Dynamo, engine prepull    |
 | `values-cedana-gke.yaml`        | `cedana-helm` values: the alpha builds of `singlomer-tpu-gke.org`, full image paths, the `nvidia.com/gpu` and `google.com/tpu` tolerations |
-| `gateway.yaml`                  | Public HTTPS Gateway, route, 300 s backend timeout, `/health` check         |
+| `gateway.yaml`                  | Public HTTPS Gateway, route, 900 s backend timeout, `/health` check         |
 | `singlomers-gke.yaml`           | The `Model`, its contract `Policy` and the `Workload` `singlomers-check`    |
 | `singlomers-gke-tpu.yaml`       | The TPU `Model`, its own `Policy` `singlomers-tpu` and the `Workload` with both aliases |
 | `dynamo-dgd-crd.yaml`           | Stand-in `DynamoGraphDeployment` CRD: the spoke watches DGDs with Dynamo off |
@@ -88,9 +88,8 @@ deploy/gke/gke.sh preflight     # no cost
 deploy/gke/gke.sh cluster       # billed from here; GPU_ZONE=auto runs gke.sh probe first
 deploy/gke/gke.sh filestore
 deploy/gke/gke.sh gpu
-deploy/gke/gke.sh check
 deploy/gke/gke.sh image
-deploy/gke/gke.sh cedana
+deploy/gke/gke.sh cedana        # needs CEDANA_HELPER_TAG and CEDANA_CONTROLLER_TAG; CSX mounts Filestore
 deploy/gke/gke.sh check
 deploy/gke/gke.sh gateway       # prints the IP: set the DNS A record of $GATEWAY_HOST to it
 deploy/gke/gke.sh store         # Wasabi bucket singlomers-gke and Secret singlomers-s3
@@ -108,7 +107,7 @@ after `gke.sh gpu` when the GPU pool is in use):
 ```sh
 deploy/gke/gke.sh preflight          # also checks both TPU v5e quotas
 deploy/gke/gke.sh tpu-probe          # optional: prints the zone with Spot TPU capacity (cents)
-deploy/gke/gke.sh tpu                # TPU pool with 0 nodes, node-prep; no cost at 0 nodes
+deploy/gke/gke.sh tpu                # TPU pool with 0 nodes, node shell; no cost at 0 nodes
 deploy/gke/gke.sh image-tpu          # TPU_IMAGE_DIGEST (and SPOKE_SRC_IMAGE) to Artifact Registry
 deploy/gke/gke.sh image-plugins      # prints PLUGINS_DIGEST=...: put it in caltech.env
 deploy/gke/gke.sh cedana             # needs CEDANA_HELPER_TAG and PLUGINS_DIGEST
@@ -119,9 +118,39 @@ deploy/gke/gke.sh verify-tpu --uri   # body and S3 URI forms
 deploy/gke/gke.sh park               # GPU pool and TPU pool to 0 nodes
 ```
 
-The planner does not grow an empty pool: with the TPU pool at 0 nodes it denies a wake of the TPU
-Model ("no node has 1 free GPUs"). Run `gke.sh tpu-up` before a request to a parked TPU Model; the
-request then wakes the Model from its Filestore mint on the new node.
+### TPU clusters in other regions
+
+A node pool stays in its cluster's region, and `us-central1-a` is the only zone of `us-central1`
+with TPU v5e. `regions/us-west4.env` and `regions/europe-west4.env` make a TPU-only cluster in
+another region: 1 system node, 1 on-demand and 1 Spot TPU pool from 0 nodes, its own Filestore,
+Cedana and Token Factory, and the images of the `us-central1` Artifact Registry (`AR_REGION`).
+
+```sh
+set -a; . deploy/gke/caltech.env; . deploy/gke/regions/us-west4.env; . ./.env; set +a
+deploy/gke/gke.sh cluster; deploy/gke/gke.sh filestore; deploy/gke/gke.sh tpu; deploy/gke/gke.sh cedana
+```
+
+`GPU_POOL=` (empty) makes no GPU pool. `TPU_SPOT_POOL` adds a Spot pool beside `TPU_POOL`;
+`TPU_PROBE=false` makes the pools in `TPU_ZONE` without a probe VM. `gke.sh down` of such a
+cluster keeps the Artifact Registry repository, which the other clusters use. A cluster has no
+public Gateway until its `GATEWAY_HOST` has a DNS record.
+
+### Pools that grow from 0 nodes
+
+Both pools follow the pool contract of the `cedana-helm-charts` README ("Scale to Zero with Token
+Factory"): autoscaling from 0 nodes, the pool label `cedana.ai/ready=true` and Cedana on accelerator
+nodes only. `gke.sh cluster` and `gke.sh tpu` bring a pool that exists to the contract with
+`gcloud container node-pools update`. `gke.sh cedana` installs both charts with the scale-to-zero
+overlays, so the spoke runs with `--grow-pools=nvidia.com/gpu,google.com/tpu`.
+
+A request to a parked Model with no node in its pool wakes it: the pod waits while the autoscaler
+adds a node, and Switchyard holds the request up to the `wakeTimeout` of its contract (set it to
+`12m` for a pool at 0 nodes). The Gateway holds a request 900 s. The autoscaler removes a node about
+10 minutes after its Model parks. `gke.sh tpu-up` still adds a TPU node ahead of a request.
+
+The `cedana-csx` pod mounts Filestore on each GPU and TPU node. `gke.sh cedana` deletes the
+`singlomers-node-prep` DaemonSet of earlier deploys and removes `cedana.ai/ready` from the system
+node; the mounts it made stay.
 
 `TPU_SPOT=false` makes an on-demand pool at about 1.20 USD per hour per node. `gke.sh tpu` makes it
 only with `TPU_ON_DEMAND_APPROVED=true`, which only the user sets. When `tpu-probe` finds Spot capacity
@@ -142,13 +171,12 @@ the ServiceAccount `singlomers-check` and a temporary key of the `Workload`
 `https://$GATEWAY_HOST`. It revokes the key at the end, also when the run
 fails. The last line of output is the JSON result of `mint-model.sh`.
 
-After the GPU pool grows from 0, `cedana.ai/ready` can come before the GPU driver. When
-`gke.sh check` shows row 4 as `INFO` after `gke.sh cedana`, delete the GPU node's `cedana-helper`
-pod and run `gke.sh check` again.
+After the GPU pool grows from 0, the helper waits up to 540 s for the GPU driver, and the controller
+sets `cedana.ai/ready` only once the node has an allocatable GPU.
 
-`gke.sh check` prints `PASS` or `FAIL` for the node contract rows that a
-shell on the GPU node can see. Before `gke.sh cedana`, row 4 shows `INFO`:
-the helper adds the driver libraries to the host `ldconfig`.
+`gke.sh check` prints `PASS` or `FAIL` for the node contract rows that a shell on the GPU node can
+see. Run it after `gke.sh cedana`: the CSX pod mounts Filestore (row 10), and the helper adds the
+driver libraries to the host `ldconfig` (row 4).
 
 ## Stop and delete
 
@@ -167,3 +195,26 @@ gcloud container clusters resize singlomers-tf --project "$PROJECT" --location u
 `gke.sh down` keeps the Wasabi bucket `singlomers-gke`: delete it on Wasabi
 when you no longer need it. With `HUB_REPORTING=true`, the cluster's
 registration on the Cedana hub also stays.
+
+## Multi-cluster peer routing (`feat/multi-cluster-routing`)
+
+Set `CHARTS` to the `feat/multi-cluster-routing` checkout of `cedana-helm-charts` (default in
+`deploy/gke/env.sh`). Home (`singlomers-tf` in `us-central1-a`) keeps the public Gateway and 1 TiB
+Filestore; peer clusters (`singlomers-usw4` in `us-west4-b` and `singlomers-euw4` in
+`europe-west4-a`) set `PEER=true`, run on `e2-standard-2` with in-cluster NFSv4 (`peer-nfs.yaml`,
+100 GiB `pd-balanced` PVC, `csx.nfsVersion=4`), and expose VPC-global internal load balancers
+restricted to `singlomers-tf` CIDRs.
+
+```sh
+# 1. Deploy a peer cluster (example: usw4)
+(set -a; . deploy/gke/caltech.env; . deploy/gke/regions/us-west4.env; . ./.env; set +a
+ deploy/gke/gke.sh cluster
+ deploy/gke/gke.sh gpu
+ deploy/gke/gke.sh tpu
+ deploy/gke/gke.sh cedana
+ deploy/gke/gke.sh weights
+ deploy/gke/gke.sh peer)
+
+# 2. Verify pins and Model specDigests match across home, usw4, and euw4
+(set -a; . deploy/gke/caltech.env; . ./.env; set +a; deploy/gke/gke.sh peer --check)
+```

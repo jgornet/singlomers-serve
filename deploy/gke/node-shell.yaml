@@ -1,0 +1,35 @@
+# A shell on the host of each GPU and TPU node, for gke.sh check and check-tpu: they run nsenter in
+# it. It mounts nothing: the cedana-csx pod of cedana-helm mounts the Filestore share
+# (csx.nfsServer). Like Cedana, it runs only on accelerator nodes, so the system node has none.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: singlomers-node-shell
+  namespace: kube-system
+spec:
+  selector:
+    matchLabels:
+      app: singlomers-node-shell
+  template:
+    metadata:
+      labels:
+        app: singlomers-node-shell
+    spec:
+      hostPID: true
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions: [{key: cloud.google.com/gke-accelerator, operator: Exists}]
+              - matchExpressions: [{key: cloud.google.com/gke-tpu-accelerator, operator: Exists}]
+      tolerations:
+        - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+        - {key: google.com/tpu, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: shell
+          image: ubuntu:24.04
+          command: ["sleep", "infinity"]
+          securityContext:
+            privileged: true
+          resources:
+            requests: {cpu: 1m, memory: 8Mi}
