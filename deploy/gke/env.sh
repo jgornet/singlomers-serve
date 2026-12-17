@@ -65,6 +65,9 @@ export TPU_ON_DEMAND_APPROVED="${TPU_ON_DEMAND_APPROVED:-false}"
 # A second TPU pool of Spot nodes beside TPU_POOL, the same machine type, labels and taint; empty: none.
 # The autoscaler adds a node to whichever pool has capacity.
 export TPU_SPOT_POOL="${TPU_SPOT_POOL:-}"
+# The most nodes the autoscaler adds to the TPU pools; they grow from and shrink to 0 nodes.
+export TPU_MAX_NODES="${TPU_MAX_NODES:-1}"
+export TPU_SPOT_MAX_NODES="${TPU_SPOT_MAX_NODES:-1}"
 # false: gke.sh tpu makes the pools in TPU_ZONE without a probe VM. A pool at 0 nodes needs no capacity.
 export TPU_PROBE="${TPU_PROBE:-true}"
 # The regional Compute Engine quotas of TPU v5e chips, Spot and on demand.

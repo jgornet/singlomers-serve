@@ -43,14 +43,14 @@ spec:
     clusters: [usw4, euw4]
   speed: wake
   overrides:
-    replicas: {min: 0, max: 1}
+    replicas: {min: 0, max: 64}
     perReplica: 1
     wakeQueue: 8
     parkAfter: 5m
     # A wake from 0 nodes waits for a new node: Switchyard holds the request this long.
     wakeTimeout: 12m
   budget:
-    gpus: 1
+    gpus: 64
   priority: 0
 ---
 # Both aliases, as in singlomers-gke-tpu.yaml: an apply replaces the list, so gke.sh verify and

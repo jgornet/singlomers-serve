@@ -49,11 +49,11 @@ spec:
     clusters: [usw4, euw4]
   speed: wake
   overrides:
-    replicas: {min: 0, max: 1}
+    replicas: {min: 0, max: 64}
     perReplica: 1
     wakeQueue: 8
     parkAfter: 5m
     wakeTimeout: 12m
   budget:
-    gpus: 1
+    gpus: 64
   priority: 0

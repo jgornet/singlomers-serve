@@ -13,10 +13,10 @@ spec:
         share: 100
   speed: wake
   overrides:
-    replicas: {min: 0, max: 1}
+    replicas: {min: 0, max: 64}
     perReplica: 1
     wakeQueue: 8
     parkAfter: 5m
   budget:
-    gpus: 1
+    gpus: 64
   priority: -10

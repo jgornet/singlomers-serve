@@ -335,10 +335,10 @@ cmd_tpu() {
       --image-type COS_CONTAINERD \
       "${spot[@]}" \
       --node-labels "$TPU_POOL_LABELS" \
-      --num-nodes 0 --enable-autoscaling --total-min-nodes 0 --total-max-nodes 1 --location-policy ANY \
+      --num-nodes 0 --enable-autoscaling --total-min-nodes 0 --total-max-nodes "$TPU_MAX_NODES" --location-policy ANY \
       --disk-type pd-balanced --disk-size 100
   fi
-  pool_contract "$TPU_POOL" "$TPU_POOL_LABELS" --total-min-nodes 0 --total-max-nodes 1 --location-policy ANY
+  pool_contract "$TPU_POOL" "$TPU_POOL_LABELS" --total-min-nodes 0 --total-max-nodes "$TPU_MAX_NODES" --location-policy ANY
   if [[ -n "$TPU_SPOT_POOL" ]]; then
     if ! gcloud container node-pools describe "$TPU_SPOT_POOL" --project "$PROJECT" --cluster "$CLUSTER" --location "$ZONE" >/dev/null 2>&1; then
       local sq
@@ -351,10 +351,10 @@ cmd_tpu() {
         --image-type COS_CONTAINERD \
         --spot \
         --node-labels "$TPU_POOL_LABELS" \
-        --num-nodes 0 --enable-autoscaling --total-min-nodes 0 --total-max-nodes 1 --location-policy ANY \
+        --num-nodes 0 --enable-autoscaling --total-min-nodes 0 --total-max-nodes "$TPU_SPOT_MAX_NODES" --location-policy ANY \
         --disk-type pd-balanced --disk-size 100
     fi
-    pool_contract "$TPU_SPOT_POOL" "$TPU_POOL_LABELS" --total-min-nodes 0 --total-max-nodes 1 --location-policy ANY
+    pool_contract "$TPU_SPOT_POOL" "$TPU_POOL_LABELS" --total-min-nodes 0 --total-max-nodes "$TPU_SPOT_MAX_NODES" --location-policy ANY
   fi
   apply_node_shell
 }
