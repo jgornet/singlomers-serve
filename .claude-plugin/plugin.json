@@ -2,6 +2,9 @@
   "name": "singlomers",
   "version": "0.1.0",
   "description": "Remote Streamable HTTP MCP connector and workflow skills for https://singlomers.com",
+  "author": {
+    "name": "jgornet"
+  },
   "skills": "./skills/",
   "mcpServers": {
     "singlomers": {

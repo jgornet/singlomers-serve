@@ -27,6 +27,9 @@ def test_t21_plugin_manifest() -> None:
     manifest = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())
     assert manifest["mcpServers"]["singlomers"] == {"type": "http", "url": "https://singlomers.com/mcp"}
     assert (ROOT / manifest["skills"]).resolve() == (ROOT / "skills").resolve()
+    market = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text())
+    assert market["name"] == "singlomers" and market["owner"]["name"]
+    assert [(p["name"], p["source"]) for p in market["plugins"]] == [(manifest["name"], "./")]
 
 
 def test_t21_skills_and_symlinks() -> None:
