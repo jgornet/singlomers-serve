@@ -1,0 +1,67 @@
+# The singlomers model on 1 TPU v5e chip of the GKE Token Factory cluster (singlomer-tpu-gke.org).
+# gke.sh verify-tpu fills in the TPU image, the TPU accelerator, the S3 endpoint and the S3 region,
+# and applies it. The Model runs the TPU image of Dockerfile.tpu by digest (Artifact Registry).
+# The Policy singlomers-tpu has its own budget: a budget caps the Models of a Policy together, so
+# with the GPU Model in 1 Policy with a budget of 1 only 1 of the 2 Models could run.
+# engineArgs are in the spec from the start: the checkpoint name hashes them, so the
+# body form and the URI form of a request use the same mint.
+apiVersion: tokenfactory.cedana.ai/v1alpha1
+kind: Model
+metadata:
+  name: cifm-v1-100m-data-v1-23m-tpu
+  namespace: cedana-inference
+spec:
+  engine: singlomers
+  repo: jamesgornet/cifm-v1-100m-data-v1-23m
+  revision: a6409b6d9aa14e534d417a51ef983d9063fa5d1d
+  image: __TPU_AR_IMAGE__
+  gpus: 1
+  acceleratorResource: google.com/tpu
+  nodeSelector:
+    cloud.google.com/gke-tpu-accelerator: __TPU_ACCELERATOR__
+    cloud.google.com/gke-tpu-topology: 1x1
+  tolerations:
+    - key: google.com/tpu
+      operator: Exists
+      effect: NoSchedule
+  engineArgs:
+    - --s3-endpoint
+    - __S3_ENDPOINT__
+    - --s3-region
+    - __S3_REGION__
+---
+# The server takes 1 request at a time, and 1 TPU chip holds 1 model.
+apiVersion: tokenfactory.cedana.ai/v1alpha1
+kind: Policy
+metadata:
+  name: singlomers-tpu
+  namespace: cedana-inference
+spec:
+  description: Singlomers cifm-v1-100m on 1 GKE TPU v5e chip; wakes on request and parks after 5 idle minutes.
+  order: 1
+  scope:
+    aliases: [cifm-v1-100m-data-v1-23m-tpu]
+  serve:
+    models:
+      - name: cifm-v1-100m-data-v1-23m-tpu
+        share: 100
+  speed: wake
+  overrides:
+    replicas: {min: 0, max: 1}
+    perReplica: 1
+    wakeQueue: 8
+    parkAfter: 5m
+  budget:
+    gpus: 1
+  priority: 0
+---
+# Both aliases, as in singlomers-gke.yaml: an apply replaces the list, so gke.sh verify and
+# gke.sh verify-tpu keep the alias of the other Model.
+apiVersion: tokenfactory.cedana.ai/v1alpha1
+kind: Workload
+metadata:
+  name: singlomers-check
+  namespace: cedana-inference
+spec:
+  dataClass: internal
+  aliases: [cifm-v1-100m-data-v1-23m, cifm-v1-100m-data-v1-23m-tpu]

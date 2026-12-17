@@ -19,11 +19,12 @@ While the GPU node runs, the deploy costs about 5.55 USD per hour (about
 | `gke.sh`                        | The subcommands below                                                       |
 | `gpu-operator-quota.yaml`       | Lets the GPU Operator's critical pods run outside `kube-system`             |
 | `gpu-operator-values.yaml`      | GPU Operator v26.7.3: driver container, toolkit fix for GKE, DCGM exporter |
-| `node-prep.yaml`                | DaemonSet: host `nfs-common` and the Filestore mount at `/mnt/cedana-csx`   |
+| `node-prep.yaml`                | DaemonSet: host `nfs-common` (Ubuntu) or `rpc.statd` (COS) and the Filestore mount at `/var/lib/cedana-csx` |
 | `values-token-factory-gke.yaml` | `cedana-token-factory` values: `-test` images, no Dynamo, engine prepull    |
-| `values-cedana-gke.yaml`        | `cedana-helm` values: v0.9.414 pins and the `nvidia.com/gpu` toleration    |
+| `values-cedana-gke.yaml`        | `cedana-helm` values: the alpha builds of `singlomer-tpu-gke.org`, full image paths, the `nvidia.com/gpu` and `google.com/tpu` tolerations |
 | `gateway.yaml`                  | Public HTTPS Gateway, route, 300 s backend timeout, `/health` check         |
 | `singlomers-gke.yaml`           | The `Model`, its contract `Policy` and the `Workload` `singlomers-check`    |
+| `singlomers-gke-tpu.yaml`       | The TPU `Model`, its own `Policy` `singlomers-tpu` and the `Workload` with both aliases |
 | `dynamo-dgd-crd.yaml`           | Stand-in `DynamoGraphDeployment` CRD: the spoke watches DGDs with Dynamo off |
 | `caltech.env`                   | The variables of the deploy on `caltech-thomson-cifm-retrain`              |
 
@@ -44,6 +45,11 @@ login to `cr.jamesgornet.com`), `aws`, `jq`, `curl` and `python3`, and the
 chart checkout of `cedana-helm-charts` branch `feat/singlomer-mint` at
 `$CHARTS`.
 
+The TPU subcommands (`singlomer-tpu-gke.org`) also need `gh` with read access to
+`cedana/cedana-gpu`, the `cedana-marshal` checkout at `$MARSHAL` with
+`scripts/plugins-image.sh`, a `docker buildx` builder that builds for each arch of
+`scripts/components.json` of that checkout, and a login to `cr.jamesgornet.com`.
+
 Set these in the shell:
 
 ```sh
@@ -51,6 +57,8 @@ export PROJECT=<project id>
 export GATEWAY_HOST=<public hostname>
 export SPOKE_TAG=<cedana/cedana-token-factory-test tag>
 export SWITCHYARD_TAG=<cedana/cedana-switchyard-test tag>
+export CEDANA_HELPER_TAG=<alpha cedana/cedana-helper-test tag>
+export PLUGINS_DIGEST=<digest printed by gke.sh image-plugins>
 set -a; . ./.env; set +a          # CEDANA_URL and CEDANA_AUTH_TOKEN
 export TISSUE=<golden .h5ad>      # for gke.sh verify
 # Optional: HUB_REPORTING=false for a test run with no Cedana hub registration.
@@ -91,6 +99,39 @@ deploy/gke/gke.sh verify --uri  # body and S3 URI forms
 deploy/gke/gke.sh park          # GPU pool to 0 nodes
 ```
 
+### The TPU node
+
+GKE has no Ubuntu image for TPUs, so the TPU pool runs Container-Optimized OS (COS). 1 TPU v5e chip
+(`ct5lp-hightpu-1t`), Spot, 0 nodes with autoscaling to 1. Run these after `gke.sh filestore` (and
+after `gke.sh gpu` when the GPU pool is in use):
+
+```sh
+deploy/gke/gke.sh preflight          # also checks both TPU v5e quotas
+deploy/gke/gke.sh tpu-probe          # optional: prints the zone with Spot TPU capacity (cents)
+deploy/gke/gke.sh tpu                # TPU pool with 0 nodes, node-prep; no cost at 0 nodes
+deploy/gke/gke.sh image-tpu          # TPU_IMAGE_DIGEST (and SPOKE_SRC_IMAGE) to Artifact Registry
+deploy/gke/gke.sh image-plugins      # prints PLUGINS_DIGEST=...: put it in caltech.env
+deploy/gke/gke.sh cedana             # needs CEDANA_HELPER_TAG and PLUGINS_DIGEST
+deploy/gke/gke.sh tpu-up             # TPU pool to 1 node, waits for cedana.ai/ready
+deploy/gke/gke.sh check-tpu          # PASS or FAIL per row of the TPU node contract
+deploy/gke/gke.sh verify-tpu         # tpu-up, then the body form
+deploy/gke/gke.sh verify-tpu --uri   # body and S3 URI forms
+deploy/gke/gke.sh park               # GPU pool and TPU pool to 0 nodes
+```
+
+The planner does not grow an empty pool: with the TPU pool at 0 nodes it denies a wake of the TPU
+Model ("no node has 1 free GPUs"). Run `gke.sh tpu-up` before a request to a parked TPU Model; the
+request then wakes the Model from its Filestore mint on the new node.
+
+`TPU_SPOT=false` makes an on-demand pool at about 1.20 USD per hour per node. `gke.sh tpu` makes it
+only with `TPU_ON_DEMAND_APPROVED=true`, which only the user sets. When `tpu-probe` finds Spot capacity
+in another zone than `TPU_ZONE`, `gke.sh tpu` stops and makes no pool.
+
+`gke.sh image-plugins` builds the plugins image on hal: the alpha builds of `plugins-image.sh`, the
+shared libraries of `criu` from `ubuntu:22.04` in `/plugins/criu-deps` (COS has none of them; `criu`
+finds them through its RUNPATH `$ORIGIN/../lib/criu-deps`), and the 2 `tpu` files of the last green
+`Push` run of `cedana-gpu` `PLUGINS_TPU_BRANCH`.
+
 `gke.sh gateway` waits up to 30 minutes for the certificate to become
 `ACTIVE` and for `https://$GATEWAY_HOST/health` to answer. Google issues the
 certificate only after the `A` record resolves to the printed IP.
@@ -112,7 +153,7 @@ the helper adds the driver libraries to the host `ldconfig`.
 ## Stop and delete
 
 ```sh
-deploy/gke/gke.sh park   # keeps the cluster, the Gateway and the Filestore mint
+deploy/gke/gke.sh park   # both pools to 0 nodes; keeps the cluster, the pools, the Gateway and the Filestore mint
 deploy/gke/gke.sh down   # deletes the Gateway, certificate, IP, releases, cluster, Filestore and AR repository
 ```
 

@@ -19,6 +19,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# The Flax backend (--backend jax), with JAX on the CPU. The tests use it.
+jax = ["singlomers[spatial,sklearn,jax] @ git+ssh://git@github.com/jgornet/singlomers.git@3b1dcc2f8a7cd67615088493587579aae016d67d"]
+# The TPU image: jax[tpu] brings the libtpu wheel. JAX 0.12 needs Python 3.12 or later, as the image has.
+tpu = ["singlomers-serve[jax]", "jax[tpu]==0.12.1; python_version >= '3.12'"]
 testing = ["pytest", "httpx", "moto[server]>=5"]
 quality = ["ruff==0.14.10"]
 

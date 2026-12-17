@@ -29,6 +29,8 @@ def parse(argv=None) -> argparse.Namespace:
     parser.add_argument("--classifier-uri", help="Optional s3:// URI of a .skops classifier to download on cold start.")
     parser.add_argument("--classifier-sha256", help="Optional SHA-256 digest for --classifier-uri.")
     parser.add_argument("--device", help="Defaults to cuda:0 when there is a GPU, else cpu.")
+    parser.add_argument("--backend", choices=("torch", "jax"), default="torch", help="The library of the forward.")
+    parser.add_argument("--buckets", help="jax only: nodes:edges:centre_cells shapes, separated by commas.")
     parser.add_argument("--threads", type=int, help="CPU threads. Defaults to the CPU limit of the container.")
     parser.add_argument(
         "--deterministic",
@@ -41,7 +43,43 @@ def parse(argv=None) -> argparse.Namespace:
     parser.add_argument(
         "--max-uri-bytes", type=int, default=8 * 2**30, help="The largest input object of the URI form."
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.backend == "jax" and args.device:
+        parser.error("--device is for --backend torch. JAX takes its device from JAX_PLATFORMS.")
+    if args.backend == "torch" and args.buckets:
+        parser.error("--buckets is for --backend jax")
+    return args
+
+
+def parse_buckets(text: str | None):
+    """The shapes of --buckets, or `None` for the default of singlomers. Raises `ValueError` for a bad value."""
+    if text is None:
+        return None
+    from singlomers.generation.flax_simulation import PaddedShape
+
+    buckets = []
+    for item in text.split(","):
+        fields = item.strip().split(":")
+        if len(fields) != 3 or not all(field.isdigit() and int(field) > 0 for field in fields):
+            raise ValueError(f"bad bucket {item!r}: give nodes:edges:centre_cells, each 1 or more")
+        buckets.append(PaddedShape(*(int(field) for field in fields)))
+    return tuple(buckets)
+
+
+def start_jax(text: str | None):
+    """Start JAX and parse --buckets. Returns the name of the devices and the buckets. Exits with status 1 when JAX
+    has no device, for example with JAX_PLATFORMS=tpu on a node with no TPU, or for a bad --buckets."""
+    import jax
+
+    try:
+        devices = jax.devices()
+    except RuntimeError as error:
+        platforms = os.environ.get("JAX_PLATFORMS", "")
+        raise SystemExit(f"singlomers-serve: JAX has no device for JAX_PLATFORMS={platforms!r}: {error}") from error
+    try:
+        return f"{devices[0].platform} x{len(devices)}", parse_buckets(text)
+    except ValueError as error:
+        raise SystemExit(f"singlomers-serve: --buckets: {error}") from error
 
 
 def main(argv=None) -> None:
@@ -60,7 +98,12 @@ def main(argv=None) -> None:
     apply_torch_threads(threads)
     if args.deterministic:
         torch.use_deterministic_algorithms(True)
-    device = args.device or ("cuda:0" if torch.cuda.is_available() else "cpu")
+    if args.backend == "jax":
+        device = "cpu"  # the graph and the collator in torch
+        where, buckets = start_jax(args.buckets)
+    else:
+        device = args.device or ("cuda:0" if torch.cuda.is_available() else "cpu")
+        where, buckets = device, None
     tasks = [task for task in args.tasks.split(",") if task]
     s3 = S3Settings(
         Path(args.s3_credentials) if args.s3_credentials else None,
@@ -80,15 +123,16 @@ def main(argv=None) -> None:
         )
 
     start = time.perf_counter()
-    server = Server.load(model_path, tasks, device, args.model_id, classifier_path)
+    server = Server.load(model_path, tasks, device, args.model_id, classifier_path, args.backend, buckets)
     loaded = time.perf_counter()
     server.warm_up()
     if device.startswith("cuda"):
         torch.cuda.synchronize()
     logger.info(
-        "model %s on %s, tasks %s, %d threads, deterministic %s: load %.1f s, warm-up %.1f s",
+        "model %s on %s, backend %s, tasks %s, %d threads, deterministic %s: load %.1f s, warm-up %.1f s",
         server.model_id,
-        device,
+        where,
+        args.backend,
         sorted(server.pipelines),
         threads,
         args.deterministic,
