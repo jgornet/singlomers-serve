@@ -3,12 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import json
+import re
+import secrets
+import tarfile
+import time
+from pathlib import Path
 
+import anndata
+import h5py
+import numpy as np
+
+from singlomers_web.batch_derive import gene_leaderboard
 from singlomers_web.clamps import resolve_clamps_for_sample
 from singlomers_web.client import RunFailed
+from singlomers_web.derive import annotated
 from singlomers_web.runs import TASK_ARGUMENTS, check_run_preflight, input_options, validate_arguments
 from singlomers_web.samples import BadSample, used_bytes
+from singlomers_web.settings import Settings
+from singlomers_web.store import END_STATES, Store
 from singlomers_web.vocab import resolve_model_hidden_size
 
 MAX_BATCH_SAMPLES = 64
@@ -174,3 +189,236 @@ async def check_batch_preflight(state, payload: dict) -> dict:
     }
     passed = all(i["passed"] for i in items) and not any(c["level"] == "error" for c in checks)
     return {"passed": passed, "totals": totals, "items": items, "arguments": arguments}
+
+
+def format_run(row: dict, sample_name: str | None = None) -> dict:
+    out = dict(row)
+    out["arguments"] = json.loads(row["arguments"])
+    out["input"] = json.loads(row["input"])
+    out["sanity_report"] = json.loads(row["sanity_report"]) if row.get("sanity_report") else None
+    if sample_name is not None:
+        out["sample_name"] = sample_name
+    return out
+
+
+def download_name(sample_name: str, task: str, run_id: int, suffix: str) -> str:
+    """A file name from the sample name: only letters, digits, `.`, `-` and `_` stay."""
+    stem = re.sub(r"[^A-Za-z0-9._-]", "_", Path(sample_name).stem)[:80] or "sample"
+    return f"{stem}-{task}-{run_id}.{suffix}"
+
+
+def format_batch(store: Store, batch_id: int, ahead: dict[int, int] | None = None) -> dict | None:
+    """The Batch of the API, or None. `ahead` is runs_ahead_map(model) when the caller has it already."""
+    row = store.one("SELECT * FROM batches WHERE id = ?", batch_id)
+    if row is None:
+        return None
+    runs = store.all(
+        "SELECT r.*, s.name AS sample_name FROM runs r JOIN samples s ON s.id = r.sample_id "
+        "WHERE r.batch_id = ? ORDER BY r.batch_order",
+        batch_id,
+    )
+    ahead = store.runs_ahead_map(row["model"]) if ahead is None else ahead
+    out = {**row, "arguments": json.loads(row["arguments"]), "input_policy": json.loads(row["input_policy"])}
+    out["runs"] = []
+    for run in runs:
+        name = run.pop("sample_name")
+        out["runs"].append({**format_run(run, name), "runs_ahead": ahead.get(run["id"])})
+    states = [r["state"] for r in runs]
+    out.update(
+        done_runs=states.count("done"),
+        failed_runs=states.count("failed"),
+        cancelled_runs=states.count("cancelled"),
+        active_runs=sum(s not in END_STATES for s in states),
+        runs_ahead=min((ahead[r["id"]] for r in runs if r["id"] in ahead), default=None),
+    )
+    return out
+
+
+def _flusher(buf: io.StringIO):
+    def flush() -> str:
+        text = buf.getvalue()
+        buf.seek(0)
+        buf.truncate(0)
+        return text
+
+    return flush
+
+
+def iter_batch_summary_csv(view: dict):
+    """The cohort summary: the class counts and shares of each sample (classification), the cluster-by-sample counts
+    with mix_h (embedding), or the scores of each sample (simulation)."""
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    flush = _flusher(buf)
+    if view["task"] == "classification":
+        labels = view["classification"]["labels"]
+        writer.writerow(
+            [
+                "run_id",
+                "sample_id",
+                "sample_name",
+                "cells",
+                "mean_confidence",
+                "low_margin_cells",
+                *[f"count:{label}" for label in labels],
+                *[f"share:{label}" for label in labels],
+            ]
+        )
+        for row in view["classification"]["per_sample"]:
+            writer.writerow(
+                [
+                    row["run_id"],
+                    row["sample_id"],
+                    row["sample_name"],
+                    row["cells"],
+                    row["mean_confidence"],
+                    row["low_margin_cells"],
+                    *row["counts"],
+                    *row["shares"],
+                ]
+            )
+    elif view["task"] == "embedding":
+        samples = view["samples"]
+        writer.writerow(["cluster", "cells", "mix_h", *[f"cells:{s['run_id']}" for s in samples]])
+        for cluster, (counts, mix) in enumerate(zip(view["cluster_by_sample"], view["mixing_entropy"], strict=True)):
+            writer.writerow([cluster, sum(counts), mix, *counts])
+    else:
+        keys = (
+            "scored_cells",
+            "model_gene_r",
+            "baseline_gene_r",
+            "gain_gene_r",
+            "model_cell_r",
+            "baseline_cell_r",
+        )
+        writer.writerow(["run_id", "sample_id", "sample_name", "cells", *keys, "clamps"])
+        for row in view["per_sample"]:
+            clamps = "+".join(f"{c['id']}:{c['token']}" for c in row["clamps"])
+            values = ["" if row[k] is None else row[k] for k in keys]
+            writer.writerow([row["run_id"], row["sample_id"], row["sample_name"], row["cells"], *values, clamps])
+    yield flush()
+
+
+def iter_batch_table_csv(settings: Settings, batch: dict, members: list[dict], view: dict, *, step: int | None = None):
+    """CSV text in chunks of 2,000 rows. Cell rows start with run_id, sample_id, sample_name, cell_id."""
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    flush = _flusher(buf)
+
+    if batch["task"] == "simulation":
+        views = [json.loads((settings.data_dir / "runs" / str(m["id"]) / "view.json").read_text()) for m in members]
+        ids = [m["id"] for m in members]
+        writer.writerow(
+            [
+                "gene_id",
+                "symbol",
+                "samples_present",
+                "median_r_model",
+                "iqr_r_model",
+                "median_r_baseline",
+                "median_gain",
+                *[f"r_model:{i}" for i in ids],
+            ]
+        )
+
+        def cell(value) -> object:
+            return "" if value is None else value
+
+        for n, row in enumerate(gene_leaderboard(views, ids, step), start=1):
+            writer.writerow(
+                [
+                    row["id"],
+                    row["symbol"] or "",
+                    row["samples_present"],
+                    cell(row["median_model_r"]),
+                    cell(row["iqr_model_r"]),
+                    cell(row["median_baseline_r"]),
+                    cell(row["median_gain"]),
+                    *[cell(row["per_sample_model_r"].get(i)) for i in ids],
+                ]
+            )
+            if n % 2000 == 0:
+                yield flush()
+        yield flush()
+        return
+    folder = settings.data_dir / "batches" / str(batch["id"]) / "columns"
+    names = (
+        ["cluster", "umap_1", "umap_2", "pca_1", "pca_2"]
+        if batch["task"] == "embedding"
+        else ["pred_class", "confidence", "margin"]
+    )
+    columns = {
+        n: np.fromfile(folder / f"{n}.bin", dtype="<u2" if n in ("cluster", "pred_class") else "<f4")
+        for n in ("x", "y", *names)
+    }
+    labels = view["classification"]["labels"] if batch["task"] == "classification" else None
+    writer.writerow(["run_id", "sample_id", "sample_name", "cell_id", "x", "y", *names])
+    yield flush()
+    for member, sample in zip(members, view["samples"], strict=True):
+        with h5py.File(settings.data_dir / "samples" / member["sample_id"] / "sample.h5ad", "r") as file:
+            cell_ids = [str(v) for v in anndata.io.read_elem(file["obs"]).index]
+        for i, cell_id in enumerate(cell_ids):
+            k = sample["offset"] + i
+            values = [labels[int(columns[n][k])] if n == "pred_class" else columns[n][k] for n in names]
+            writer.writerow(
+                [
+                    member["id"],
+                    member["sample_id"],
+                    member["sample_name"],
+                    cell_id,
+                    f"{columns['x'][k]:.4f}",
+                    f"{columns['y'][k]:.4f}",
+                    *values,
+                ]
+            )
+            if (i + 1) % 2000 == 0:
+                yield flush()
+        yield flush()
+
+
+def _tar_entry(name: str, size: int) -> bytes:
+    info = tarfile.TarInfo(name)
+    info.size, info.mode, info.mtime = size, 0o600, int(time.time())
+    return info.tobuf(format=tarfile.PAX_FORMAT)
+
+
+def _padding(size: int) -> bytes:
+    return b"\0" * (-size % tarfile.BLOCKSIZE)
+
+
+def iter_batch_tar(settings: Settings, batch: dict, members: list[dict], kind: str):
+    """manifest.json, summary.csv, and 1 file for each done member: the raw output or a temporary annotated h5ad."""
+    view = json.loads((settings.data_dir / "batches" / str(batch["id"]) / "view.json").read_text())
+    summary = "".join(iter_batch_summary_csv(view)).encode()
+    manifest = json.dumps(
+        {
+            "batch": {k: batch[k] for k in ("id", "name", "model", "task", "arguments")},
+            "members": [
+                {"run_id": m["id"], "sample_id": m["sample_id"], "sample_name": m["sample_name"]} for m in members
+            ],
+            "kind": kind,
+        }
+    ).encode()
+    for name, data in (("manifest.json", manifest), ("summary.csv", summary)):
+        yield _tar_entry(name, len(data)) + data + _padding(len(data))
+    suffix = {"embedding": "npy", "classification": "npz"}.get(batch["task"], "h5ad")
+    for member in members:
+        sample = {"id": member["sample_id"], "name": member["sample_name"]}
+        if kind == "annotated":
+            path = settings.data_dir / "tmp" / f"download-{secrets.token_hex(8)}.h5ad"
+            annotated(settings, member, sample, path)  # 1 temporary file at a time
+            name = download_name(member["sample_name"], batch["task"], member["id"], "h5ad")
+        else:
+            path = settings.data_dir / "runs" / str(member["id"]) / f"output.{suffix}"
+            name = download_name(member["sample_name"], batch["task"], member["id"], suffix)
+        try:
+            size = path.stat().st_size
+            yield _tar_entry(name, size)
+            with open(path, "rb") as file:
+                while chunk := file.read(1 << 20):
+                    yield chunk
+            yield _padding(size)
+        finally:
+            if kind == "annotated":
+                path.unlink(missing_ok=True)
+    yield b"\0" * (2 * tarfile.BLOCKSIZE)  # the end of the archive

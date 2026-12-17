@@ -658,6 +658,17 @@ def annotated(settings: Settings, run: dict, sample: dict, target: Path) -> None
         adata.obsm["X_singlomers_pca"] = np.load(folder / "pca.npy")
         adata.obsm["X_singlomers_umap"] = np.load(folder / "umap.npy")
         adata.obsp["singlomers_connectivities"] = scipy.sparse.load_npz(folder / "graph.npz")
+        batch = settings.data_dir / "batches" / str(run.get("batch_id"))
+        if run.get("batch_id") is not None and (batch / "view.json").is_file():
+            samples = json.loads((batch / "view.json").read_text())["samples"]
+            entry = next(s for s in samples if s["run_id"] == run["id"])
+            part = slice(entry["offset"], entry["offset"] + entry["cells"])
+            adata.obs["singlomers_batch_leiden"] = pd.Categorical(
+                np.fromfile(batch / "columns" / "cluster.bin", dtype="<u2")[part].astype(str)
+            )
+            # np.array: a copy of the slice; anndata cannot write a numpy.memmap
+            adata.obsm["X_singlomers_batch_umap"] = np.array(np.load(batch / "umap.npy", mmap_mode="r")[part])
+            adata.obsm["X_singlomers_batch_pca"] = np.array(np.load(batch / "pca.npy", mmap_mode="r")[part])
         labels = np.fromfile(folder / "columns" / "cluster.bin", dtype="<u2")
         cluster_col = next(c for c in view["columns"] if c["name"] == "cluster")
         adata.obs["singlomers_leiden"] = pd.Categorical(labels.astype(str), categories=cluster_col["categories"])
