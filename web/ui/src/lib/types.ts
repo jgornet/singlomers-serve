@@ -454,6 +454,108 @@ export interface RunView {
   }
 }
 
+// 1 slide of a batch view: its run, its cells in batch order from `offset`, and its tile [row, col].
+export interface BatchSample {
+  run_id: number
+  sample_id: string
+  sample_name: string
+  cells: number
+  offset: number
+  tile: [number, number]
+}
+
+export interface BatchViewGene extends ViewGene {
+  samples_present: number
+}
+
+// The keys of GET /api/batches/{id}/view that each task has.
+export interface BatchViewBase {
+  task: RunTask
+  cells: number
+  num_samples: number
+  samples: BatchSample[]
+  tile_pitch: number
+  layouts?: string[]
+  genes: BatchViewGene[]
+  columns: ViewColumn[]
+}
+
+export interface BatchEmbeddingView extends BatchViewBase {
+  layouts: string[]
+  clusters: { method: string; flavor: string; resolution: number; count: number }
+  cluster_by_sample: number[][] // K clusters x M samples
+  mixing_entropy: number[] // K values in [0, 1]
+  subsampled_from?: number
+  landmarks?: number
+}
+
+export interface BatchShareRow {
+  run_id: number
+  sample_id: string
+  sample_name: string
+  cells: number
+  offset: number
+  counts: number[]
+  shares: number[]
+  mean_confidence: number
+  low_margin_cells: number
+}
+
+export interface BatchClassificationView extends BatchViewBase {
+  layouts: string[]
+  classification: { labels: string[]; per_sample: BatchShareRow[] }
+  obs_candidates: { name: string; samples_with_column: number }[]
+}
+
+export interface BatchSimulationSample {
+  run_id: number
+  sample_id: string
+  sample_name: string
+  cells: number
+  scored_cells: number
+  model_gene_r: number | null
+  baseline_gene_r: number | null
+  gain_gene_r: number | null
+  model_cell_r: number | null
+  baseline_cell_r: number | null
+  clamps: SimulationClamp[]
+}
+
+// 1 gene of the leaderboard. A gene of 1 slide has no IQR, so each score can be null. view.json keys the
+// per-sample values by run ID; leaderboardFromCsv() gives them as a list in the order of the run IDs.
+export interface BatchGeneRow {
+  id: string
+  symbol: string | null
+  samples_present: number
+  median_model_r: number | null
+  iqr_model_r: number | null
+  median_baseline_r: number | null
+  median_gain: number | null
+  per_sample_model_r: (number | null)[] | Record<string, number | null>
+  per_sample_baseline_r: (number | null)[] | Record<string, number | null>
+}
+
+export interface BatchSimulationView extends BatchViewBase {
+  num_steps: number
+  per_sample: BatchSimulationSample[]
+  clamps: { run_id: number; clamps: SimulationClamp[] }[]
+  summary: {
+    median_model_gene_r: number | null
+    median_baseline_gene_r: number | null
+    median_gain_gene_r: number | null
+    median_model_cell_r: number | null
+    total_scored_cells: number
+  }
+  gene_leaderboard: BatchGeneRow[]
+}
+
+// The pooled and per-sample comparison of GET /api/batches/{id}/compare.
+export interface BatchCompare extends ClassificationCompare {
+  per_sample: { run_id: number; sample_id: string; sample_name: string; cells: number; accuracy: number; macro_f1: number }[]
+  evaluated_samples: number
+  skipped_samples: string[]
+}
+
 export type AuthProvider = 'google' | 'github'
 
 export interface AuthUser {

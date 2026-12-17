@@ -1,4 +1,5 @@
-import type { ClassificationCompare, ClassifierInfo, Sample } from './types'
+import { leaderboardFromCsv } from './cohort'
+import type { BatchCompare, BatchGeneRow, ClassificationCompare, ClassifierInfo, Sample } from './types'
 
 export class ApiError extends Error {
   constructor(
@@ -161,4 +162,16 @@ export async function uploadClassifierSkops(
 
 export async function fetchClassificationCompare(runId: number, obsCol: string): Promise<ClassificationCompare> {
   return getJson<ClassificationCompare>(`/runs/${runId}/compare?obs=${encodeURIComponent(obsCol)}`)
+}
+
+// The pooled and per-sample comparison of a classification batch with 1 categorical column of obs.
+export function fetchBatchCompare(batchId: number, obs: string): Promise<BatchCompare> {
+  return getJson<BatchCompare>(`/batches/${batchId}/compare?obs=${encodeURIComponent(obs.replace(/^obs:/, ''))}`)
+}
+
+// The gene leaderboard of step k of a simulation batch. The backend builds it from view["steps"][k - 1] of each
+// member run, with the code that builds the leaderboard of the last step for view.json.
+export async function fetchBatchGeneTable(batchId: number, step: number, runIds: number[]): Promise<BatchGeneRow[]> {
+  const response = await checked(await fetch(`/api/batches/${batchId}/table.csv?step=${step}`))
+  return leaderboardFromCsv(await response.text(), runIds)
 }

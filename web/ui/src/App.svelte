@@ -6,6 +6,9 @@
   import { stopTrainingPolling } from './lib/training.svelte'
   import type { AppConfig, Batch, ModelsResponse, Run, TrainingJob } from './lib/types'
   import { cn, formatGiB, statePillClass } from './lib/utils'
+  import BatchClassification from './views/BatchClassification.svelte'
+  import BatchEmbedding from './views/BatchEmbedding.svelte'
+  import BatchSimulation from './views/BatchSimulation.svelte'
   import Classification from './views/Classification.svelte'
   import Embedding from './views/Embedding.svelte'
   import NewRun from './views/NewRun.svelte'
@@ -23,8 +26,9 @@
     | { kind: 'runs' }
     | { kind: 'new-run'; sampleIds: string[]; prefill: Run | null; prefillBatch: Batch | null }
     | { kind: 'result'; run: Run }
+    | { kind: 'batch-result'; batch: Batch }
     | { kind: 'training' }
-    | { kind: 'new-training' }
+    | { kind: 'new-training'; embeddingBatchId: number | null }
     | { kind: 'training-detail'; job: TrainingJob }
     | { kind: 'users' }
 
@@ -112,7 +116,7 @@
             type="button"
             class={cn(
               'rounded-md px-3 py-1.5 text-sm font-medium',
-              route.kind === 'runs' || route.kind === 'new-run' || route.kind === 'result'
+              route.kind === 'runs' || route.kind === 'new-run' || route.kind === 'result' || route.kind === 'batch-result'
                 ? 'bg-muted text-foreground'
                 : 'text-muted-foreground hover:text-foreground',
             )}
@@ -225,10 +229,11 @@
           onRunAgainBatch={(batch) =>
             (route = { kind: 'new-run', sampleIds: batchSampleIds(batch), prefill: null, prefillBatch: batch })}
           onOpen={(run) => (route = { kind: 'result', run })}
+          onOpenBatch={(batch) => (route = { kind: 'batch-result', batch })}
         />
       {:else if route.kind === 'training'}
         <Training
-          onNewJob={() => (route = { kind: 'new-training' })}
+          onNewJob={() => (route = { kind: 'new-training', embeddingBatchId: null })}
           onOpen={(job) => (route = { kind: 'training-detail', job })}
           onModelsChanged={() => void loadHeader()}
         />
@@ -247,6 +252,20 @@
         />
       {:else if route.kind === 'users'}
         <Users currentUserId={authState.user?.id ?? null} />
+      {:else if route.kind === 'batch-result' && route.batch.task === 'embedding'}
+        <BatchEmbedding
+          batch={route.batch}
+          onBack={() => (route = { kind: 'runs' })}
+          onFitClassifier={(embeddingBatchId) => (route = { kind: 'new-training', embeddingBatchId })}
+        />
+      {:else if route.kind === 'batch-result' && route.batch.task === 'classification'}
+        <BatchClassification batch={route.batch} onBack={() => (route = { kind: 'runs' })} />
+      {:else if route.kind === 'batch-result'}
+        <BatchSimulation
+          batch={route.batch}
+          onBack={() => (route = { kind: 'runs' })}
+          onOpenRun={(run) => (route = { kind: 'result', run })}
+        />
       {:else if route.run.task === 'embedding'}
         <Embedding run={route.run} onBack={() => (route = { kind: 'runs' })} />
       {:else if route.run.task === 'classification'}
