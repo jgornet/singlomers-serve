@@ -120,6 +120,15 @@ def write_csc(matrix_path: Path, matrix: scipy.sparse.spmatrix | np.ndarray) -> 
     np.save(matrix_path / "data.npy", csc.data.astype("<f4", copy=False))
 
 
+def read_csc(matrix_path: Path) -> scipy.sparse.csc_matrix:
+    """All of a CSC copy that `write_csc` wrote. A file that is not there gives FileNotFoundError."""
+    shape = tuple(int(v) for v in np.load(matrix_path / "shape.npy"))
+    data = np.load(matrix_path / "data.npy", mmap_mode="r")
+    indices = np.load(matrix_path / "indices.npy", mmap_mode="r")
+    indptr = np.load(matrix_path / "indptr.npy", mmap_mode="r")
+    return scipy.sparse.csc_matrix((data, indices, indptr), shape=shape)
+
+
 def gene_slice(matrix_path: Path, index: int) -> np.ndarray:
     """1 gene of a CSC copy that `write_csc` wrote (C23): .npy files that numpy opens as memory maps."""
     cells = int(np.load(matrix_path / "shape.npy")[0])
