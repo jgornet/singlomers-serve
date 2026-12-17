@@ -1,7 +1,7 @@
 <script lang="ts">
   import { listUsers, revokeUser, unrevokeUser, userInitials } from '../lib/auth.svelte'
   import type { AdminUser } from '../lib/types'
-  import { cn, formatTime } from '../lib/utils'
+  import { activityLine, cn, formatTime } from '../lib/utils'
 
   interface Props {
     currentUserId: number | null
@@ -184,7 +184,7 @@
                 </div>
               </td>
               <td class="td text-xs text-muted-foreground">
-                <div>{u.samples_count} samples · {u.runs_count} runs · {u.training_jobs_count} jobs</div>
+                <div>{activityLine(u)}</div>
                 {#if u.last_action}
                   <div class="font-mono text-[11px]">{u.last_action}</div>
                 {/if}
