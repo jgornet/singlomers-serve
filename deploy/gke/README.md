@@ -118,6 +118,23 @@ deploy/gke/gke.sh verify-tpu --uri   # body and S3 URI forms
 deploy/gke/gke.sh park               # GPU pool and TPU pool to 0 nodes
 ```
 
+### TPU clusters in other regions
+
+A node pool stays in its cluster's region, and `us-central1-a` is the only zone of `us-central1`
+with TPU v5e. `regions/us-west4.env` and `regions/europe-west4.env` make a TPU-only cluster in
+another region: 1 system node, 1 on-demand and 1 Spot TPU pool from 0 nodes, its own Filestore,
+Cedana and Token Factory, and the images of the `us-central1` Artifact Registry (`AR_REGION`).
+
+```sh
+set -a; . deploy/gke/caltech.env; . deploy/gke/regions/us-west4.env; . ./.env; set +a
+deploy/gke/gke.sh cluster; deploy/gke/gke.sh filestore; deploy/gke/gke.sh tpu; deploy/gke/gke.sh cedana
+```
+
+`GPU_POOL=` (empty) makes no GPU pool. `TPU_SPOT_POOL` adds a Spot pool beside `TPU_POOL`;
+`TPU_PROBE=false` makes the pools in `TPU_ZONE` without a probe VM. `gke.sh down` of such a
+cluster keeps the Artifact Registry repository, which the other clusters use. A cluster has no
+public Gateway until its `GATEWAY_HOST` has a DNS record.
+
 ### Pools that grow from 0 nodes
 
 Both pools follow the pool contract of the `cedana-helm-charts` README ("Scale to Zero with Token

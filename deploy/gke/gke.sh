@@ -122,7 +122,9 @@ cmd_cluster() {
   local minor
   minor="$(kubectl version -o json | jq -r '.serverVersion.minor | gsub("[^0-9]"; "")')"
   (( minor >= 33 )) || die "Kubernetes 1.$minor is below 1.33"
-  if ! gcloud container node-pools describe "$GPU_POOL" --project "$PROJECT" --cluster "$CLUSTER" --location "$ZONE" >/dev/null 2>&1; then
+  if [[ -z "$GPU_POOL" ]]; then
+    log "GPU_POOL is empty: no GPU pool"
+  elif ! gcloud container node-pools describe "$GPU_POOL" --project "$PROJECT" --cluster "$CLUSTER" --location "$ZONE" >/dev/null 2>&1; then
     local spot=()
     [[ "$GPU_SPOT" == "true" ]] && spot=(--spot)
     if [[ "$GPU_ZONE" == "auto" ]]; then
@@ -275,7 +277,12 @@ cmd_tpu() {
     fi
     q="$(quota_free "$metric")"
     [[ -n "$q" && "${q%.*}" -ge 1 ]] || die "$metric available in $REGION is ${q:-0} (need >= 1)"
-    zone="$(cmd_tpu_probe)" || exit 1
+    if [[ "$TPU_PROBE" == "true" ]]; then
+      zone="$(cmd_tpu_probe)" || exit 1
+    else
+      [[ "$TPU_ZONE" != "auto" ]] || die "TPU_PROBE=false needs a TPU_ZONE"
+      zone="$TPU_ZONE"
+    fi
     [[ "$TPU_ZONE" == "auto" || "$zone" == "$TPU_ZONE" ]] || \
       die "$TPU_MACHINE_TYPE (spot=$TPU_SPOT) has capacity in $zone, not in TPU_ZONE=$TPU_ZONE: ask the user"
     gcloud container node-pools create "$TPU_POOL" --project "$PROJECT" --cluster "$CLUSTER" --location "$ZONE" \
@@ -288,6 +295,23 @@ cmd_tpu() {
       --disk-type pd-balanced --disk-size 100
   fi
   pool_contract "$TPU_POOL" "$TPU_POOL_LABELS" --total-min-nodes 0 --total-max-nodes 1 --location-policy ANY
+  if [[ -n "$TPU_SPOT_POOL" ]]; then
+    if ! gcloud container node-pools describe "$TPU_SPOT_POOL" --project "$PROJECT" --cluster "$CLUSTER" --location "$ZONE" >/dev/null 2>&1; then
+      local sq
+      sq="$(quota_free "$TPU_SPOT_QUOTA_METRIC")"
+      [[ -n "$sq" && "${sq%.*}" -ge 1 ]] || die "$TPU_SPOT_QUOTA_METRIC available in $REGION is ${sq:-0} (need >= 1)"
+      [[ "$TPU_ZONE" != "auto" ]] || die "TPU_SPOT_POOL needs a TPU_ZONE"
+      gcloud container node-pools create "$TPU_SPOT_POOL" --project "$PROJECT" --cluster "$CLUSTER" --location "$ZONE" \
+        --node-locations "$TPU_ZONE" \
+        --machine-type "$TPU_MACHINE_TYPE" \
+        --image-type COS_CONTAINERD \
+        --spot \
+        --node-labels "$TPU_POOL_LABELS" \
+        --num-nodes 0 --enable-autoscaling --total-min-nodes 0 --total-max-nodes 1 --location-policy ANY \
+        --disk-type pd-balanced --disk-size 100
+    fi
+    pool_contract "$TPU_SPOT_POOL" "$TPU_POOL_LABELS" --total-min-nodes 0 --total-max-nodes 1 --location-policy ANY
+  fi
   apply_node_shell
 }
 
@@ -481,7 +505,7 @@ PREPULL
   local render="$WORKDIR/cedana-render.yaml" bad
   helm template cedana "$CHARTS/cedana-helm" "${cedana_args[@]}" --no-hooks >"$render"
   bad="$(awk '$1 == "image:" {print $2} $1 == "-" && $2 == "image:" {print $3}' "$render" | tr -d '"' \
-    | grep -vE "^(registry\.cedana\.ai/|${REGION}-docker\.pkg\.dev/)" || true)"
+    | grep -vE "^(registry\.cedana\.ai/|${AR_REGION}-docker\.pkg\.dev/)" || true)"
   [[ -z "$bad" ]] || die "cedana-helm renders images outside registry.cedana.ai and Artifact Registry: $bad"
   grep -F "image: $PLUGINS_AR_IMAGE" "$render" >/dev/null || die "the render has no plugins image $PLUGINS_AR_IMAGE"
   helm upgrade -i cedana "$CHARTS/cedana-helm" --create-namespace "${cedana_args[@]}"
@@ -516,13 +540,13 @@ cmd_gateway() {
 
 # Makes the Artifact Registry repository, and lets the Compute Engine default service account of the nodes read it.
 ar_repo() {
-  gcloud artifacts repositories describe "$AR_REPO" --project "$PROJECT" --location "$REGION" >/dev/null 2>&1 || \
-    gcloud artifacts repositories create "$AR_REPO" --project "$PROJECT" --location "$REGION" --repository-format docker
-  gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+  gcloud artifacts repositories describe "$AR_REPO" --project "$PROJECT" --location "$AR_REGION" >/dev/null 2>&1 || \
+    gcloud artifacts repositories create "$AR_REPO" --project "$PROJECT" --location "$AR_REGION" --repository-format docker
+  gcloud auth configure-docker "${AR_REGION}-docker.pkg.dev" --quiet
   local sa
   sa="$(gcloud iam service-accounts list --project "$PROJECT" --filter='displayName:"Compute Engine default service account"' --format='value(email)')"
   [[ -n "$sa" ]] || die "no Compute Engine default service account in $PROJECT"
-  gcloud artifacts repositories add-iam-policy-binding "$AR_REPO" --project "$PROJECT" --location "$REGION" \
+  gcloud artifacts repositories add-iam-policy-binding "$AR_REPO" --project "$PROJECT" --location "$AR_REGION" \
     --member="serviceAccount:${sa}" --role="roles/artifactregistry.reader" >/dev/null
 }
 
@@ -778,7 +802,8 @@ cmd_verify_tpu() {
 # Sets the GPU pool and the TPU pool to 0 nodes. A pool that does not exist is skipped.
 cmd_park() {
   local pool
-  for pool in "$GPU_POOL" "$TPU_POOL"; do
+  for pool in "$GPU_POOL" "$TPU_POOL" "$TPU_SPOT_POOL"; do
+    [[ -n "$pool" ]] || continue
     if gcloud container node-pools describe "$pool" --project "$PROJECT" --cluster "$CLUSTER" --location "$ZONE" >/dev/null 2>&1; then
       gcloud container clusters resize "$CLUSTER" --project "$PROJECT" --location "$ZONE" \
         --node-pool "$pool" --num-nodes 0 --quiet
@@ -796,7 +821,10 @@ cmd_down() {
   gcloud compute ssl-certificates delete "$GATEWAY_CERT_NAME" --global --project "$PROJECT" --quiet || true
   gcloud compute addresses delete "$GATEWAY_IP_NAME" --global --project "$PROJECT" --quiet || true
   gcloud filestore instances delete "$FILESTORE" --project "$PROJECT" --zone "$ZONE" --quiet || true
-  gcloud artifacts repositories delete "$AR_REPO" --project "$PROJECT" --location "$REGION" --quiet || true
+  # Clusters of other regions pull from this repository: only the cluster of its region deletes it.
+  if [[ "$AR_REGION" == "$REGION" ]]; then
+    gcloud artifacts repositories delete "$AR_REPO" --project "$PROJECT" --location "$AR_REGION" --quiet || true
+  fi
   log "kept: the Wasabi bucket $S3_BUCKET and the Cedana hub registration (if HUB_REPORTING=true)"
 }
 

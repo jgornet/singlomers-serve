@@ -15,7 +15,8 @@ export CLUSTER="${CLUSTER:-singlomers-tf}"
 # Off by default: no Cedana dump or restore has run on a Dataplane V2 cluster, and Switchyard's
 # 20 s retry covers the 10 s. Only cluster creation reads it.
 export DATAPLANE_V2="${DATAPLANE_V2:-false}"
-export GPU_POOL="${GPU_POOL:-a2-ultra-pool}"
+# Empty: no GPU pool (a TPU-only cluster); unset: a2-ultra-pool.
+export GPU_POOL="${GPU_POOL-a2-ultra-pool}"
 # The zone of the GPU node: another zone of REGION when ZONE has no GPU capacity
 # (ZONE_RESOURCE_POOL_EXHAUSTED). Filestore in ZONE is reachable from every zone of the region.
 # auto: gke.sh cluster runs gke.sh probe and uses the first zone with capacity.
@@ -49,6 +50,11 @@ export TPU_ZONE="${TPU_ZONE:-$ZONE}"
 # an on-demand pool only with TPU_ON_DEMAND_APPROVED=true, which only the user sets.
 export TPU_SPOT="${TPU_SPOT:-true}"
 export TPU_ON_DEMAND_APPROVED="${TPU_ON_DEMAND_APPROVED:-false}"
+# A second TPU pool of Spot nodes beside TPU_POOL, the same machine type, labels and taint; empty: none.
+# The autoscaler adds a node to whichever pool has capacity.
+export TPU_SPOT_POOL="${TPU_SPOT_POOL:-}"
+# false: gke.sh tpu makes the pools in TPU_ZONE without a probe VM. A pool at 0 nodes needs no capacity.
+export TPU_PROBE="${TPU_PROBE:-true}"
 # The regional Compute Engine quotas of TPU v5e chips, Spot and on demand.
 export TPU_SPOT_QUOTA_METRIC="${TPU_SPOT_QUOTA_METRIC:-PREEMPTIBLE_TPU_LITE_PODSLICE_V5}"
 export TPU_QUOTA_METRIC="${TPU_QUOTA_METRIC:-TPU_LITE_PODSLICE_V5}"
@@ -61,13 +67,16 @@ export FILESTORE_SIZE="${FILESTORE_SIZE:-1TB}"
 export CSX_MOUNT_PATH="${CSX_MOUNT_PATH:-/var/lib/cedana-csx}"
 
 export AR_REPO="${AR_REPO:-singlomers}"
+# The region of the Artifact Registry repository. A cluster in another region pulls from it, so
+# every cluster runs the same images by digest.
+export AR_REGION="${AR_REGION:-$REGION}"
 export IMAGE_DIGEST="sha256:34c12a33a7a4c77d969933aacd3238370a9897e093cb10d0ba02acad95812979"
 export SRC_IMAGE="${SRC_IMAGE:-cr.jamesgornet.com/singlomers/singlomers-serve@${IMAGE_DIGEST}}"
-export AR_IMAGE="${REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/singlomers-serve@${IMAGE_DIGEST}"
+export AR_IMAGE="${AR_REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/singlomers-serve@${IMAGE_DIGEST}"
 # The TPU image of singlomers-serve (Dockerfile.tpu), by digest. gke.sh image-tpu and verify-tpu need it.
 export TPU_IMAGE_DIGEST="${TPU_IMAGE_DIGEST:-}"
 export TPU_SRC_IMAGE="${TPU_SRC_IMAGE:-cr.jamesgornet.com/singlomers/singlomers-serve@${TPU_IMAGE_DIGEST}}"
-export TPU_AR_IMAGE="${REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/singlomers-serve@${TPU_IMAGE_DIGEST}"
+export TPU_AR_IMAGE="${AR_REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/singlomers-serve@${TPU_IMAGE_DIGEST}"
 
 export GATEWAY_IP_NAME="${GATEWAY_IP_NAME:-singlomers-switchyard-ip}"
 export GATEWAY_CERT_NAME="${GATEWAY_CERT_NAME:-singlomers-switchyard-cert}"
@@ -99,8 +108,8 @@ export MARSHAL="${MARSHAL:-$HOME/Dropbox/GitHub/cedana-marshal}"
 export PLUGINS_STAGE_REPO="${PLUGINS_STAGE_REPO:-cr.jamesgornet.com/singlomers/cedana-plugins}"
 export PLUGINS_TPU_BRANCH="${PLUGINS_TPU_BRANCH:-feat/tpu-pjrt-k8s}"
 export PLUGINS_DIGEST="${PLUGINS_DIGEST:-}"
-export PLUGINS_AR_IMAGE="${REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/cedana-plugins@${PLUGINS_DIGEST}"
+export PLUGINS_AR_IMAGE="${AR_REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/cedana-plugins@${PLUGINS_DIGEST}"
 # A spoke image by digest, built on hal. Set: gke.sh image-tpu copies it to Artifact Registry,
 # and gke.sh cedana runs it in place of cedana/cedana-token-factory-test:$SPOKE_TAG.
 export SPOKE_SRC_IMAGE="${SPOKE_SRC_IMAGE:-}"
-export SPOKE_IMAGE="${SPOKE_SRC_IMAGE:+${REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/cedana-token-factory@${SPOKE_SRC_IMAGE##*@}}"
+export SPOKE_IMAGE="${SPOKE_SRC_IMAGE:+${AR_REGION}-docker.pkg.dev/${PROJECT}/${AR_REPO}/cedana-token-factory@${SPOKE_SRC_IMAGE##*@}}"
