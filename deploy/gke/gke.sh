@@ -256,9 +256,9 @@ cmd_tpu_probe() {
 cmd_filestore() {
   if [[ "$PEER" == "true" ]]; then
     use_cluster
-    kubectl create namespace cedana-system --dry-run=client -o yaml | kubectl apply -f -
-    kubectl apply -f "$DIR/peer-nfs.yaml"
-    kubectl -n cedana-system rollout status deploy/cedana-nfs --timeout=180s
+    kubectl create namespace cedana-system --dry-run=client -o yaml | kubectl apply -f - >&2
+    kubectl apply -f "$DIR/peer-nfs.yaml" >&2
+    kubectl -n cedana-system rollout status deploy/cedana-nfs --timeout=180s >&2
     local nfs_ip
     nfs_ip="$(kubectl -n cedana-system get svc cedana-nfs -o jsonpath='{.spec.clusterIP}')"
     [[ -n "$nfs_ip" ]] || die "svc/cedana-nfs has no ClusterIP"
