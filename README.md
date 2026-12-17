@@ -195,4 +195,14 @@ The plugin `singlomers` connects that server and adds the skills `singlomers-inf
 claude mcp add --transport http singlomers https://singlomers.com/mcp
 ```
 
+On a machine with no browser, such as a Claude Code session over SSH (`ssh -t`), sign in with the paste
+flow. No port forward is needed:
+
+```bash
+claude mcp login plugin:singlomers:singlomers --no-browser   # or the name you gave to claude mcp add
+# 1. Open the printed URL in a browser on any computer, sign in, and click Allow.
+# 2. The browser then shows a localhost page that does not load. Copy its whole URL.
+# 3. Paste it at the prompt "Or paste the redirect URL here". It works for 10 minutes.
+```
+
 `claude plugin validate .` checks `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json`. Antigravity reads the same skills from `.agents/skills/`.

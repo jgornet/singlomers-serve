@@ -350,3 +350,23 @@ func TestLoopbackRedirectWithAPort(t *testing.T) {
 		t.Fatalf("another path: %d", rec.Code)
 	}
 }
+
+// A code pasted 9 minutes after the consent still works; after 10 minutes it does not.
+func TestCodeLifetimeForPasteBack(t *testing.T) {
+	for _, tc := range []struct {
+		wait time.Duration
+		want int
+	}{{9 * time.Minute, http.StatusOK}, {oauth.CodeTTL + time.Second, http.StatusBadRequest}} {
+		e := newEnv(t)
+		client := e.register()
+		form, ck := e.consentPage(client, "alice")
+		form.Set("decision", "approve")
+		loc, _ := url.Parse(e.postConsent(form, ck, "alice").Header().Get("Location"))
+		e.now = e.now.Add(tc.wait)
+		code, out := e.token(url.Values{"grant_type": {"authorization_code"}, "client_id": {client}, "code": {loc.Query().Get("code")},
+			"code_verifier": {verifier}})
+		if code != tc.want {
+			t.Errorf("after %s: %d %v", tc.wait, code, out)
+		}
+	}
+}
