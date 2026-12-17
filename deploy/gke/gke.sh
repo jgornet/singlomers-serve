@@ -1001,6 +1001,9 @@ cmd_peer_check() {
         # shellcheck disable=SC1090
         . "$envfile"
         set +a
+      else
+        CLUSTER="$HOME_CLUSTER"
+        ZONE="$HOME_ZONE"
       fi
       use_cluster "$CLUSTER" "$ZONE"
       local pins gw_tok pf digests imgs
