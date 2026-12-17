@@ -273,13 +273,58 @@ class Store:
         self.run(f"UPDATE runs SET {names} WHERE id = ?", *fields.values(), run_id)
 
     def claim(self, run_id: int, attempts: int) -> bool:
-        """Atomically move 1 queued run to running. False when a cancel won first."""
+        """Atomically move 1 queued run to running, and its queued batch to running. False when a cancel won."""
         with self.lock:
             cur = self.db.execute(
                 "UPDATE runs SET state = 'running', attempts = ? WHERE id = ? AND state = 'queued'",
                 (attempts, run_id),
             )
+            if cur.rowcount == 1:
+                self.db.execute(
+                    "UPDATE batches SET state = 'running' WHERE state = 'queued' "
+                    "AND id = (SELECT batch_id FROM runs WHERE id = ?)",
+                    (run_id,),
+                )
             return cur.rowcount == 1
+
+    def cas_batch(self, batch_id: int, old: str, new: str) -> bool:
+        """Move a batch from `old` to `new` in 1 statement. False when the batch is not in `old`."""
+        with self.lock:
+            return (
+                self.db.execute(
+                    "UPDATE batches SET state = ? WHERE id = ? AND state = ?", (new, batch_id, old)
+                ).rowcount
+                == 1
+            )
+
+    def end_batch(self, batch_id: int, state: str, error: str | None) -> None:
+        now = datetime.now(UTC).isoformat(timespec="seconds")
+        self.run(
+            "UPDATE batches SET state = ?, error = ?, finished_at = ? WHERE id = ? AND state IN ('queued', 'running')",
+            state,
+            error,
+            now,
+            batch_id,
+        )
+
+    def retry_members(self, batch_id: int) -> None:
+        """Queue the failed and cancelled member runs again, and put the batch at the tail of its ring."""
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                self.db.execute(
+                    "UPDATE runs SET state = 'queued', error = NULL, status = NULL, finished_at = NULL, "
+                    "attempts = 0 WHERE batch_id = ? AND state IN ('failed', 'cancelled')",
+                    (batch_id,),
+                )
+                self.db.execute(
+                    "UPDATE batches SET state = 'running', error = NULL, finished_at = NULL, turn = ? WHERE id = ?",
+                    (self._turn_locked(), batch_id),
+                )
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
 
     def cancel_queued(self, run_id: int) -> bool:
         """Atomically move 1 queued run to cancelled."""

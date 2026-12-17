@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os
 import re
+import shutil
+import uuid
 from pathlib import Path
 
 import anndata
@@ -204,19 +207,68 @@ def _step_layer_keys(output: anndata.AnnData) -> list[str]:
     return sorted(keys, key=lambda k: int(k.split("_")[1]))
 
 
+@dataclasses.dataclass
+class DeriveInputs:
+    ids: list[str]  # the gene IDs of the run, as the body had them in var.index
+    positions: np.ndarray  # (cells, 2 or 3) float32, as request_body() writes obsm["spatial"]
+    csc: Path  # the X.csc directory of the gene columns
+    measured: scipy.sparse.csr_matrix | None  # X, for a simulation only
+
+
+def derive_inputs(settings: Settings, run: dict, sample: dict) -> DeriveInputs:
+    """The inputs of the derive step. A run with normalize False reads sample.h5ad (open question 30).
+
+    A legacy run with normalize True reads the normalized body that RunQueue._derive() wrote again.
+    """
+    opts = json.loads(run["input"])
+    folder = settings.data_dir / "runs" / str(run["id"])
+    sample_dir = settings.data_dir / "samples" / sample["id"]
+    legacy = bool(opts.get("normalize", False))
+    source = folder / "request.h5ad" if legacy else sample_dir / "sample.h5ad"
+    gene_key, coords = ("index", "spatial") if legacy else (opts["gene_key"], opts["coordinates_key"])
+    need_x = legacy or run["task"] == "simulation"
+    with h5py.File(source, "r") as file:
+        var = anndata.io.read_elem(file["var"])
+        ids = [str(v) for v in (var.index if gene_key == "index" else var[gene_key])]
+        positions = np.asarray(file["obsm"][coords][:, :3], dtype=np.float32)
+        x = scipy.sparse.csr_matrix(anndata.io.read_elem(file["X"]), dtype=np.float32) if need_x else None
+    if legacy:
+        csc = folder / "columns" / "X.csc"
+        write_csc(csc, x)  # a legacy run keeps its own normalized copy
+    else:
+        csc = sample_dir / "columns" / "X.csc"
+        if not (csc / "data.npy").is_file():  # a sample of before the cache: build it 1 time, then rename
+            temporary = sample_dir / "columns" / f"X.csc.{uuid.uuid4().hex}"
+            with h5py.File(source, "r") as file:
+                write_csc(temporary, anndata.io.read_elem(file["X"]))
+            try:
+                temporary.rename(csc)
+            except OSError:  # another derive renamed its copy first
+                shutil.rmtree(temporary, ignore_errors=True)
+    return DeriveInputs(ids, positions, csc, x if run["task"] == "simulation" else None)
+
+
+def run_x_csc(folder: Path, run: dict) -> Path:
+    """The X.csc directory of the gene columns of a run: its own copy, else the copy of its sample (C23).
+
+    A run of before this release, or a legacy normalized run, has its own copy. A run with normalize False reads
+    `samples/{sample_id}/columns/X.csc`. `folder` is `data_dir/runs/{id}`.
+    """
+    own = folder / "columns" / "X.csc"
+    return own if own.is_dir() else folder.parent.parent / "samples" / run["sample_id"] / "columns" / "X.csc"
+
+
 def derive_simulation(
     folder: Path,
-    body: Path,
+    inputs: DeriveInputs,
     radius: float,
     *,
     clamps: str | None = None,
     symbols: dict[str, str] | None = None,
 ) -> dict:
     """Write the columns of a 1-step or multi-step simulation into `folder/columns`. Return the part of view.json."""
-    with h5py.File(body, "r") as file:
-        measured = scipy.sparse.csr_matrix(anndata.io.read_elem(file["X"]), dtype=np.float32)
-        positions = np.asarray(file["obsm"]["spatial"][:], dtype=np.float64)
-        ids = [str(value) for value in anndata.io.read_elem(file["var"]).index]
+    measured, ids = inputs.measured, inputs.ids
+    positions = np.asarray(inputs.positions, dtype=np.float64)
     output = anndata.read_h5ad(folder / "output.h5ad", backed="r")
     try:
         cells, genes = measured.shape
@@ -482,17 +534,15 @@ def gene_symbols(sample_h5ad: Path, gene_key: str) -> dict[str, str]:
     return {str(gid): str(sym) for gid, sym in zip(ids, var[sym_col], strict=True)}
 
 
-def derive(settings: Settings, store: Store, run_id: int, body: Path) -> None:
+def derive(settings: Settings, store: Store, run_id: int) -> None:
     """The derive step of a run. It runs in a worker thread. RunFailed fails the run."""
     run = store.one("SELECT * FROM runs WHERE id = ?", run_id)
     assert run is not None
     sample = store.one("SELECT * FROM samples WHERE id = ?", run["sample_id"])
     assert sample is not None
     folder = settings.data_dir / "runs" / str(run_id)
-    with h5py.File(body, "r") as file:
-        request = scipy.sparse.csc_matrix(anndata.io.read_elem(file["X"]), dtype=np.float32)
-        ids = [str(value) for value in anndata.io.read_elem(file["var"]).index]
-    write_csc(folder / "columns" / "X.csc", request)  # the gene columns of the view: X of the request
+    inputs = derive_inputs(settings, run, sample)  # no per-run X.csc when normalize is False (open question 13)
+    ids = inputs.ids
     summary = json.loads(sample["summary"])
     symbols = gene_symbols(
         settings.data_dir / "samples" / sample["id"] / "sample.h5ad",
@@ -506,7 +556,7 @@ def derive(settings: Settings, store: Store, run_id: int, body: Path) -> None:
     else:
         part = derive_simulation(
             folder,
-            body,
+            inputs,
             float(arguments.get("radius", 20.0)),
             clamps=arguments.get("clamps"),
             symbols=symbols,
@@ -546,7 +596,7 @@ def run_column(settings: Settings, run: dict, name: str) -> bytes:
         num_steps = int(view.get("num_steps") or 1)
         if kind == "gene":
             idx = ids.index(rest)
-            csc_dir = folder / "columns" / "X.csc"
+            csc_dir = run_x_csc(folder, run)  # a run of before this release, or a legacy run, has its own copy
         elif rest.startswith("step:"):
             _, _, step_and_gene = rest.partition(":")
             step_str, sep2, gene_id = step_and_gene.partition(":")

@@ -20,6 +20,7 @@ import pandas as pd
 import scipy.sparse
 from scipy.spatial import cKDTree
 
+from singlomers_web.derive import run_x_csc
 from singlomers_web.samples import gene_slice, read_csc
 from singlomers_web.settings import Settings
 from singlomers_web.store import Store
@@ -525,7 +526,7 @@ def build_run_agent_digest(settings: Settings, store: Store, run_id: int) -> dic
     gene_ids = [g["id"] for g in view["genes"]]
     symbols = {g["id"]: g["symbol"] for g in view["genes"] if g.get("symbol")}
     if run["task"] == "embedding":
-        x_csc = read_csc(folder / "columns" / "X.csc")
+        x_csc = read_csc(run_x_csc(folder, run))
         payload, anomalies = embedding_payload(folder, x_csc, gene_ids, symbols, xy, obs_df, sections, view)
     elif run["task"] == "simulation":
         payload, anomalies = simulation_payload(
@@ -827,7 +828,7 @@ def collect_gene_records(folder: Path, view: dict, run: dict, q: RecordQuery) ->
         cols["mean"] = np.asarray(view["gene_r"]["mean"], dtype=np.float64)
         cols |= {"r_model": gene_r[0], "r_baseline": gene_r[1], "delta_r": gene_r[0] - gene_r[1]}
     else:
-        x = read_csc(folder / "columns" / "X.csc")
+        x = read_csc(run_x_csc(folder, run))
         cols["mean"] = np.asarray(x.mean(axis=0), dtype=np.float64).ravel()
         cols["pct"] = np.diff(x.indptr) / max(1, x.shape[0])
         if run["task"] == "embedding" and q.cluster is not None:
@@ -919,7 +920,7 @@ def collect_cell_records(
         if name.lower() not in lookup:
             raise ValueError(f"unknown gene {name!r}")
         index = lookup[name.lower()]
-        cols[f"gene:{view['genes'][index]['id']}"] = gene_slice(folder / "columns" / "X.csc", index)
+        cols[f"gene:{view['genes'][index]['id']}"] = gene_slice(run_x_csc(folder, run), index)
     return page_of(cols, cell_mask(cols, q), q, "index:asc")
 
 
