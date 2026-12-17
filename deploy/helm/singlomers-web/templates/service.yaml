@@ -10,3 +10,19 @@ spec:
     - name: http
       port: 8080
       targetPort: http
+{{- if .Values.mcp.enabled }}
+---
+# The Service of singlomers-mcp. It has its own GKE health check on /healthz.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "sw.name" . }}-mcp
+  labels: {{- include "sw.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector: {{- include "sw.selector" . | nindent 4 }}
+  ports:
+    - name: mcp
+      port: 8081
+      targetPort: mcp
+{{- end }}

@@ -1,10 +1,10 @@
 name: web
 on:
   pull_request:
-    paths: ['web/**', 'deploy/**', 'scripts/ci-deploy.sh', '.github/workflows/web.yml']
+    paths: ['web/**', 'mcp/**', 'deploy/**', 'scripts/**', '.github/workflows/web.yml']
   push:
     branches: [main]
-    paths: ['web/**', 'deploy/**', 'scripts/ci-deploy.sh', '.github/workflows/web.yml']
+    paths: ['web/**', 'mcp/**', 'deploy/**', 'scripts/**', '.github/workflows/web.yml']
 permissions:
   contents: read
 env:
@@ -19,6 +19,13 @@ jobs:
         with: {ssh-private-key: '${{ secrets.SINGLOMERS_DEPLOY_KEY }}'}
       - run: cd web && uv lock --check
       - run: cd web && uv sync --frozen && uv run ruff check . && uv run ruff format --check . && uv run pytest
+  mcp:
+    runs-on: singlomers-linux
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v5
+        with: {go-version-file: mcp/go.mod, cache-dependency-path: mcp/go.sum}
+      - run: cd mcp && test -z "$(gofmt -l .)" && go vet ./... && go test -race ./...
   ui:
     runs-on: singlomers-linux
     steps:
@@ -46,6 +53,7 @@ jobs:
       - run: helm template singlomers-web deploy/helm/singlomers-web -f deploy/cluster/singlomers-web.yaml | scripts/check-chart.sh
       - run: scripts/ci-deploy-test.sh
       - run: scripts/check-chart-limits.sh
+      - run: scripts/check-chart-mcp.sh
   image:
     runs-on: singlomers-linux
     steps:
@@ -69,8 +77,15 @@ jobs:
           ssh: default
           push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           tags: ${{ env.IMAGE }}:${{ github.sha }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: mcp/Dockerfile
+          build-args: VERSION=${{ github.sha }}
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          tags: ${{ env.IMAGE }}-mcp:${{ github.sha }}
   deploy:
-    needs: [backend, ui, e2e, chart, image]
+    needs: [backend, mcp, ui, e2e, chart, image]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !failure() && !cancelled()
     runs-on: singlomers-linux
     concurrency: {group: deploy-web, cancel-in-progress: false}
