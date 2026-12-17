@@ -1,8 +1,10 @@
 """The model, its pipelines and the tasks that the HTTP paths run."""
 
+import gc
 import json
 import threading
 import time
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -160,6 +162,14 @@ class Server:
                 output = self._call(task, adata, {**arguments, "sanity_mode": "off"}, classifier=classifier, pipe=pipe)
         except (ValueError, KeyError, IndexError) as error:
             raise TaskError(422, str(error)) from error
+        except Exception as error:
+            if _is_cuda_oom(error):
+                msg = str(error)
+                traceback.clear_frames(error.__traceback__)
+                gc.collect()
+                release_gpu_cache()
+                raise TaskError(500, f"out of GPU memory: {msg}") from None
+            raise
         self._check_output(task, output)
         if task == "embedding":
             return Result(tissue.write_npy(output), tissue.NPY, adata.n_obs)
@@ -304,6 +314,15 @@ class Server:
             return active_pipe(adata, num_workers=0, **arguments, **extra)
         finally:
             release_gpu_cache()
+
+
+def _is_cuda_oom(error: BaseException) -> bool:
+    import torch
+
+    oom_types = tuple(
+        t for t in (getattr(torch, "OutOfMemoryError", None), getattr(torch.cuda, "OutOfMemoryError", None)) if t
+    )
+    return bool(oom_types) and isinstance(error, oom_types)
 
 
 def release_gpu_cache() -> None:

@@ -21,7 +21,7 @@ dependencies = [
     "skops>=0.11",
     "uvicorn>=0.34",
     # The CPU-only QC, normalization and sanity checks. The same commit as the root project of this repository.
-    "singlomers[preprocess] @ git+ssh://git@github.com/jgornet/singlomers.git@3b1dcc2f8a7cd67615088493587579aae016d67d",
+    "singlomers[preprocess] @ git+ssh://git@github.com/jgornet/singlomers.git@250c4b5f53da4667974525995b55ca293db1d79f",
 ]
 
 [project.scripts]

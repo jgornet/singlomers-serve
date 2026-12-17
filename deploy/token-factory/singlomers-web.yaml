@@ -9,6 +9,8 @@ spec:
   # of feat/cifm-weights). A run on a model that is not here gets 403.
   aliases:
     - cifm-v1-100m-data-v1-23m
+    - cifm-v1-100m-data-v1-23m-tpu
+    - cifm-v2-100m-data-v1-23m-finetuned-als
     - cifm-v2-100m-data-v1-23m-finetuned-ibd
     - cifm-v2-100m-data-v1-23m-finetuned-prostate
     - cifm-visiumspot-v1-100m-data-v1-23m-finetuned-parkinsons
