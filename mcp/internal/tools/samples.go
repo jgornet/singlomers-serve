@@ -251,7 +251,7 @@ type PreprocessIn struct {
 	SampleID       string         `json:"sampleId" jsonschema:"The raw sample."`
 	DryRun         bool           `json:"dryRun,omitempty" jsonschema:"Only report what Preprocess & QC would do."`
 	TargetModel    string         `json:"targetModel,omitempty" jsonschema:"Model whose gene vocabulary the derived sample keeps."`
-	Preset         string         `json:"preset,omitempty" jsonschema:"QC preset, such as 'visium' or 'xenium' (default custom)."`
+	Preset         string         `json:"preset,omitempty" jsonschema:"QC preset: 'visium', 'xenium', 'minimal' or 'custom' (the default)."`
 	CoordinatesKey string         `json:"coordinatesKey,omitempty" jsonschema:"obsm key of the coordinates (default spatial)."`
 	SampleKey      string         `json:"sampleKey,omitempty" jsonschema:"obs column of the sections, if any."`
 	GeneKey        string         `json:"geneKey,omitempty" jsonschema:"var column of the gene IDs, if not the index."`

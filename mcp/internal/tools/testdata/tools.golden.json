@@ -696,7 +696,7 @@
           "type": "object"
         },
         "preset": {
-          "description": "QC preset, such as 'visium' or 'xenium' (default custom).",
+          "description": "QC preset: 'visium', 'xenium', 'minimal' or 'custom' (the default).",
           "type": "string"
         },
         "qc": {

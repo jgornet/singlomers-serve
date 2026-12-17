@@ -1,0 +1,12 @@
+{
+  "name": "singlomers",
+  "version": "0.1.0",
+  "description": "Remote Streamable HTTP MCP connector and workflow skills for https://singlomers.com",
+  "skills": "./skills/",
+  "mcpServers": {
+    "singlomers": {
+      "type": "http",
+      "url": "https://singlomers.com/mcp"
+    }
+  }
+}
