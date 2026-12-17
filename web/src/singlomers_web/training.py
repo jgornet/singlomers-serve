@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import anndata
+import h5py
 import numpy as np
 from singlomers.data.sanity import (
     SanityCheckItem,
@@ -24,6 +25,7 @@ from singlomers.data.sanity import (
 
 from singlomers_web.client import EndpointClient, RunFailed
 from singlomers_web.objects import ObjectStore
+from singlomers_web.runs import DeriveGate
 from singlomers_web.samples import read_obs_labels, request_body, stats_for_chosen_keys
 from singlomers_web.settings import Settings
 from singlomers_web.store import END_STATES, Store
@@ -126,11 +128,19 @@ def format_training_job(row: dict, store: Store | None = None) -> dict:
 
 
 class TrainingManager:
-    def __init__(self, settings: Settings, store: Store, client: EndpointClient, objects: ObjectStore | None = None):
+    def __init__(
+        self,
+        settings: Settings,
+        store: Store,
+        client: EndpointClient,
+        objects: ObjectStore | None = None,
+        derive_gate: DeriveGate | None = None,
+    ):
         self.settings = settings
         self.store = store
         self.client = client
         self.objects = objects or (ObjectStore(settings) if settings.s3_bucket else None)
+        self.derive_gate = derive_gate or DeriveGate()  # the app gives the gate of the RunQueue
         self._slot_lock = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
 
@@ -166,7 +176,8 @@ class TrainingManager:
 
         hyper = dict(body.get("hyperparams") or {})
         embedding_run_id = hyper.get("embedding_run_id")
-        is_cpu_cls = recipe == "classifier-fit" and embedding_run_id is not None
+        embedding_batch_id = hyper.get("embedding_batch_id")
+        is_cpu_cls = recipe == "classifier-fit" and (embedding_run_id is not None or embedding_batch_id is not None)
 
         if not is_cpu_cls and not self.settings.training_enabled:
             raise TrainingError(503, "training requires SPOKE_URL and S3_BUCKET to be configured")
@@ -195,7 +206,29 @@ class TrainingManager:
         dataset_id = body.get("dataset_id") or None
         sample_ids = [str(s) for s in (body.get("sample_ids") or [])]
 
-        if is_cpu_cls:
+        if is_cpu_cls and embedding_batch_id is not None:
+            batch = self.store.one("SELECT * FROM batches WHERE id = ? AND state = 'done'", int(embedding_batch_id))
+            if not batch or batch["task"] != "embedding":
+                raise TrainingError(400, f"embedding_batch_id {embedding_batch_id} is not a done embedding batch")
+            if json.loads(batch["arguments"]).get("with_centre_cells") != "false":
+                raise TrainingError(400, "CPU classifier-fit requires an embedding batch with with_centre_cells=false")
+            if not hyper.get("label_key"):
+                raise TrainingError(400, "classifier-fit requires hyperparams.label_key")
+            members = self.store.all(
+                "SELECT r.sample_id, s.cells FROM runs r JOIN samples s ON s.id = r.sample_id "
+                "WHERE r.batch_id = ? AND r.state = 'done' ORDER BY r.batch_order",
+                batch["id"],
+            )
+            cells = sum(m["cells"] for m in members)
+            if cells > self.settings.max_cpu_fit_cells:  # Measurement, Results (open question 32)
+                raise TrainingError(
+                    400,
+                    f"the batch has {cells} cells, and the CPU fit takes at most "
+                    f"{self.settings.max_cpu_fit_cells}; use the GPU classifier-fit",
+                )
+            sample_ids = [m["sample_id"] for m in members]
+            base_model = base_model or batch["model"]
+        elif is_cpu_cls:
             emb_run = self.store.one("SELECT * FROM runs WHERE id = ? AND state = 'done'", int(embedding_run_id))
             if not emb_run or emb_run["task"] != "embedding":
                 raise TrainingError(400, f"embedding_run_id {embedding_run_id} is not a completed embedding run")
@@ -328,10 +361,13 @@ class TrainingManager:
         if not job or job["state"] != "queued":
             return
         hyper = json.loads(job["hyperparams"])
-        if job["recipe"] == "classifier-fit" and hyper.get("embedding_run_id") is not None:
-            self.store.set_training_job(job_id, state="running", started_at=self._now())
+        if job["recipe"] == "classifier-fit" and (
+            hyper.get("embedding_run_id") is not None or hyper.get("embedding_batch_id") is not None
+        ):
             try:
-                await asyncio.to_thread(self.fit_classifier_cpu, job_id)
+                async with self.derive_gate.slot("bulk"):  # 1 CPU job at a time in the pod (open question 33)
+                    self.store.set_training_job(job_id, state="running", started_at=self._now())
+                    await asyncio.to_thread(self.fit_classifier_cpu, job_id)
             except Exception as error:
                 self.store.set_training_job(job_id, state="failed", error=str(error)[:500])
             return
@@ -558,65 +594,135 @@ class TrainingManager:
             "podTemplate": pod_template,
         }
 
+    def _labeled_slides(self, hyper: dict, label_key: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, list, list]:
+        """(x, y, group, skipped sample names, slides) of the valid labels of an embedding run or batch.
+
+        `group` is the index of the slide in `slides` ({sample_id, sample_name} of each done run, in batch order).
+        """
+        if hyper.get("embedding_batch_id") is not None:
+            runs = self.store.all(
+                "SELECT r.id, r.sample_id, s.name FROM runs r JOIN samples s ON s.id = r.sample_id "
+                "WHERE r.batch_id = ? AND r.state = 'done' ORDER BY r.batch_order",
+                int(hyper["embedding_batch_id"]),
+            )
+        else:
+            runs = self.store.all(
+                "SELECT r.id, r.sample_id, s.name FROM runs r JOIN samples s ON s.id = r.sample_id WHERE r.id = ?",
+                int(hyper["embedding_run_id"]),
+            )
+        xs, ys, groups, skipped = [], [], [], []
+        for group, run in enumerate(runs):
+            path = self.settings.data_dir / "samples" / run["sample_id"] / "sample.h5ad"
+            with h5py.File(path, "r") as file:
+                obs = anndata.io.read_elem(file["obs"])
+            if label_key not in obs.columns:
+                skipped.append(run["name"])
+                continue
+            emb = np.load(self.settings.data_dir / "runs" / str(run["id"]) / "output.npy", mmap_mode="r")
+            if emb.shape[0] != len(obs):
+                raise TrainingError(
+                    400,
+                    f"the embedding run {run['id']} has {emb.shape[0]} rows and the sample has {len(obs)} cells; "
+                    "use the GPU classifier-fit or a run that keeps each cell",
+                )
+            valid = valid_label_mask(obs[label_key])  # 1 definition of a valid label with train.py
+            xs.append(np.asarray(emb[valid], dtype=np.float32))  # only the labeled rows leave the memory map
+            ys.append(obs[label_key].astype(str).str.strip().to_numpy()[valid])
+            groups.append(np.full(int(valid.sum()), group))
+        if not xs:
+            raise TrainingError(400, f"no slide of the source has an obs column {label_key!r}")
+        slides = [{"sample_id": run["sample_id"], "sample_name": run["name"]} for run in runs]
+        return np.concatenate(xs), np.concatenate(ys), np.concatenate(groups), skipped, slides
+
+    @staticmethod
+    def _validate(make, x: np.ndarray, y: np.ndarray, groups: np.ndarray, slides: list[dict]) -> dict:
+        """Out-of-fold metrics by slide groups, or the cell-stratified 80/20 split as the fallback."""
+        from sklearn.metrics import accuracy_score, f1_score
+        from sklearn.model_selection import StratifiedGroupKFold, train_test_split
+
+        count = np.unique(groups).size
+        spread = [c for c in np.unique(y) if np.unique(groups[y == c]).size >= 2]
+        if count >= 3 and len(spread) >= 2:
+            pred = np.empty_like(y)
+            folds = StratifiedGroupKFold(n_splits=min(5, count), shuffle=True, random_state=0)
+            for train, test in folds.split(x, y, groups):
+                pred[test] = make().fit(x[train], y[train]).predict(x[test])
+            per_sample = [
+                {
+                    **slides[g],
+                    "cells": int((groups == g).sum()),
+                    "accuracy": float(accuracy_score(y[groups == g], pred[groups == g])),
+                    "macro_f1": float(f1_score(y[groups == g], pred[groups == g], average="macro", zero_division=0)),
+                }
+                for g in np.unique(groups)
+            ]
+            single = [str(c) for c in sorted(set(np.unique(y)) - set(spread))]  # out of the macro-F1, in the refit
+            return {
+                "val_split_mode": "slide_grouped",
+                "accuracy": float(accuracy_score(y, pred)),
+                "macro_f1": float(f1_score(y, pred, labels=spread, average="macro", zero_division=0)),
+                "per_sample_val": per_sample,
+                "single_slide_classes": single,
+                "y_val": y,
+                "pred_val": pred,
+            }
+        x_tr, x_va, y_tr, y_va = train_test_split(x, y, test_size=0.2, random_state=0, stratify=y)
+        pred = make().fit(x_tr, y_tr).predict(x_va)
+        return {
+            "val_split_mode": "cell_stratified",
+            "accuracy": float(accuracy_score(y_va, pred)),
+            "macro_f1": float(f1_score(y_va, pred, average="macro", zero_division=0)),
+            "y_val": y_va,
+            "pred_val": pred,
+        }
+
     def fit_classifier_cpu(self, job_id: int) -> dict:
-        """Fit a verified `.skops` classifier directly on CPU from an existing `with_centre_cells=False` embedding."""
+        """Fit a verified `.skops` classifier on CPU from `with_centre_cells=False` embeddings of 1 run or 1 batch.
+
+        The validation splits by slide groups when it can (open questions 18 and 24). The exported model is fit on
+        100 % of the valid labeled cells.
+        """
         import skops.io as sio
         from sklearn.linear_model import LogisticRegression, SGDClassifier
-        from sklearn.metrics import accuracy_score, confusion_matrix, f1_score
-        from sklearn.model_selection import train_test_split
+        from sklearn.metrics import confusion_matrix
         from sklearn.pipeline import make_pipeline
         from sklearn.preprocessing import StandardScaler
 
         job = self.store.get_training_job(job_id)
         assert job is not None
         hyper = json.loads(job["hyperparams"])
-        emb_run_id = int(hyper["embedding_run_id"])
         label_key = str(hyper["label_key"])
         algo = str(hyper.get("classifier_algo", "logreg"))
-
-        emb_run = self.store.one("SELECT * FROM runs WHERE id = ?", emb_run_id)
-        assert emb_run is not None
-        emb = np.load(self.settings.data_dir / "runs" / str(emb_run_id) / "output.npy")
-        adata = anndata.read_h5ad(self.settings.data_dir / "samples" / emb_run["sample_id"] / "sample.h5ad")
-        if label_key not in adata.obs.columns:
-            raise TrainingError(400, f"sample has no obs column {label_key!r}")
-        if emb.shape[0] != adata.n_obs:
-            raise TrainingError(
-                400,
-                f"the embedding run {emb_run_id} has {emb.shape[0]} rows and the sample has {adata.n_obs} cells; "
-                "the run left out a small sample, so use the GPU classifier-fit or a run that keeps each cell",
-            )
-        valid = valid_label_mask(adata.obs[label_key])  # 1 definition of a valid label with train.py
-        x = np.asarray(emb[valid], dtype=np.float32)
-        y = adata.obs[label_key].astype(str).str.strip().to_numpy()[valid]
+        x, y, groups, skipped, slides = self._labeled_slides(hyper, label_key)
         classes, counts = np.unique(y, return_counts=True)
         if classes.size < 2 or int(counts.min()) < 2:
             raise TrainingError(400, "classifier-fit needs at least 2 classes with >= 2 cells each")
 
-        x_tr, x_va, y_tr, y_va = train_test_split(x, y, test_size=0.2, random_state=0, stratify=y)
-        if algo == "sgd":
-            clf = SGDClassifier(random_state=0, loss="log_loss", early_stopping=True, class_weight="balanced")
-        else:
-            clf = make_pipeline(
+        def make():
+            if algo == "sgd":
+                return SGDClassifier(random_state=0, loss="log_loss", early_stopping=True, class_weight="balanced")
+            return make_pipeline(
                 StandardScaler(),
                 LogisticRegression(class_weight="balanced", max_iter=1000, random_state=0),
             )
-        clf.fit(x_tr, y_tr)
 
+        validation = self._validate(make, x, y, groups, slides)
+        clf = make().fit(x, y)  # the exported model: all valid labeled cells (open question 18)
         buf = io.BytesIO()
         sio.dump(clf, buf)
         raw = buf.getvalue()
         hidden_size, label_list, sha256 = validate_skops_bytes(raw)
-        preds = clf.predict(x_va)
+        y_val, pred_val = validation.pop("y_val"), validation.pop("pred_val")
         metrics = {
             "algo": algo,
             "mode": "cpu_embedding_reuse",
-            "embedding_run_id": emb_run_id,
+            "embedding_run_id": hyper.get("embedding_run_id"),
+            "embedding_batch_id": hyper.get("embedding_batch_id"),
             "hidden_size": hidden_size,
             "classes": label_list,
-            "accuracy": float(accuracy_score(y_va, preds)),
-            "macro_f1": float(f1_score(y_va, preds, average="macro", zero_division=0)),
-            "confusion_matrix": confusion_matrix(y_va, preds, labels=label_list).tolist(),
+            **validation,
+            "confusion_matrix": confusion_matrix(y_val, pred_val, labels=label_list).tolist(),
+            "skipped_samples": skipped,
             "classifier_sha256": sha256,
         }
         key = f"{job['s3_prefix']}/classifier/classifier.skops"

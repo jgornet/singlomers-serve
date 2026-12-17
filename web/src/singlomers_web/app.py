@@ -1325,7 +1325,9 @@ def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = 
         app.state.http = httpx.AsyncClient(transport=transport, follow_redirects=False)
         app.state.client = EndpointClient(settings, app.state.http)
         app.state.queue = RunQueue(settings, app.state.store, app.state.client)
-        app.state.training = TrainingManager(settings, app.state.store, app.state.client)
+        app.state.training = TrainingManager(
+            settings, app.state.store, app.state.client, derive_gate=app.state.queue.derive_gate
+        )
         await app.state.queue.recover()
         await app.state.training.recover_on_startup()
         refresh = asyncio.create_task(app.state.client.refresh_forever())
