@@ -51,6 +51,8 @@ spec:
     perReplica: 1
     wakeQueue: 8
     parkAfter: 5m
+    # A wake from 0 nodes waits for a new node: Switchyard holds the request this long.
+    wakeTimeout: 12m
   budget:
     gpus: 1
   priority: 0
