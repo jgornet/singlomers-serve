@@ -1,0 +1,362 @@
+package jobs
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/jgornet/singlomers-serve/server/internal/storage"
+	"github.com/jgornet/singlomers-serve/server/internal/store"
+)
+
+const MaxStockoutRequeues = 6
+
+type ControllerConfig struct {
+	LaneCaps       store.LaneCaps
+	PollInterval   time.Duration
+	SignBaseURL    string
+	SmokeCutoff    *time.Time
+	NowFunc        func() time.Time
+}
+
+type JobController struct {
+	cfg    ControllerConfig
+	store  *store.Store
+	obj    *storage.ObjectStore
+	disp   JobDispatcher
+	wakeCh chan struct{}
+}
+
+func NewController(cfg ControllerConfig, st *store.Store, obj *storage.ObjectStore, disp JobDispatcher) *JobController {
+	if cfg.LaneCaps.Interactive <= 0 {
+		cfg.LaneCaps.Interactive = 2
+	}
+	if cfg.LaneCaps.Run <= 0 {
+		cfg.LaneCaps.Run = 2
+	}
+	if cfg.LaneCaps.Bulk <= 0 {
+		cfg.LaneCaps.Bulk = 2
+	}
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = time.Second
+	}
+	if cfg.NowFunc == nil {
+		cfg.NowFunc = func() time.Time { return time.Now().UTC() }
+	}
+	return &JobController{
+		cfg:    cfg,
+		store:  st,
+		obj:    obj,
+		disp:   disp,
+		wakeCh: make(chan struct{}, 1),
+	}
+}
+
+func (c *JobController) Wake() {
+	select {
+	case c.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (c *JobController) Run(ctx context.Context) error {
+	go func() {
+		_ = c.disp.Watch(ctx, func(ev JobEvent) {
+			c.Wake()
+		})
+	}()
+	ticker := time.NewTicker(c.cfg.PollInterval)
+	defer ticker.Stop()
+	for {
+		_ = c.Reconcile(ctx)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.wakeCh:
+		case <-ticker.C:
+		}
+	}
+}
+
+func (c *JobController) Reconcile(ctx context.Context) error {
+	if err := c.reconcileActive(ctx); err != nil {
+		return err
+	}
+	return c.claimAndLaunch(ctx)
+}
+
+func (c *JobController) claimAndLaunch(ctx context.Context) error {
+	claimed, err := c.store.ClaimCPUJobs(ctx, c.cfg.LaneCaps, c.cfg.SmokeCutoff)
+	if err != nil {
+		return err
+	}
+	for _, cl := range claimed {
+		j := cl.Job
+		specKey := fmt.Sprintf("cpu-jobs/%s/a%d/spec.json", j.ID.String(), j.Attempt)
+		resultKey := fmt.Sprintf("cpu-jobs/%s/a%d/result.json", j.ID.String(), j.Attempt)
+
+		specMap := map[string]any{}
+		_ = json.Unmarshal(j.Spec, &specMap)
+		specMap["job_id"] = j.ID.String()
+		specMap["attempt"] = j.Attempt
+		specMap["kind"] = j.Kind
+		specMap["gcs_bucket"] = c.obj.GCSBucket()
+		specMap["wasabi_bucket"] = c.obj.WasabiBucket()
+		specMap["result_bucket"] = c.obj.GCSBucket()
+		specMap["result_key"] = resultKey
+		rawSpec, _ := json.Marshal(specMap)
+
+		if err := c.obj.PutBytes(ctx, c.obj.GCSBucket(), specKey, rawSpec, "application/json"); err != nil {
+			continue
+		}
+		signedSpec, err := c.obj.SignJobKey(ctx, j, c.obj.GCSBucket(), "GET", specKey, 0, "")
+		if err != nil {
+			continue
+		}
+		if _, err := c.disp.Launch(ctx, j, signedSpec.URL, c.cfg.SignBaseURL, cl.SignToken); err != nil {
+			_ = c.handleCrashOrOOM(ctx, j, "launch failed: "+err.Error())
+		}
+	}
+	return nil
+}
+
+func (c *JobController) listActiveJobs(ctx context.Context) ([]store.CPUJob, error) {
+	rows, err := c.store.Pool().Query(ctx, `
+		SELECT id, kind, lane, ref_type, ref_id, dedupe_key, state, cancel_requested,
+		       COALESCE(k8s_job_name, ''), COALESCE(sign_token_hash, ''), attempt, stockout_requeues,
+		       spec, result, http_code, COALESCE(error, ''), peak_rss_bytes,
+		       created_at, launched_at, container_started_at, finished_at
+		FROM cpu_jobs
+		WHERE state IN ('launching', 'running')
+		  AND ($1::timestamptz IS NULL OR created_at >= $1)`, c.cfg.SmokeCutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.CPUJob
+	for rows.Next() {
+		var j store.CPUJob
+		if err := rows.Scan(
+			&j.ID, &j.Kind, &j.Lane, &j.RefType, &j.RefID, &j.DedupeKey, &j.State, &j.CancelRequested,
+			&j.K8sJobName, &j.SignTokenHash, &j.Attempt, &j.StockoutRequeues,
+			&j.Spec, &j.Result, &j.HTTPCode, &j.Error, &j.PeakRSSBytes,
+			&j.CreatedAt, &j.LaunchedAt, &j.ContainerStartedAt, &j.FinishedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
+}
+
+func (c *JobController) reconcileActive(ctx context.Context) error {
+	now := c.cfg.NowFunc()
+	active, err := c.listActiveJobs(ctx)
+	if err != nil {
+		return err
+	}
+	for _, j := range active {
+		if j.CancelRequested {
+			_ = c.disp.Cancel(ctx, j.K8sJobName)
+			_, _ = c.store.Pool().Exec(ctx, `
+				UPDATE cpu_jobs SET state = 'cancelled', finished_at = now()
+				WHERE id = $1 AND state IN ('launching', 'running') AND attempt = $2`, j.ID, j.Attempt)
+			continue
+		}
+
+		// Container-start deadline enforcement (0 retries).
+		if j.ContainerStartedAt != nil && now.Sub(*j.ContainerStartedAt) > PolicyFor(j.Kind).Deadline {
+			_ = c.disp.Cancel(ctx, j.K8sJobName)
+			_ = c.failNoRetry(ctx, j, "job exceeded runtime deadline")
+			continue
+		}
+
+		launchedAt := j.CreatedAt
+		if j.LaunchedAt != nil {
+			launchedAt = *j.LaunchedAt
+		}
+		insp, err := c.disp.Inspect(ctx, j.K8sJobName, launchedAt, now)
+		if err != nil {
+			continue
+		}
+
+		if !insp.Exists {
+			// TTL-deleted Job recovery: check GCS for a<n>/result.json before treating as orphaned crash.
+			resKey := fmt.Sprintf("cpu-jobs/%s/a%d/result.json", j.ID.String(), j.Attempt)
+			res, found, err := c.obj.ReadJobResultIfExists(ctx, resKey)
+			if err == nil && found {
+				_ = c.applyResult(ctx, j, res)
+				continue
+			}
+			_ = c.handleCrashOrOOM(ctx, j, "kubernetes job disappeared without result.json")
+			continue
+		}
+
+		if insp.Succeeded {
+			_ = c.handleCompletion(ctx, j)
+			continue
+		}
+		if insp.Failed {
+			_ = c.handleCrashOrOOM(ctx, j, insp.FailReason)
+			continue
+		}
+		if insp.ContainerStarted != nil && j.State == "launching" {
+			_, _ = c.store.Pool().Exec(ctx, `
+				UPDATE cpu_jobs SET state = 'running', container_started_at = $3
+				WHERE id = $1 AND state = 'launching' AND attempt = $2`, j.ID, j.Attempt, *insp.ContainerStarted)
+			continue
+		}
+		if j.State == "launching" && insp.ContainerStarted == nil {
+			switch insp.PendingAction {
+			case PendingFailPermanent:
+				_ = c.disp.Cancel(ctx, j.K8sJobName)
+				_ = c.failNoRetry(ctx, j, insp.PendingReason)
+			case PendingStockoutRequeue:
+				_ = c.disp.Cancel(ctx, j.K8sJobName)
+				if j.StockoutRequeues >= MaxStockoutRequeues {
+					_ = c.failNoRetry(ctx, j, "cluster capacity exhausted after max stockout requeues")
+				} else {
+					// Return to queued WITHOUT incrementing attempt (decrementing the claimed attempt back).
+					_, _ = c.store.Pool().Exec(ctx, `
+						UPDATE cpu_jobs
+						SET state = 'queued', attempt = GREATEST(attempt - 1, 0),
+						    stockout_requeues = stockout_requeues + 1, k8s_job_name = NULL, launched_at = NULL
+						WHERE id = $1 AND state = 'launching' AND attempt = $2`, j.ID, j.Attempt)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (c *JobController) handleCompletion(ctx context.Context, j store.CPUJob) error {
+	resKey := fmt.Sprintf("cpu-jobs/%s/a%d/result.json", j.ID.String(), j.Attempt)
+	res, found, err := c.obj.ReadJobResultIfExists(ctx, resKey)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return c.handleCrashOrOOM(ctx, j, "worker exited 0 without writing result.json")
+	}
+	return c.applyResult(ctx, j, res)
+}
+
+func (c *JobController) applyResult(ctx context.Context, j store.CPUJob, res store.JobResultFile) error {
+	if res.Status == "ok" {
+		for _, p := range res.Promotions {
+			if err := c.obj.PromoteObject(ctx, p.Bucket, p.StagingKey, p.TargetKey, p.Bytes); err != nil {
+				return err
+			}
+		}
+	}
+	_, err := c.store.ApplyJobResultCAS(ctx, j.ID, j.Attempt, res, c.domainUpdater(ctx, j, res))
+	return err
+}
+
+func (c *JobController) handleCrashOrOOM(ctx context.Context, j store.CPUJob, reason string) error {
+	pol := PolicyFor(j.Kind)
+	if j.Attempt < pol.MaxCrashAttempt {
+		_, err := c.store.Pool().Exec(ctx, `
+			UPDATE cpu_jobs
+			SET state = 'queued', k8s_job_name = NULL, launched_at = NULL, container_started_at = NULL, error = $3
+			WHERE id = $1 AND state IN ('launching', 'running') AND attempt = $2 AND cancel_requested = FALSE`,
+			j.ID, j.Attempt, reason)
+		return err
+	}
+	return c.failNoRetry(ctx, j, reason)
+}
+
+func (c *JobController) failNoRetry(ctx context.Context, j store.CPUJob, reason string) error {
+	res := store.JobResultFile{
+		JobID: j.ID.String(), Attempt: j.Attempt, Status: "error", HTTPCode: 500, Retryable: false, Error: reason,
+	}
+	// Do not pass 500 into http_code CHECK constraint (only 200,400,413,422,507); leave http_code 0 (NULL).
+	res.HTTPCode = 0
+	_, err := c.store.ApplyJobResultCAS(ctx, j.ID, j.Attempt, res, c.domainUpdater(ctx, j, res))
+	return err
+}
+
+func (c *JobController) domainUpdater(ctx context.Context, j store.CPUJob, res store.JobResultFile) func(tx pgx.Tx) error {
+	pol := PolicyFor(j.Kind)
+	return func(tx pgx.Tx) error {
+		if res.Status != "ok" {
+			if !pol.OwnsDomainState {
+				// recluster, annotated, etc. never corrupt a 'done' run/batch!
+				return nil
+			}
+			switch j.Kind {
+			case "derive_run":
+				id, _ := strconv.ParseInt(j.RefID, 10, 64)
+				_, err := tx.Exec(ctx, `UPDATE runs SET state = 'failed', derive_attempts = $2, error = $3, finished_at = now() WHERE id = $1`, id, j.Attempt, res.Error)
+				return err
+			case "derive_batch":
+				id, _ := strconv.ParseInt(j.RefID, 10, 64)
+				_, err := tx.Exec(ctx, `UPDATE batches SET state = 'failed', derive_attempts = $2, error = $3, finished_at = now() WHERE id = $1`, id, j.Attempt, res.Error)
+				return err
+			case "cpu_fit", "build_request":
+				id, _ := strconv.ParseInt(j.RefID, 10, 64)
+				_, err := tx.Exec(ctx, `UPDATE training_jobs SET state = 'failed', error = $2, finished_at = now() WHERE id = $1`, id, res.Error)
+				return err
+			}
+			return nil
+		}
+
+		var payload map[string]any
+		_ = json.Unmarshal(res.Result, &payload)
+		gen, _ := payload["artifact_generation"].(string)
+		var storageBytes int64
+		if sb, ok := payload["storage_bytes"].(float64); ok {
+			storageBytes = int64(sb)
+		}
+
+		switch j.Kind {
+		case "derive_run":
+			id, _ := strconv.ParseInt(j.RefID, 10, 64)
+			_, err := tx.Exec(ctx, `
+				UPDATE runs SET state = 'done', artifact_generation = $2, storage_bytes = $3, finished_at = now()
+				WHERE id = $1`, id, gen, storageBytes)
+			return err
+		case "recluster":
+			id, _ := strconv.ParseInt(j.RefID, 10, 64)
+			_, err := tx.Exec(ctx, `
+				UPDATE runs SET artifact_generation = $2, storage_bytes = storage_bytes + $3
+				WHERE id = $1 AND state = 'done'`, id, gen, storageBytes)
+			return err
+		case "derive_batch":
+			id, _ := strconv.ParseInt(j.RefID, 10, 64)
+			_, err := tx.Exec(ctx, `
+				UPDATE batches SET state = 'done', artifact_generation = $2, storage_bytes = $3, finished_at = now()
+				WHERE id = $1`, id, gen, storageBytes)
+			return err
+		case "batch_recluster":
+			id, _ := strconv.ParseInt(j.RefID, 10, 64)
+			_, err := tx.Exec(ctx, `
+				UPDATE batches SET artifact_generation = $2, storage_bytes = storage_bytes + $3
+				WHERE id = $1 AND state = 'done'`, id, gen, storageBytes)
+			return err
+		case "annotated", "batch_annotated":
+			if j.DedupeKey != nil && *j.DedupeKey != "" {
+				objKey, _ := payload["download_object_key"].(string)
+				_, err := tx.Exec(ctx, `
+					INSERT INTO annotated_exports (dedupe_key, ref_type, ref_id, artifact_generation, object_key, storage_bytes)
+					VALUES ($1, $2, $3, $4, $5, $6)
+					ON CONFLICT (dedupe_key) DO UPDATE SET object_key = EXCLUDED.object_key, artifact_generation = EXCLUDED.artifact_generation`,
+					*j.DedupeKey, j.RefType, j.RefID, gen, objKey, storageBytes)
+				return err
+			}
+		case "build_request":
+			id, _ := strconv.ParseInt(j.RefID, 10, 64)
+			_, err := tx.Exec(ctx, `UPDATE training_jobs SET inputs_prepared_at = now() WHERE id = $1`, id)
+			return err
+		case "cpu_fit":
+			id, _ := strconv.ParseInt(j.RefID, 10, 64)
+			_, err := tx.Exec(ctx, `UPDATE training_jobs SET state = 'done', finished_at = now() WHERE id = $1`, id)
+			return err
+		}
+		return nil
+	}
+}

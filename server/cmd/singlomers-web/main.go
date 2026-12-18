@@ -16,8 +16,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 
 	"github.com/jgornet/singlomers-serve/server/internal/httpapi"
+	"github.com/jgornet/singlomers-serve/server/internal/jobs"
 	"github.com/jgornet/singlomers-serve/server/internal/leader"
 	"github.com/jgornet/singlomers-serve/server/internal/queue"
 	"github.com/jgornet/singlomers-serve/server/internal/storage"
@@ -60,6 +63,11 @@ func runServe(args []string, getenv func(string) string, stderr io.Writer) error
 	maxDataBytes := fs.Int64("max-data-bytes", 50<<30, "storage quota in bytes")
 	authRequired := fs.Bool("auth-required", getenv("AUTH_REQUIRED") == "true", "require authentication on /api/*")
 	smokeAdminOnly := fs.Bool("smoke-admin-only", false, "reject non-admin writes and hold migrated background queues")
+	jobDispatcherMode := fs.String("job-dispatcher", envDefault(getenv, "JOB_DISPATCHER", "exec"), "kubernetes or exec")
+	workerBin := fs.String("worker-bin", envDefault(getenv, "WORKER_BIN", "singlomers-worker"), "local worker binary for exec mode")
+	workerImage := fs.String("worker-image", getenv("WORKER_IMAGE"), "worker container image for kubernetes mode")
+	jobNamespace := fs.String("job-namespace", envDefault(getenv, "POD_NAMESPACE", "singlomers-web"), "Kubernetes namespace for Jobs")
+	signBaseURL := fs.String("sign-base-url", envDefault(getenv, "SIGN_BASE_URL", "http://127.0.0.1:8081"), "internal signer base URL")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -133,7 +141,31 @@ func runServe(args []string, getenv func(string) string, stderr io.Writer) error
 	}
 	runQueue := queue.New(queue.Config{SmokeCutoff: smokeCutoff}, st, obj, up)
 	trainMgr := training.New(training.Config{SmokeCutoff: smokeCutoff}, st, up)
-	srv.SetWakeHook(runQueue.Wake)
+
+	var disp jobs.JobDispatcher
+	if *jobDispatcherMode == "kubernetes" {
+		rcfg, err := rest.InClusterConfig()
+		if err != nil {
+			return fmt.Errorf("in-cluster kube config: %w", err)
+		}
+		kc, err := kubernetes.NewForConfig(rcfg)
+		if err != nil {
+			return fmt.Errorf("kube client: %w", err)
+		}
+		disp = jobs.NewKubeJobDispatcher(kc, jobs.KubeConfig{
+			Namespace: *jobNamespace, WorkerImage: *workerImage, WorkerSA: "singlomers-worker",
+		})
+	} else {
+		disp = jobs.NewExecDispatcher(*workerBin)
+	}
+	jobCtrl := jobs.NewController(jobs.ControllerConfig{
+		SignBaseURL: *signBaseURL,
+		SmokeCutoff: smokeCutoff,
+	}, st, obj, disp)
+	srv.SetWakeHook(func() {
+		runQueue.Wake()
+		jobCtrl.Wake()
+	})
 
 	elector := leader.NewElector(pool)
 	leaderDone := make(chan struct{})
@@ -142,9 +174,23 @@ func runServe(args []string, getenv func(string) string, stderr io.Writer) error
 		_ = elector.RunAsLeader(ctx, func(leaderCtx context.Context) {
 			log.Info("acquired background leader lease")
 			var wg sync.WaitGroup
-			wg.Add(2)
+			wg.Add(4)
 			go func() { defer wg.Done(); runQueue.Run(leaderCtx) }()
 			go func() { defer wg.Done(); trainMgr.Run(leaderCtx) }()
+			go func() { defer wg.Done(); _ = jobCtrl.Run(leaderCtx) }()
+			go func() {
+				defer wg.Done()
+				gcTick := time.NewTicker(24 * time.Hour)
+				defer gcTick.Stop()
+				for {
+					select {
+					case <-leaderCtx.Done():
+						return
+					case now := <-gcTick.C:
+						_, _ = jobCtrl.RunGenerationGC(leaderCtx, now.UTC())
+					}
+				}
+			}()
 			wg.Wait()
 		})
 	}()
