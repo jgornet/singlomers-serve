@@ -26,6 +26,7 @@ dependencies = [
 
 [project.scripts]
 singlomers-web = "singlomers_web.cli:main"
+singlomers-worker = "singlomers_web.worker_cli:main"
 
 [dependency-groups]
 dev = [

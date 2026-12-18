@@ -209,10 +209,11 @@ def _step_layer_keys(output: anndata.AnnData) -> list[str]:
 
 @dataclasses.dataclass
 class DeriveInputs:
-    ids: list[str]  # the gene IDs of the run, as the body had them in var.index
+    ids: list[str]  # the gene IDs of the run, as selected by gene_key
     positions: np.ndarray  # (cells, 2 or 3) float32, as request_body() writes obsm["spatial"]
     csc: Path  # the X.csc directory of the gene columns
     measured: scipy.sparse.csr_matrix | None  # X, for a simulation only
+    index_ids: list[str] | None = None  # original sample.var.index for superset request.h5ad outputs
 
 
 def derive_inputs(settings: Settings, run: dict, sample: dict) -> DeriveInputs:
@@ -229,6 +230,7 @@ def derive_inputs(settings: Settings, run: dict, sample: dict) -> DeriveInputs:
     need_x = legacy or run["task"] == "simulation"
     with h5py.File(source, "r") as file:
         var = anndata.io.read_elem(file["var"])
+        index_ids = [str(v) for v in var.index]
         ids = [str(v) for v in (var.index if gene_key == "index" else var[gene_key])]
         positions = np.asarray(file["obsm"][coords][:, :3], dtype=np.float32)
         x = scipy.sparse.csr_matrix(anndata.io.read_elem(file["X"]), dtype=np.float32) if need_x else None
@@ -245,7 +247,7 @@ def derive_inputs(settings: Settings, run: dict, sample: dict) -> DeriveInputs:
                 temporary.rename(csc)
             except OSError:  # another derive renamed its copy first
                 shutil.rmtree(temporary, ignore_errors=True)
-    return DeriveInputs(ids, positions, csc, x if run["task"] == "simulation" else None)
+    return DeriveInputs(ids, positions, csc, x if run["task"] == "simulation" else None, index_ids=index_ids)
 
 
 def run_x_csc(folder: Path, run: dict) -> Path:
@@ -272,7 +274,9 @@ def derive_simulation(
     output = anndata.read_h5ad(folder / "output.h5ad", backed="r")
     try:
         cells, genes = measured.shape
-        if output.n_obs != cells or [str(value) for value in output.var_names] != ids:
+        out_names = [str(value) for value in output.var_names]
+        valid_names = out_names == ids or (inputs.index_ids is not None and out_names == inputs.index_ids)
+        if output.n_obs != cells or not valid_names:
             raise RunFailed(
                 None,
                 f"the output has {output.n_obs} cells and {output.n_vars} genes, "
