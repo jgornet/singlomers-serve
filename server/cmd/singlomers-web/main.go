@@ -11,14 +11,18 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/jgornet/singlomers-serve/server/internal/httpapi"
+	"github.com/jgornet/singlomers-serve/server/internal/leader"
+	"github.com/jgornet/singlomers-serve/server/internal/queue"
 	"github.com/jgornet/singlomers-serve/server/internal/storage"
 	"github.com/jgornet/singlomers-serve/server/internal/store"
+	"github.com/jgornet/singlomers-serve/server/internal/training"
 	"github.com/jgornet/singlomers-serve/server/internal/upstream"
 )
 
@@ -122,6 +126,29 @@ func runServe(args []string, getenv func(string) string, stderr io.Writer) error
 		SmokeAdminOnly: *smokeAdminOnly,
 	}, st, obj, up)
 
+	var smokeCutoff *time.Time
+	if *smokeAdminOnly {
+		now := time.Now().UTC()
+		smokeCutoff = &now
+	}
+	runQueue := queue.New(queue.Config{SmokeCutoff: smokeCutoff}, st, obj, up)
+	trainMgr := training.New(training.Config{SmokeCutoff: smokeCutoff}, st, up)
+	srv.SetWakeHook(runQueue.Wake)
+
+	elector := leader.NewElector(pool)
+	leaderDone := make(chan struct{})
+	go func() {
+		defer close(leaderDone)
+		_ = elector.RunAsLeader(ctx, func(leaderCtx context.Context) {
+			log.Info("acquired background leader lease")
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() { defer wg.Done(); runQueue.Run(leaderCtx) }()
+			go func() { defer wg.Done(); trainMgr.Run(leaderCtx) }()
+			wg.Wait()
+		})
+	}()
+
 	pubLn, err := net.Listen("tcp", *addr)
 	if err != nil {
 		return err
@@ -151,10 +178,13 @@ func runServe(args []string, getenv func(string) string, stderr io.Writer) error
 
 	select {
 	case err := <-errCh:
+		stop()
+		<-leaderDone
 		return err
 	case <-ctx.Done():
 	}
 
+	<-leaderDone // waits for planned-handover GPU CAS requeues and advisory lock release
 	drainCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	_ = intHTTP.Shutdown(drainCtx)
