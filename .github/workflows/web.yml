@@ -41,3 +41,18 @@ jobs:
       - run: helm template singlomers-web deploy/helm/singlomers-web -f deploy/gke/singlomers-web-staging.yaml -n singlomers-web-staging | scripts/check-chart.sh
       - run: scripts/check-chart-runtime.sh
       - run: scripts/check-chart-limits.sh
+  e2e:
+    runs-on: singlomers-linux
+    needs: [server, worker, ui]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v5
+        with: {go-version-file: server/go.mod, cache-dependency-path: server/go.sum}
+      - uses: astral-sh/setup-uv@v6
+      - uses: webfactory/ssh-agent@v0.9.0
+        with: {ssh-private-key: '${{ secrets.SINGLOMERS_DEPLOY_KEY }}'}
+      - uses: actions/setup-node@v5
+        with: {node-version: 22, cache: npm, cache-dependency-path: web/ui/package-lock.json}
+      - run: cd web && uv sync --frozen
+      - run: cd web/ui && npm ci && npm run build
+      - run: cd web/e2e && npm ci && npx playwright install chromium && npx playwright test tests/runtime.spec.ts

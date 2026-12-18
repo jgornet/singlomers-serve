@@ -66,16 +66,19 @@ describe('Runs with batch rows (T18) and Users (T20)', () => {
     const states = ['done', 'done', 'deriving', 'running', 'queued', 'failed'] as const
     const b = batch(4, { total_runs: 6, runs: states.map((state, i) => run(40 + i, { state, batch_id: 4, runs_ahead: i })) })
     expect(batchSegments(b)).toEqual({ done: 2, active: 2, waiting: 0, failed: 1, cancelled: 0, queued: 1 })
-    expect(runActions(b.runs[4])).toEqual({ cancel: true, open: false, runAgain: false, delete: false })
-    expect(runActions(b.runs[0])).toEqual({ cancel: false, open: true, runAgain: false, delete: false })
-    expect(runActions(run(9, { state: 'failed' }))).toMatchObject({ runAgain: true, delete: true })
+    expect(runActions(b.runs[4])).toEqual({ cancel: true, open: false, retry: false, runAgain: false, delete: false })
+    expect(runActions(b.runs[2])).toEqual({ cancel: true, open: false, retry: false, runAgain: false, delete: false })
+    expect(runActions(b.runs[0])).toEqual({ cancel: false, open: true, retry: false, runAgain: false, delete: false })
+    expect(runActions(run(9, { state: 'failed' }))).toMatchObject({ retry: false, runAgain: true, delete: true })
+    expect(runActions(run(10, { state: 'cancelled', output_bytes: 1024 }))).toMatchObject({ retry: true, runAgain: true, delete: true })
   })
 
-  it('hides Cancel in deriving and offers the right Retry', () => {
-    expect(batchActions(batch(1, { state: 'deriving' })).cancel).toBe(false)
+  it('allows Cancel in deriving and offers the right Retry', () => {
+    expect(batchActions(batch(1, { state: 'deriving' })).cancel).toBe(true)
     expect(batchActions(batch(1, { state: 'running' })).cancel).toBe(true)
     expect(batchActions(batch(1, { state: 'done', done_runs: 5, failed_runs: 1 })).retry).toBe('Retry failed (1)')
     expect(batchActions(batch(1, { state: 'failed', done_runs: 6 })).retry).toBe('Retry derive')
+    expect(batchActions(batch(1, { state: 'cancelled', done_runs: 6 })).retry).toBe('Retry derive')
     expect(batchActions(batch(1, { state: 'done', done_runs: 6 }))).toMatchObject({ open: true, runAgain: true, retry: null, delete: true })
   })
 

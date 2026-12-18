@@ -23,10 +23,10 @@ import (
 )
 
 var (
-	ErrKeyOutOfScope = errors.New("object key outside job scope")
-	ErrInvalidSignOp = errors.New("unsupported signing operation")
-	ErrInvalidTarget = errors.New("promotion target key outside canonical allowlist")
-	ErrUnknownBucket = errors.New("unknown storage bucket")
+	ErrKeyOutOfScope  = errors.New("object key outside job scope")
+	ErrInvalidSignOp  = errors.New("unsupported signing operation")
+	ErrInvalidTarget  = errors.New("promotion target key outside canonical allowlist")
+	ErrUnknownBucket  = errors.New("unknown storage bucket")
 	ErrObjectNotFound = errors.New("object not found")
 )
 

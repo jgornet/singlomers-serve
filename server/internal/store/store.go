@@ -280,8 +280,8 @@ type AllowedRead struct {
 }
 
 type JobSpecEnvelope struct {
-	AllowedReads       []AllowedRead `json:"allowed_reads,omitempty"`
-	PinnedGenerations  []string      `json:"pinned_generations,omitempty"`
+	AllowedReads      []AllowedRead `json:"allowed_reads,omitempty"`
+	PinnedGenerations []string      `json:"pinned_generations,omitempty"`
 }
 
 func (j CPUJob) AllowsReadKey(bucket, key string) bool {

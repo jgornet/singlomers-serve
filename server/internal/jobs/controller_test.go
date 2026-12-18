@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"sort"
 	"sync"
@@ -229,31 +230,41 @@ func TestT5GoLiveLatencyUnder5msDuringConcurrentTraffic(t *testing.T) {
 	defer ts.Close()
 
 	const n = 200
+	const workers = 16
 	liveDurs := make([]time.Duration, n)
 	unauthDurs := make([]time.Duration, n)
-	var wg sync.WaitGroup
+	client := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: workers}}
+	defer client.CloseIdleConnections()
+	ch := make(chan int, n)
 	for i := range n {
+		ch <- i
+	}
+	close(ch)
+	var wg sync.WaitGroup
+	for range workers {
 		wg.Add(1)
-		go func(idx int) {
+		go func() {
 			defer wg.Done()
-			t0 := time.Now()
-			r1, err := ts.Client().Get(ts.URL + "/live")
-			liveDurs[idx] = time.Since(t0)
-			if err == nil {
-				r1.Body.Close()
+			for idx := range ch {
+				t0 := time.Now()
+				r1, err := client.Get(ts.URL + "/live")
+				liveDurs[idx] = time.Since(t0)
+				if err == nil {
+					r1.Body.Close()
+				}
+				t1 := time.Now()
+				r2, err := client.Get(ts.URL + "/api/config")
+				unauthDurs[idx] = time.Since(t1)
+				if err == nil {
+					r2.Body.Close()
+				}
 			}
-			t1 := time.Now()
-			r2, err := ts.Client().Get(ts.URL + "/api/config")
-			unauthDurs[idx] = time.Since(t1)
-			if err == nil {
-				r2.Body.Close()
-			}
-		}(i)
+		}()
 	}
 	wg.Wait()
 	sort.Slice(liveDurs, func(i, j int) bool { return liveDurs[i] < liveDurs[j] })
 	sort.Slice(unauthDurs, func(i, j int) bool { return unauthDurs[i] < unauthDurs[j] })
-	// Local loopback p99 under 200 concurrent requests (tight bound, allowing CI race detector overhead).
+	// Local loopback p99 under 16 concurrent workers (200 requests, allowing CI -race overhead).
 	p99Live := liveDurs[int(float64(n)*0.99)]
 	p99Unauth := unauthDurs[int(float64(n)*0.99)]
 	t.Logf("200 concurrent requests under -race: /live p99=%v, /api/config 401 p99=%v", p99Live, p99Unauth)

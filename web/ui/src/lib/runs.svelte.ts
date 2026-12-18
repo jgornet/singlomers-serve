@@ -97,6 +97,12 @@ export async function cancelRun(runId: number): Promise<void> {
   void refresh()
 }
 
+export async function retryRun(runId: number): Promise<void> {
+  const updated = await send<Run>('POST', `/runs/${runId}/retry`)
+  runState.runs = runState.runs.map((r) => (r.id === runId ? { ...r, ...updated } : r))
+  void refresh()
+}
+
 export async function deleteRun(runId: number): Promise<void> {
   await send('DELETE', `/runs/${runId}`)
   runState.runs = runState.runs.filter((r) => r.id !== runId)
@@ -160,20 +166,20 @@ export function batchSegments(batch: Batch): Record<Segment, number> {
   return out
 }
 
-// The actions of a batch row. Cancel is not there in deriving (open question 31). Retry derive is the retry of a
-// failed batch whose member runs are all done (open question 27).
+// The actions of a batch row. Cancel is allowed during deriving (open question 27). Retry derive is the retry of a
+// failed or cancelled batch whose member runs are done.
 export function batchActions(batch: Batch) {
   const ended = END_STATES.includes(batch.state)
   const failed = batch.failed_runs + batch.cancelled_runs
   let retry: string | null = null
   if (ended && failed > 0) retry = `Retry failed (${failed})`
-  else if (batch.state === 'failed' && batch.done_runs >= 1) retry = 'Retry derive'
+  else if ((batch.state === 'failed' || batch.state === 'cancelled') && batch.done_runs >= 1) retry = 'Retry derive'
   return {
     open: batch.state === 'done',
     exports: batch.state === 'done',
     runAgain: ended,
     retry,
-    cancel: batch.state === 'queued' || batch.state === 'running',
+    cancel: batch.state === 'queued' || batch.state === 'running' || batch.state === 'deriving',
     delete: ended,
   }
 }
@@ -182,8 +188,9 @@ export function batchActions(batch: Batch) {
 export function runActions(run: Run) {
   const member = run.batch_id != null
   return {
-    cancel: run.state === 'queued' || run.state === 'running' || run.state === 'waiting',
+    cancel: run.state === 'queued' || run.state === 'running' || run.state === 'waiting' || run.state === 'deriving',
     open: run.state === 'done',
+    retry: !member && (run.state === 'failed' || run.state === 'cancelled') && run.output_bytes != null,
     runAgain: !member && (run.state === 'failed' || run.state === 'cancelled'),
     delete: !member && END_STATES.includes(run.state),
   }

@@ -20,11 +20,11 @@ type execEntry struct {
 
 // ExecDispatcher runs local singlomers-worker subprocesses for development, CI, and Playwright E2E.
 type ExecDispatcher struct {
-	workerBin  string
-	extraArgs  []string
-	mu         sync.Mutex
-	procs      map[string]*execEntry
-	onEvent    func(JobEvent)
+	workerBin string
+	extraArgs []string
+	mu        sync.Mutex
+	procs     map[string]*execEntry
+	onEvent   func(JobEvent)
 }
 
 func NewExecDispatcher(workerBin string, extraArgs ...string) *ExecDispatcher {

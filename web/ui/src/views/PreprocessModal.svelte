@@ -1,7 +1,7 @@
 <script lang="ts">
   import { FlaskConical, X } from 'lucide-svelte'
   import { untrack } from 'svelte'
-  import { send, sequential } from '../lib/api'
+  import { sendOrPoll, sequential } from '../lib/api'
   import { batchPreprocessBody, type PreprocessBody } from '../lib/checks'
   import type { ModelInfo, PreprocessingReport, Sample } from '../lib/types'
   import { CP10K_SCALES } from '../lib/types'
@@ -133,7 +133,7 @@
     error = ''
     busy = true
     try {
-      const res = await send<{ report?: PreprocessingReport } & Sample>(
+      const res = await sendOrPoll<{ report?: PreprocessingReport } & Sample>(
         'POST',
         `/samples/${first.id}/preprocess`,
         body(dryRun),
@@ -150,7 +150,7 @@
   async function runRow(row: BatchRow, dryRun: boolean): Promise<void> {
     row.state = 'working'
     row.error = ''
-    const res = await send<{ report?: PreprocessingReport } & Sample>(
+    const res = await sendOrPoll<{ report?: PreprocessingReport } & Sample>(
       'POST',
       `/samples/${row.sample.id}/preprocess`,
       batchPreprocessBody(body(dryRun), row.sample, row.name, sourceMode),

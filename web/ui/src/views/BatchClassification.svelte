@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Download } from 'lucide-svelte'
-  import { column, fetchBatchCompare, getJson } from '../lib/api'
+  import { column, downloadAnnotated, fetchBatchCompare, getJson } from '../lib/api'
   import { categoryPalette, SEQUENTIAL } from '../lib/colors'
   import { sortBy } from '../lib/cohort'
   import {
@@ -34,6 +34,7 @@
 
   let view = $state<BatchClassificationView | null>(null)
   let error = $state('')
+  let downloading = $state(false)
   let colourMode = $state<ClassificationColorMode>('pred_class')
   let probIndex = $state(0)
   let sortKey = $state('cells') // 'cells', 'mean_confidence' or 'share:<k>'
@@ -157,6 +158,18 @@
     await controller.draw(posTissue, colour)
   }
 
+  async function handleDownloadArchive() {
+    error = ''
+    downloading = true
+    try {
+      await downloadAnnotated(`/api/batches/${batch.id}/archive.tar?kind=annotated`)
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : String(cause)
+    } finally {
+      downloading = false
+    }
+  }
+
   $effect(() => {
     void posTissue
     void predCodes
@@ -183,10 +196,10 @@
         <Download class="h-4 w-4" />
         Table CSV
       </a>
-      <a class="btn" href={`/api/batches/${batch.id}/archive.tar?kind=annotated`} download>
+      <button type="button" class="btn" disabled={downloading} onclick={handleDownloadArchive}>
         <Download class="h-4 w-4" />
-        Archive
-      </a>
+        {downloading ? 'Preparing archive…' : 'Archive'}
+      </button>
     </div>
   </div>
 

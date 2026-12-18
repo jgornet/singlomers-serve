@@ -16,11 +16,11 @@ import (
 const MaxStockoutRequeues = 6
 
 type ControllerConfig struct {
-	LaneCaps       store.LaneCaps
-	PollInterval   time.Duration
-	SignBaseURL    string
-	SmokeCutoff    *time.Time
-	NowFunc        func() time.Time
+	LaneCaps     store.LaneCaps
+	PollInterval time.Duration
+	SignBaseURL  string
+	SmokeCutoff  *time.Time
+	NowFunc      func() time.Time
 }
 
 type JobController struct {

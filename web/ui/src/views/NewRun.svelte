@@ -60,6 +60,7 @@
   let task = $state<RunTask>('embedding')
   let classifierId = $state('')
   let uploadingClf = $state(false)
+  let clfUploadPhase = $state('')
   let clfUploadError = $state('')
   let coordinatesKey = $state('spatial')
   let geneKey = $state('index')
@@ -471,16 +472,20 @@
     const file = input.files?.[0]
     if (!file) return
     uploadingClf = true
+    clfUploadPhase = ''
     clfUploadError = ''
     try {
       const baseName = file.name.replace(/\.skops$/i, '') || 'uploaded-classifier'
-      const created = await uploadClassifierSkops(file, baseName, model || undefined)
+      const created = await uploadClassifierSkops(file, baseName, model || undefined, (state) => {
+        clfUploadPhase = state
+      })
       classifiers = [created, ...classifiers.filter((c) => c.id !== created.id)]
       classifierId = created.id
     } catch (cause) {
       clfUploadError = cause instanceof Error ? cause.message : String(cause)
     } finally {
       uploadingClf = false
+      clfUploadPhase = ''
       input.value = ''
     }
   }
@@ -820,7 +825,7 @@
               </select>
               <label class="btn cursor-pointer text-xs">
                 <Upload class="h-3.5 w-3.5" />
-                {uploadingClf ? 'Uploading…' : 'Upload .skops'}
+                {uploadingClf ? (clfUploadPhase ? `Validating (${clfUploadPhase})…` : 'Uploading…') : 'Upload .skops'}
                 <input type="file" accept=".skops" class="hidden" onchange={onClassifierFile} disabled={uploadingClf} />
               </label>
             </div>

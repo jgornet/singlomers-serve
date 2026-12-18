@@ -11,8 +11,8 @@ import (
 )
 
 var (
-	ErrUnknownGene   = errors.New("unknown gene index")
-	ErrInvalidNpy    = errors.New("invalid npy header")
+	ErrUnknownGene = errors.New("unknown gene index")
+	ErrInvalidNpy  = errors.New("invalid npy header")
 )
 
 type NpyHeader struct {

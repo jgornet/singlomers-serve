@@ -1368,6 +1368,10 @@ def create_app(settings: Settings, transport: httpx.AsyncBaseTransport | None = 
     app.include_router(api_router, prefix="/api")
     app.include_router(api_users_router, prefix="/api", dependencies=[Depends(require_user)])
     static = Path(__file__).parent / "static"
+    if not static.is_dir():
+        alt = Path(__file__).resolve().parents[3] / "server" / "internal" / "ui" / "assets"
+        if alt.is_dir():
+            static = alt
     if static.is_dir():  # the bundle of web/ui, from npm run build
         app.mount("/", StaticFiles(directory=static, html=True), name="ui")
     return app
