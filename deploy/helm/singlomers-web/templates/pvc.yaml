@@ -5,6 +5,7 @@ metadata:
   labels: {{- include "sw.labels" . | nindent 4 }}
   annotations:
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
+    helm.sh/resource-policy: keep
 spec:
   accessModes:
     - ReadWriteOnce

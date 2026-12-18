@@ -53,6 +53,7 @@ jobs:
       - run: helm template singlomers-web deploy/helm/singlomers-web -f deploy/cluster/singlomers-web.yaml | scripts/check-chart.sh
       - run: scripts/ci-deploy-test.sh
       - run: scripts/check-chart-limits.sh
+      - run: scripts/check-chart-runtime.sh
       - run: scripts/check-chart-mcp.sh
   image:
     runs-on: singlomers-linux

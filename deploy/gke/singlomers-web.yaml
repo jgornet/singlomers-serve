@@ -7,7 +7,7 @@ spokeTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
 
 s3:
   bucket: singlomers-gke
-  prefix: runs
+  prefix: uri-staging
   endpoint: https://s3.wasabisys.com
   region: us-east-1
 

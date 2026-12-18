@@ -177,6 +177,24 @@ spec:
             - name: REVOKED_USERS
               value: {{ .Values.auth.revokedUsers | quote }}
             {{- end }}
+            - name: OMP_NUM_THREADS
+              value: {{ .Values.threadCap | default 3 | quote }}
+            - name: OPENBLAS_NUM_THREADS
+              value: {{ .Values.threadCap | default 3 | quote }}
+            - name: MKL_NUM_THREADS
+              value: {{ .Values.threadCap | default 3 | quote }}
+            - name: NUMBA_NUM_THREADS
+              value: {{ .Values.threadCap | default 3 | quote }}
+          startupProbe:
+            httpGet:
+              path: /live
+              port: http
+              httpHeaders:
+                - name: Host
+                  value: localhost
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 24
           livenessProbe:
             httpGet:
               path: /live
@@ -185,6 +203,7 @@ spec:
                 - name: Host
                   value: localhost
             periodSeconds: 20
+            timeoutSeconds: 5
             failureThreshold: 6
           readinessProbe:
             httpGet:
@@ -194,6 +213,7 @@ spec:
                 - name: Host
                   value: localhost
             periodSeconds: 10
+            timeoutSeconds: 5
           resources: {{- toYaml .Values.resources | nindent 12 }}
           securityContext:
             allowPrivilegeEscalation: false

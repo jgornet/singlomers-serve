@@ -102,3 +102,6 @@ resources:
     memory: 1Gi
   limits:
     memory: 16Gi
+
+# Cap OpenMP/BLAS/Numba native thread pools to leave 1 vCPU for uvicorn/probes on a 4-vCPU node.
+threadCap: 3
