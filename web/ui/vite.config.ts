@@ -6,7 +6,7 @@ const api = process.env.API_URL ?? 'http://127.0.0.1:8080'
 export default defineConfig({
   plugins: [svelte()],
   build: {
-    outDir: '../src/singlomers_web/static',
+    outDir: '../../server/internal/ui/assets',
     emptyOutDir: true,
   },
   server: {

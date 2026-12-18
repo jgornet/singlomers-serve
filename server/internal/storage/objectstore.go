@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -179,7 +180,7 @@ func (o *ObjectStore) PutStream(ctx context.Context, bucket, key string, body io
 	if contentType != "" {
 		in.ContentType = aws.String(contentType)
 	}
-	_, err = cli.PutObject(ctx, in)
+	_, err = cli.PutObject(ctx, in, s3.WithAPIOptions(v4.SwapComputePayloadSHA256ForUnsignedPayloadMiddleware))
 	return err
 }
 
