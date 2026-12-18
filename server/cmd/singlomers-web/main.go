@@ -43,6 +43,8 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) er
 			return runUsersCLI(args[1:], getenv, stdout, stderr)
 		case "dataset":
 			return runDatasetCLI(args[1:], getenv, stdout, stderr)
+		case "migrate-sqlite":
+			return runMigrateSQLiteCLI(args[1:], getenv, stdout, stderr)
 		}
 	}
 	return runServe(args, getenv, stderr)
