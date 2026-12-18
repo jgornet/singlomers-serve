@@ -1,0 +1,473 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
+
+func nextTurnTx(ctx context.Context, tx pgx.Tx) (int64, error) {
+	var turn int64
+	err := tx.QueryRow(ctx, `UPDATE counters SET value = value + 1 WHERE name = 'turn' RETURNING value`).Scan(&turn)
+	return turn, err
+}
+
+func joinRingTx(ctx context.Context, tx pgx.Tx, userKey int64, model string) error {
+	turn, err := nextTurnTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO queue_users (user_key, model, turn) VALUES ($1, $2, $3)
+		ON CONFLICT (user_key, model) DO NOTHING`, userKey, model, turn)
+	return err
+}
+
+// ClaimNextRun atomically selects the next queued run for `model` using 2-level
+// user/batch round-robin fairness, increments dispatch_epoch, sets lease_until,
+// advances user & batch ring turns, and transitions the run (and queued batch) to 'running'.
+func (s *Store) ClaimNextRun(ctx context.Context, model string, leaseTTL time.Duration, minCreatedAt *time.Time) (*Run, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var runID int64
+	var userKey int64
+	var batchID *int64
+	var curAttempts int
+	err = tx.QueryRow(ctx, `
+		SELECT r.id, COALESCE(r.created_by_user_id, 0) AS user_key, r.batch_id, r.attempts
+		FROM runs r
+		LEFT JOIN batches b ON b.id = r.batch_id
+		LEFT JOIN queue_users q ON q.user_key = COALESCE(r.created_by_user_id, 0) AND q.model = r.model
+		WHERE r.model = $1 AND r.state = 'queued' AND r.cancel_requested = FALSE
+		  AND ($2::timestamptz IS NULL OR r.created_at >= $2)
+		ORDER BY COALESCE(q.turn, 0), COALESCE(r.created_by_user_id, 0),
+		         COALESCE(b.turn, r.turn, r.id), COALESCE(r.batch_order, 0), r.id
+		LIMIT 1
+		FOR UPDATE OF r SKIP LOCKED`, model, minCreatedAt).Scan(&runID, &userKey, &batchID, &curAttempts)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	userTurn, err := nextTurnTx(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO queue_users (user_key, model, turn) VALUES ($1, $2, $3)
+		ON CONFLICT (user_key, model) DO UPDATE SET turn = EXCLUDED.turn`, userKey, model, userTurn); err != nil {
+		return nil, err
+	}
+	if batchID != nil {
+		batchTurn, err := nextTurnTx(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE batches SET turn = $1, state = CASE WHEN state = 'queued' THEN 'running' ELSE state END
+			WHERE id = $2`, batchTurn, *batchID); err != nil {
+			return nil, err
+		}
+	}
+
+	leaseUntil := time.Now().UTC().Add(leaseTTL)
+	var r Run
+	var argsRaw, inputRaw []byte
+	var errStr, objPrefix, outKey *string
+	err = tx.QueryRow(ctx, `
+		UPDATE runs
+		SET state = 'running', attempts = $1, dispatch_epoch = dispatch_epoch + 1, lease_until = $2
+		WHERE id = $3 AND state = 'queued' AND cancel_requested = FALSE
+		RETURNING id, sample_id, batch_id, batch_order, turn, model, task, arguments, input, form,
+		          state, attempts, derive_attempts, dispatch_epoch, lease_until, cancel_requested,
+		          artifact_generation, storage_bytes, status, error, cells, request_bytes, output_bytes,
+		          object_prefix, output_key, classifier_id, sanity_report, created_by_user_id,
+		          wait_seconds, request_seconds, derive_seconds, created_at, finished_at`,
+		curAttempts+1, leaseUntil, runID,
+	).Scan(
+		&r.ID, &r.SampleID, &r.BatchID, &r.BatchOrder, &r.Turn, &r.Model, &r.Task, &argsRaw, &inputRaw, &r.Form,
+		&r.State, &r.Attempts, &r.DeriveAttempts, &r.DispatchEpoch, &r.LeaseUntil, &r.CancelRequested,
+		&r.ArtifactGeneration, &r.StorageBytes, &r.Status, &errStr, &r.Cells, &r.RequestBytes, &r.OutputBytes,
+		&objPrefix, &outKey, &r.ClassifierID, &r.SanityReport, &r.CreatedByUserID,
+		&r.WaitSeconds, &r.RequestSeconds, &r.DeriveSeconds, &r.CreatedAt, &r.FinishedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if errStr != nil {
+		r.Error = *errStr
+	}
+	if objPrefix != nil {
+		r.ObjectPrefix = *objPrefix
+	}
+	if outKey != nil {
+		r.OutputKey = *outKey
+	}
+	_ = json.Unmarshal(argsRaw, &r.Arguments)
+	_ = json.Unmarshal(inputRaw, &r.Input)
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+func (s *Store) RenewRunLease(ctx context.Context, runID, epoch int64, ttl time.Duration) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE runs SET lease_until = $1
+		WHERE id = $2 AND state = 'running' AND dispatch_epoch = $3`,
+		time.Now().UTC().Add(ttl), runID, epoch)
+	return tag.RowsAffected() == 1, err
+}
+
+// RequeueRunPlannedCAS returns a GPU run to 'queued' on planned leader SIGTERM without burning an attempt.
+func (s *Store) RequeueRunPlannedCAS(ctx context.Context, runID, epoch int64) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE runs
+		SET state = 'queued', attempts = GREATEST(attempts - 1, 0), lease_until = NULL
+		WHERE id = $1 AND state = 'running' AND dispatch_epoch = $2 AND cancel_requested = FALSE`,
+		runID, epoch)
+	return tag.RowsAffected() == 1, err
+}
+
+// RecoverExpiredRunLeases bumps dispatch_epoch and requeues crashed running runs whose lease expired.
+func (s *Store) RecoverExpiredRunLeases(ctx context.Context, maxAttempts int, minCreatedAt *time.Time) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE runs
+		SET state = CASE WHEN attempts >= $1 THEN 'failed' ELSE 'queued' END,
+		    error = CASE WHEN attempts >= $1 THEN 'leader lease expired after max attempts' ELSE error END,
+		    finished_at = CASE WHEN attempts >= $1 THEN now() ELSE finished_at END,
+		    dispatch_epoch = dispatch_epoch + 1,
+		    lease_until = NULL
+		WHERE state = 'running' AND lease_until IS NOT NULL AND lease_until < now()
+		  AND ($2::timestamptz IS NULL OR created_at >= $2)`,
+		maxAttempts, minCreatedAt)
+	return tag.RowsAffected(), err
+}
+
+func (s *Store) FailOrRetryRunCAS(ctx context.Context, runID, epoch int64, status int, errMsg string, retryable bool, maxAttempts int) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE runs
+		SET state = CASE WHEN $4 AND attempts < $5 THEN 'queued' ELSE 'failed' END,
+		    status = $3,
+		    error = $6,
+		    lease_until = NULL,
+		    finished_at = CASE WHEN $4 AND attempts < $5 THEN NULL ELSE now() END
+		WHERE id = $1 AND state = 'running' AND dispatch_epoch = $2`,
+		runID, epoch, status, retryable, maxAttempts, truncate500(errMsg))
+	return tag.RowsAffected() == 1, err
+}
+
+func (s *Store) CompleteGPURunAndEnqueueDeriveCAS(
+	ctx context.Context, runID, epoch int64, outputKey string, outputBytes int64, cells *int, reqSeconds float64, deriveSpec json.RawMessage,
+) (uuid.UUID, bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return uuid.Nil, false, err
+	}
+	defer tx.Rollback(ctx)
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE runs
+		SET state = 'deriving', output_key = $3, output_bytes = $4, cells = $5,
+		    request_seconds = $6, lease_until = NULL
+		WHERE id = $1 AND state = 'running' AND dispatch_epoch = $2 AND cancel_requested = FALSE`,
+		runID, epoch, outputKey, outputBytes, cells, reqSeconds)
+	if err != nil || tag.RowsAffected() == 0 {
+		return uuid.Nil, false, err
+	}
+	jobID := uuid.New()
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO cpu_jobs (id, kind, lane, ref_type, ref_id, state, spec)
+		VALUES ($1, 'derive_run', 'run', 'run', $2, 'queued', $3)`,
+		jobID, strconv.FormatInt(runID, 10), deriveSpec); err != nil {
+		return uuid.Nil, false, err
+	}
+	return jobID, true, tx.Commit(ctx)
+}
+
+type EnqueueCPUJobParams struct {
+	Kind      string
+	Lane      string
+	RefType   string
+	RefID     string
+	DedupeKey *string
+	Spec      json.RawMessage
+}
+
+func (s *Store) EnqueueCPUJob(ctx context.Context, p EnqueueCPUJobParams) (CPUJob, bool, error) {
+	if p.DedupeKey != nil && *p.DedupeKey != "" {
+		// Return existing active job on matching dedupe_key.
+		var existing CPUJob
+		err := s.pool.QueryRow(ctx, `
+			SELECT id, kind, lane, ref_type, ref_id, dedupe_key, state, cancel_requested,
+			       COALESCE(k8s_job_name, ''), COALESCE(sign_token_hash, ''), attempt, stockout_requeues,
+			       spec, result, http_code, COALESCE(error, ''), peak_rss_bytes,
+			       created_at, launched_at, container_started_at, finished_at
+			FROM cpu_jobs
+			WHERE kind = $1 AND dedupe_key = $2 AND state IN ('queued', 'launching', 'running')
+			LIMIT 1`, p.Kind, *p.DedupeKey).Scan(
+			&existing.ID, &existing.Kind, &existing.Lane, &existing.RefType, &existing.RefID, &existing.DedupeKey,
+			&existing.State, &existing.CancelRequested, &existing.K8sJobName, &existing.SignTokenHash,
+			&existing.Attempt, &existing.StockoutRequeues, &existing.Spec, &existing.Result, &existing.HTTPCode,
+			&existing.Error, &existing.PeakRSSBytes, &existing.CreatedAt, &existing.LaunchedAt,
+			&existing.ContainerStartedAt, &existing.FinishedAt,
+		)
+		if err == nil {
+			return existing, false, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return CPUJob{}, false, err
+		}
+	}
+
+	id := uuid.New()
+	var j CPUJob
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO cpu_jobs (id, kind, lane, ref_type, ref_id, dedupe_key, state, spec)
+		VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7)
+		RETURNING id, kind, lane, ref_type, ref_id, dedupe_key, state, cancel_requested,
+		          COALESCE(k8s_job_name, ''), COALESCE(sign_token_hash, ''), attempt, stockout_requeues,
+		          spec, result, http_code, COALESCE(error, ''), peak_rss_bytes,
+		          created_at, launched_at, container_started_at, finished_at`,
+		id, p.Kind, p.Lane, p.RefType, p.RefID, p.DedupeKey, p.Spec,
+	).Scan(
+		&j.ID, &j.Kind, &j.Lane, &j.RefType, &j.RefID, &j.DedupeKey,
+		&j.State, &j.CancelRequested, &j.K8sJobName, &j.SignTokenHash,
+		&j.Attempt, &j.StockoutRequeues, &j.Spec, &j.Result, &j.HTTPCode,
+		&j.Error, &j.PeakRSSBytes, &j.CreatedAt, &j.LaunchedAt,
+		&j.ContainerStartedAt, &j.FinishedAt,
+	)
+	if err != nil {
+		return CPUJob{}, false, err
+	}
+	return j, true, nil
+}
+
+type LaneCaps struct {
+	Interactive int
+	Run         int
+	Bulk        int
+}
+
+type ClaimedJob struct {
+	Job       CPUJob
+	SignToken string
+}
+
+// ClaimCPUJobs claims queued jobs respecting interactive > run > bulk priority,
+// per-lane active concurrency caps, cancel_requested=false, and optional smoke cutoff.
+func (s *Store) ClaimCPUJobs(ctx context.Context, caps LaneCaps, minCreatedAt *time.Time) ([]ClaimedJob, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	active := map[string]int{"interactive": 0, "run": 0, "bulk": 0}
+	rows, err := tx.Query(ctx, `
+		SELECT lane, COUNT(*) FROM cpu_jobs
+		WHERE state IN ('launching', 'running')
+		GROUP BY lane`)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var lane string
+		var cnt int
+		if err := rows.Scan(&lane, &cnt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		active[lane] = cnt
+	}
+	rows.Close()
+
+	laneLimit := map[string]int{
+		"interactive": caps.Interactive,
+		"run":         caps.Run,
+		"bulk":        caps.Bulk,
+	}
+
+	var claimed []ClaimedJob
+	for _, lane := range []string{"interactive", "run", "bulk"} {
+		slots := laneLimit[lane] - active[lane]
+		if slots <= 0 {
+			continue
+		}
+		qRows, err := tx.Query(ctx, `
+			SELECT id, attempt FROM cpu_jobs
+			WHERE state = 'queued' AND lane = $1 AND cancel_requested = FALSE
+			  AND ($2::timestamptz IS NULL OR created_at >= $2)
+			ORDER BY created_at ASC
+			LIMIT $3
+			FOR UPDATE SKIP LOCKED`, lane, minCreatedAt, slots)
+		if err != nil {
+			return nil, err
+		}
+		type cand struct {
+			id      uuid.UUID
+			attempt int
+		}
+		var cands []cand
+		for qRows.Next() {
+			var c cand
+			if err := qRows.Scan(&c.id, &c.attempt); err != nil {
+				qRows.Close()
+				return nil, err
+			}
+			cands = append(cands, c)
+		}
+		qRows.Close()
+
+		for _, c := range cands {
+			rawTok := make([]byte, 32)
+			if _, err := rand.Read(rawTok); err != nil {
+				return nil, err
+			}
+			token := hex.EncodeToString(rawTok)
+			tokHash := HashJobToken(token)
+			nextAttempt := c.attempt + 1
+			k8sName := fmt.Sprintf("sw-job-%s-a%d", c.id.String()[:8], nextAttempt)
+
+			var j CPUJob
+			err := tx.QueryRow(ctx, `
+				UPDATE cpu_jobs
+				SET state = 'launching', attempt = $2, k8s_job_name = $3,
+				    sign_token_hash = $4, launched_at = now(), container_started_at = NULL
+				WHERE id = $1 AND state = 'queued' AND cancel_requested = FALSE
+				RETURNING id, kind, lane, ref_type, ref_id, dedupe_key, state, cancel_requested,
+				          COALESCE(k8s_job_name, ''), COALESCE(sign_token_hash, ''), attempt, stockout_requeues,
+				          spec, result, http_code, COALESCE(error, ''), peak_rss_bytes,
+				          created_at, launched_at, container_started_at, finished_at`,
+				c.id, nextAttempt, k8sName, tokHash,
+			).Scan(
+				&j.ID, &j.Kind, &j.Lane, &j.RefType, &j.RefID, &j.DedupeKey,
+				&j.State, &j.CancelRequested, &j.K8sJobName, &j.SignTokenHash,
+				&j.Attempt, &j.StockoutRequeues, &j.Spec, &j.Result, &j.HTTPCode,
+				&j.Error, &j.PeakRSSBytes, &j.CreatedAt, &j.LaunchedAt,
+				&j.ContainerStartedAt, &j.FinishedAt,
+			)
+			if err != nil {
+				return nil, err
+			}
+			claimed = append(claimed, ClaimedJob{Job: j, SignToken: token})
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return claimed, nil
+}
+
+// RetryRunDeriveTx accepts cancelled or failed runs with an existing GPU output,
+// atomically resets cancel_requested=false and derive_attempts=0, moves state to 'deriving',
+// and enqueues a fresh derive_run Job.
+func (s *Store) RetryRunDeriveTx(ctx context.Context, runID int64, deriveSpec json.RawMessage) (CPUJob, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return CPUJob{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	var state, outputKey string
+	err = tx.QueryRow(ctx, `
+		SELECT state, COALESCE(output_key, '') FROM runs WHERE id = $1 FOR UPDATE`, runID).Scan(&state, &outputKey)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return CPUJob{}, ErrNotFound
+	}
+	if err != nil {
+		return CPUJob{}, err
+	}
+	if state != "cancelled" && state != "failed" {
+		return CPUJob{}, fmt.Errorf("%w: run %d is %s, not cancelled or failed", ErrConflict, runID, state)
+	}
+	if outputKey == "" {
+		return CPUJob{}, fmt.Errorf("%w: run %d has no GPU output to re-derive", ErrConflict, runID)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE runs
+		SET state = 'deriving', cancel_requested = FALSE, derive_attempts = 0, error = NULL, finished_at = NULL
+		WHERE id = $1`, runID); err != nil {
+		return CPUJob{}, err
+	}
+	jobID := uuid.New()
+	var j CPUJob
+	err = tx.QueryRow(ctx, `
+		INSERT INTO cpu_jobs (id, kind, lane, ref_type, ref_id, state, spec)
+		VALUES ($1, 'derive_run', 'run', 'run', $2, 'queued', $3)
+		RETURNING id, kind, lane, ref_type, ref_id, dedupe_key, state, cancel_requested,
+		          COALESCE(k8s_job_name, ''), COALESCE(sign_token_hash, ''), attempt, stockout_requeues,
+		          spec, result, http_code, COALESCE(error, ''), peak_rss_bytes,
+		          created_at, launched_at, container_started_at, finished_at`,
+		jobID, strconv.FormatInt(runID, 10), deriveSpec,
+	).Scan(
+		&j.ID, &j.Kind, &j.Lane, &j.RefType, &j.RefID, &j.DedupeKey,
+		&j.State, &j.CancelRequested, &j.K8sJobName, &j.SignTokenHash,
+		&j.Attempt, &j.StockoutRequeues, &j.Spec, &j.Result, &j.HTTPCode,
+		&j.Error, &j.PeakRSSBytes, &j.CreatedAt, &j.LaunchedAt,
+		&j.ContainerStartedAt, &j.FinishedAt,
+	)
+	if err != nil {
+		return CPUJob{}, err
+	}
+	return j, tx.Commit(ctx)
+}
+
+// CancelRunTx cancels a queued, running, waiting, or deriving run and marks any active cpu_jobs cancelled.
+func (s *Store) CancelRunTx(ctx context.Context, runID int64) ([]string, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var state string
+	err = tx.QueryRow(ctx, `SELECT state FROM runs WHERE id = $1 FOR UPDATE`, runID).Scan(&state)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if state == "done" || state == "failed" || state == "cancelled" {
+		return nil, fmt.Errorf("%w: run %d is already %s", ErrConflict, runID, state)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE runs
+		SET cancel_requested = TRUE,
+		    state = CASE WHEN state IN ('queued', 'deriving') THEN 'cancelled' ELSE state END,
+		    finished_at = CASE WHEN state IN ('queued', 'deriving') THEN now() ELSE finished_at END
+		WHERE id = $1`, runID); err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, `
+		UPDATE cpu_jobs
+		SET cancel_requested = TRUE,
+		    state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END,
+		    finished_at = CASE WHEN state = 'queued' THEN now() ELSE finished_at END
+		WHERE state IN ('queued', 'launching', 'running') AND ref_type = 'run' AND ref_id = $1
+		RETURNING COALESCE(k8s_job_name, '')`, strconv.FormatInt(runID, 10))
+	if err != nil {
+		return nil, err
+	}
+	names, err := collectNonEmpty(rows)
+	if err != nil {
+		return nil, err
+	}
+	return names, tx.Commit(ctx)
+}
