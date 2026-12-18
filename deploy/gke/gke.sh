@@ -105,6 +105,15 @@ cmd_cluster() {
       --node-labels gke-no-default-nvidia-gpu-device-plugin=true \
       --disk-type pd-ssd --disk-size 200 --num-nodes 1
   fi
+  # Autoscaling on-demand e2-highmem-4 CPU Job pool (0..4 nodes, designs/web-runtime.org, Q28).
+  local cpu_pool="${CPU_JOB_POOL:-cpu-jobs}"
+  if ! gcloud container node-pools describe "$cpu_pool" --project "$PROJECT" --cluster "$CLUSTER" --location "$ZONE" >/dev/null 2>&1; then
+    gcloud container node-pools create "$cpu_pool" --project "$PROJECT" --cluster "$CLUSTER" --location "$ZONE" \
+      --machine-type e2-highmem-4 --disk-type pd-balanced --disk-size 100 \
+      --image-type UBUNTU_CONTAINERD \
+      --enable-autoscaling --min-nodes 0 --max-nodes 4 --num-nodes 0 \
+      --node-labels workload=singlomers-cpu-jobs
+  fi
 }
 
 # Prints the first zone of REGION that has capacity for 1 MACHINE_TYPE now (Spot when GPU_SPOT=true).

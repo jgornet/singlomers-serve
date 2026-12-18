@@ -22,6 +22,8 @@ spec:
           networking.gke.io/pre-shared-certs: {{ required "gateway.certName" .Values.gateway.certName }}
 ---
 {{- end }}
+# Unified Go control-plane serves UI, /api/*, /mcp, /oauth/*, and /transfer/* strictly on port 8080.
+# The internal signer Service (:8081) is never targeted by HTTPRoute.
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
@@ -40,24 +42,10 @@ spec:
   hostnames:
     - {{ include "sw.host" . | quote }}
   rules:
-    {{- if .Values.mcp.enabled }}
-    # The paths of singlomers-mcp (designs/agent-mcp.org, open question 36). Each other path goes to singlomers-web.
-    - matches:
-        - path: {type: PathPrefix, value: /mcp}
-        - path: {type: PathPrefix, value: /oauth}
-        - path: {type: PathPrefix, value: /transfer}
-        - path: {type: Exact, value: /.well-known/oauth-authorization-server}
-        - path: {type: PathPrefix, value: /.well-known/oauth-protected-resource}
-        - path: {type: Exact, value: /.well-known/openid-configuration}
-      backendRefs:
-        - name: {{ include "sw.name" . }}-mcp
-          port: 8081
-    {{- end }}
     - backendRefs:
         - name: {{ include "sw.name" . }}
           port: 8080
 ---
-# An upload, a download of a large output and a held request take longer than the 30 s default.
 apiVersion: networking.gke.io/v1
 kind: GCPBackendPolicy
 metadata:
@@ -90,38 +78,4 @@ spec:
         host: localhost
         port: 8080
         requestPath: /live
-{{- if .Values.mcp.enabled }}
----
-apiVersion: networking.gke.io/v1
-kind: GCPBackendPolicy
-metadata:
-  name: {{ include "sw.name" . }}-mcp
-  labels: {{- include "sw.labels" . | nindent 4 }}
-spec:
-  targetRef:
-    group: ""
-    kind: Service
-    name: {{ include "sw.name" . }}-mcp
-  default:
-    timeoutSec: {{ .Values.gateway.timeoutSec }}
----
-apiVersion: networking.gke.io/v1
-kind: HealthCheckPolicy
-metadata:
-  name: {{ include "sw.name" . }}-mcp
-  labels: {{- include "sw.labels" . | nindent 4 }}
-spec:
-  targetRef:
-    group: ""
-    kind: Service
-    name: {{ include "sw.name" . }}-mcp
-  default:
-    checkIntervalSec: 10
-    timeoutSec: 5
-    config:
-      type: HTTP
-      httpHealthCheck:
-        port: 8081
-        requestPath: /healthz
-{{- end }}
 {{- end }}

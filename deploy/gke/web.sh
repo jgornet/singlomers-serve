@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Deploys singlomers-web on the GKE singlomer Token Factory cluster of singlomer-gke.org.
 # kubectl must point at that cluster. The subcommands, in order:
-#   web.sh image         build web/Dockerfile and mcp/Dockerfile at HEAD and push them to Artifact Registry
-#   web.sh workload      apply the Workload singlomers-web, Policy singlomers-trained, and viewer binding
-#   web.sh secrets       make the 2 Secrets (Workload key + S3 file, and OAuth credentials + SERVER_KEY + MCP_KEY)
-#   web.sh lifecycle     put the 7-day rule on runs/ of the bucket
-#   web.sh deploy        helm upgrade --install, then wait for the pod, the certificate and the host
+#   web.sh image         build server/Dockerfile and worker/Dockerfile at HEAD and push them to Artifact Registry
+#   web.sh workload      apply the Workload singlomers-web, Policy singlomers-trained, and namespace-scoped viewer binding
+#   web.sh secrets       create/merge Secrets (INFERENCE_KEY + S3 + GCS HMAC, OAuth, and isolated singlomers-pg-backups)
+#   web.sh lifecycle     put the 7-day rule on uri-staging/ ONLY of the Wasabi bucket
+#   web.sh deploy        helm upgrade --install (respecting VALUES override for staging), then wait for readiness
 #   web.sh stage-dataset sync an LMDB bundle from S3/GCS onto Filestore NFS and register it
 #   web.sh all           the 5 deploy subcommands above
 #   web.sh down          remove the release and the namespace (with the samples)
@@ -48,11 +48,9 @@ require_project() {
 
 cmd_image() {
   require_project
-  local mcp_repo="${IMAGE_REPO}-mcp"
-  git -C "$ROOT" diff --quiet HEAD -- web mcp || die "web/ or mcp/ has changes that are not in a commit"
+  local worker_repo="${IMAGE_REPO}-worker"
+  git -C "$ROOT" diff --quiet HEAD -- server web worker || die "server/, web/, or worker/ has changes that are not in a commit"
   gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
-  # web/Dockerfile reads the private repository jgornet/singlomers through --mount=type=ssh. BUILD_SSH names the
-  # agent (default) or a key file, as in default=$HOME/.ssh/id_ed25519. The key is in no layer of the image.
   local ssh_spec="${BUILD_SSH:-}"
   if [[ -z "$ssh_spec" ]]; then
     if ssh-add -l >/dev/null 2>&1; then
@@ -63,22 +61,28 @@ cmd_image() {
       ssh_spec="default"
     fi
   fi
+  docker buildx build --load \
+    -f "$ROOT/server/Dockerfile" -t "${IMAGE_REPO}:${IMAGE_TAG}" "$ROOT"
   docker buildx build --ssh "$ssh_spec" --load \
-    -f "$ROOT/web/Dockerfile" -t "${IMAGE_REPO}:${IMAGE_TAG}" "$ROOT"
-  # The sidecar singlomers-mcp (designs/agent-mcp.org): the chart takes <image.repository>-mcp with the same tag.
-  docker buildx build --load --build-arg VERSION="$IMAGE_TAG" \
-    -f "$ROOT/mcp/Dockerfile" -t "${mcp_repo}:${IMAGE_TAG}" "$ROOT"
+    -f "$ROOT/worker/Dockerfile" -t "${worker_repo}:${IMAGE_TAG}" "$ROOT"
   docker push "${IMAGE_REPO}:${IMAGE_TAG}"
-  docker push "${mcp_repo}:${IMAGE_TAG}"
-  log "images: ${IMAGE_REPO}:${IMAGE_TAG} and ${mcp_repo}:${IMAGE_TAG}"
+  docker push "${worker_repo}:${IMAGE_TAG}"
+  log "images: ${IMAGE_REPO}:${IMAGE_TAG} and ${worker_repo}:${IMAGE_TAG}"
 }
 
 cmd_workload() {
+  local drop_default="${DROP_LEGACY_DEFAULT:-false}"
   kubectl apply -f "$ROOT/deploy/token-factory/singlomers-web.yaml"
   kubectl apply -f "$ROOT/deploy/token-factory/singlomers-trained-policy.yaml"
   kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
-  kubectl create clusterrolebinding singlomers-web-viewer --clusterrole=tokenfactory-viewer \
-    --serviceaccount="${NAMESPACE}:default" --dry-run=client -o yaml | kubectl apply -f -
+  # Namespace-scoped binding name so staging never overwrites production RBAC.
+  # Keep both default and singlomers-web SAs in production until live writes open (DROP_LEGACY_DEFAULT=true).
+  local sa_args=(--serviceaccount="${NAMESPACE}:singlomers-web")
+  if [[ "$NAMESPACE" == "singlomers-web" && "$drop_default" != "true" ]]; then
+    sa_args+=(--serviceaccount="${NAMESPACE}:default")
+  fi
+  kubectl create clusterrolebinding "singlomers-web-viewer-${NAMESPACE}" --clusterrole=tokenfactory-viewer \
+    "${sa_args[@]}" --dry-run=client -o yaml | kubectl apply -f -
 }
 
 issue_key() {
@@ -98,11 +102,25 @@ issue_key() {
 cmd_secrets() {
   kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
   if kubectl -n "$NAMESPACE" get secret singlomers-web-secrets >/dev/null 2>&1; then
-    log "Secret singlomers-web-secrets exists: no new key"
+    log "Secret singlomers-web-secrets exists: preserving INFERENCE_KEY and merging GCS HMAC keys if set"
+    if [[ -n "${GCS_HMAC_ACCESS_KEY_ID:-}" && -n "${GCS_HMAC_SECRET_ACCESS_KEY:-}" ]]; then
+      kubectl -n "$NAMESPACE" patch secret singlomers-web-secrets --type merge -p \
+        "{\"stringData\":{\"GCS_HMAC_ACCESS_KEY_ID\":\"${GCS_HMAC_ACCESS_KEY_ID}\",\"GCS_HMAC_SECRET_ACCESS_KEY\":\"${GCS_HMAC_SECRET_ACCESS_KEY}\"}}" >/dev/null
+    fi
   else
     kubectl -n "$NAMESPACE" create secret generic singlomers-web-secrets \
       --from-literal=INFERENCE_KEY="$(issue_key)" \
-      --from-literal=credentials="$(kubectl -n cedana-inference get secret singlomers-s3 -o jsonpath='{.data.credentials}' | base64 -d)"
+      --from-literal=credentials="$(kubectl -n cedana-inference get secret singlomers-s3 -o jsonpath='{.data.credentials}' | base64 -d)" \
+      --from-literal=GCS_HMAC_ACCESS_KEY_ID="${GCS_HMAC_ACCESS_KEY_ID:?set GCS_HMAC_ACCESS_KEY_ID}" \
+      --from-literal=GCS_HMAC_SECRET_ACCESS_KEY="${GCS_HMAC_SECRET_ACCESS_KEY:?set GCS_HMAC_SECRET_ACCESS_KEY}"
+  fi
+
+  # Isolated CNPG backup bucket Secret (CNPG pod only; never mounted by web or worker pods).
+  if [[ -n "${PG_BACKUP_ACCESS_KEY_ID:-}" && -n "${PG_BACKUP_SECRET_ACCESS_KEY:-}" ]]; then
+    kubectl -n "$NAMESPACE" create secret generic singlomers-pg-backups \
+      --from-literal=ACCESS_KEY_ID="$PG_BACKUP_ACCESS_KEY_ID" \
+      --from-literal=ACCESS_SECRET_KEY="$PG_BACKUP_SECRET_ACCESS_KEY" \
+      --dry-run=client -o yaml | kubectl apply -f - >/dev/null
   fi
 
   # Remove legacy HTTP Basic authentication secret if present.
@@ -161,9 +179,9 @@ cmd_lifecycle() {
     AWS_ACCESS_KEY_ID="${S3_ACCESS_KEY_ID:?}" AWS_SECRET_ACCESS_KEY="${S3_SECRET_ACCESS_KEY:?}" \
       AWS_ENDPOINT_URL="$S3_ENDPOINT" AWS_DEFAULT_REGION="$S3_REGION" \
       aws s3api put-bucket-lifecycle-configuration --bucket "$S3_BUCKET" --lifecycle-configuration \
-      '{"Rules":[{"ID":"expire-singlomers-web-runs","Filter":{"Prefix":"runs/"},"Status":"Enabled","Expiration":{"Days":7}}]}'
+      '{"Rules":[{"ID":"expire-singlomers-web-uri-staging","Filter":{"Prefix":"uri-staging/"},"Status":"Enabled","Expiration":{"Days":7}}]}'
   )
-  log "7-day rule on s3://${S3_BUCKET}/runs/"
+  log "7-day rule on s3://${S3_BUCKET}/uri-staging/ ONLY"
 }
 
 cmd_deploy() {
@@ -189,17 +207,9 @@ cmd_deploy() {
   [[ -n "$ADMIN_EMAILS" ]] && extra_args+=(--set-string auth.adminEmails="$ADMIN_EMAILS")
   [[ -n "$ADMIN_GITHUB_LOGINS" ]] && extra_args+=(--set-string auth.adminGitHubLogins="$ADMIN_GITHUB_LOGINS")
 
-  # Adopt pre-existing trainer Role/RoleBinding if created outside Helm before rbac-trainer.yaml existed.
-  for kind in role rolebinding; do
-    if kubectl -n cedana-inference get "$kind" singlomers-web-trainer >/dev/null 2>&1; then
-      kubectl -n cedana-inference label "$kind" singlomers-web-trainer app.kubernetes.io/managed-by=Helm --overwrite >/dev/null
-      kubectl -n cedana-inference annotate "$kind" singlomers-web-trainer \
-        meta.helm.sh/release-name=singlomers-web meta.helm.sh/release-namespace="$NAMESPACE" --overwrite >/dev/null
-    fi
-  done
-
+  local values_file="${VALUES:-$DIR/singlomers-web.yaml}"
   helm upgrade --install singlomers-web "$ROOT/deploy/helm/singlomers-web" -n "$NAMESPACE" \
-    -f "$DIR/singlomers-web.yaml" "${extra_args[@]}"
+    -f "$values_file" "${extra_args[@]}"
   kubectl -n "$NAMESPACE" rollout status deploy/singlomers-web --timeout=10m
   local deadline=$(($(date +%s) + 1800))
   until curl -fsS "https://${host}/api/auth/me" 2>/dev/null | jq -e '.auth_enabled == true' >/dev/null 2>&1 \

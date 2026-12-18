@@ -1,15 +1,26 @@
-# Values of the singlomers-web chart on the GKE singlomer Token Factory cluster (singlomer-gke.org).
+# Values of the unified Go singlomers-web chart on GKE (designs/web-runtime.org).
 # No secret is in this file. deploy/gke/web.sh sets image.repository and image.tag.
 switchyardURL: "http://switchyard.cedana-token-factory.svc:4000"
 spokeURL: "http://tokenfactory.cedana-token-factory.svc:8090"
 spokeNamespace: "cedana-inference"
 spokeTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
 
+replicaCount: 2
+smokeAdminOnly: false
+
 s3:
   bucket: singlomers-gke
   prefix: uri-staging
   endpoint: https://s3.wasabisys.com
   region: us-east-1
+
+gcsHot:
+  bucket: singlomers-gke-hot
+  endpoint: https://storage.googleapis.com
+  region: us-central1
+
+database:
+  existingSecret: singlomers-pg-app
 
 training:
   enabled: true
@@ -36,12 +47,9 @@ auth:
 
 storage:
   size: 1Ti
-  # 1 TB (931 GiB), leaving ~70 GiB of ext4/WAL headroom on the 1Ti volume so 507 fires before ENOSPC.
   maxDataBytes: 1000000000000
   storageClass: standard-rwo
 
-# GKE routes https://singlomers.com through the Switchyard Gateway (which keeps /v1, /health and /metrics)
-# directly to singlomers-web, where Google and GitHub OAuth protect the UI and /api/*.
 ingress:
   enabled: false
 
@@ -51,8 +59,3 @@ gateway:
   existing:
     name: switchyard-gateway
     namespace: cedana-token-factory
-
-# The OAuth 2.1 and MCP sidecar singlomers-mcp on :8081 (designs/agent-mcp.org). deploy/gke/web.sh builds its
-# image as <image.repository>-mcp with the same tag, and web.sh secrets keeps SERVER_KEY and MCP_KEY.
-mcp:
-  enabled: true

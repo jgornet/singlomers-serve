@@ -4,128 +4,113 @@ metadata:
   name: {{ include "sw.name" . }}
   labels: {{- include "sw.labels" . | nindent 4 }}
 spec:
-  replicas: 1
+  replicas: {{ .Values.replicaCount }}
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels: {{- include "sw.selector" . | nindent 6 }}
   template:
     metadata:
-      labels: {{- include "sw.selector" . | nindent 8 }}
+      labels: {{- include "sw.labels" . | nindent 8 }}
     spec:
+      serviceAccountName: {{ include "sw.serviceAccountName" . }}
+      terminationGracePeriodSeconds: 75
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets: {{- toYaml . | nindent 8 }}
       {{- end }}
       securityContext:
         runAsNonRoot: true
-        runAsUser: 10001
-        runAsGroup: 10001
-        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: server
           image: {{ include "sw.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
-            - "--allowed-host"
-            - {{ include "sw.host" . | quote }}
-            - "--allowed-host"
-            - "localhost"
-            - "--max-preprocess-nnz"
-            - {{ .Values.maxPreprocessNnz | int64 | quote }}
-            - "--max-batch-embedding-cells"
-            - {{ .Values.maxBatchEmbeddingCells | int64 | quote }}
-            - "--max-cpu-fit-cells"
-            - {{ .Values.maxCpuFitCells | int64 | quote }}
+            - "--addr=:8080"
+            - "--internal-addr=:8081"
+            - "--switchyard-url={{ .Values.switchyardURL }}"
+            - "--allowed-hosts={{ include "sw.host" . }},localhost,127.0.0.1"
+            - "--public-url={{ include "sw.publicURL" . }}"
+            - "--job-dispatcher=kubernetes"
+            - "--worker-image={{ include "sw.workerImage" . }}"
+            - "--job-namespace={{ .Release.Namespace }}"
+            - "--sign-base-url=http://{{ include "sw.name" . }}-internal.{{ .Release.Namespace }}.svc:8081"
+            {{- if .Values.spokeURL }}
+            - "--spoke-url={{ .Values.spokeURL }}"
+            {{- end }}
+            {{- if .Values.spokeTokenFile }}
+            - "--spoke-token-file={{ .Values.spokeTokenFile }}"
+            {{- end }}
             {{- if .Values.storage.maxDataBytes }}
-            - "--max-data-bytes"
-            - {{ .Values.storage.maxDataBytes | int64 | quote }}
+            - "--max-data-bytes={{ printf "%.0f" (float64 .Values.storage.maxDataBytes) }}"
+            {{- end }}
+            {{- if and .Values.training.enabled .Values.training.filestoreNfsServer }}
+            - "--datasets-prefix={{ .Values.training.datasetsPrefix }}"
             {{- end }}
             {{- if .Values.auth.required }}
-            - "--require-auth"
-            - "--public-url"
-            - {{ include "sw.publicURL" . | quote }}
+            - "--auth-required=true"
             {{- end }}
-            {{- if and .Values.spokeURL .Values.spokeTokenFile }}
-            - "--spoke-token-file"
-            - {{ .Values.spokeTokenFile | quote }}
-            {{- end }}
-            {{- if .Values.s3.bucket }}
-            - "--s3-credentials"
-            - "/var/run/s3/credentials"
+            {{- if .Values.smokeAdminOnly }}
+            - "--smoke-admin-only=true"
             {{- end }}
           ports:
             - name: http
               containerPort: 8080
+            - name: internal
+              containerPort: 8081
           env:
-            # A directory below the mount: the process makes and owns it. The root of a volume
-            # has the owner root, and the backend sets the mode of its data directory.
-            - name: SINGLOMERS_WEB_DATA
-              value: "/data/singlomers-web"
-            - name: NUMBA_CACHE_DIR
-              value: "/data/singlomers-web/cache/numba"
-            - name: SWITCHYARD_URL
-              value: {{ .Values.switchyardURL | quote }}
-            {{- if .Values.spokeURL }}
-            - name: SPOKE_URL
-              value: {{ .Values.spokeURL | quote }}
-            - name: SPOKE_NAMESPACE
-              value: {{ .Values.spokeNamespace | quote }}
-            {{- end }}
-            {{- if .Values.spokeTokenFile }}
-            - name: SPOKE_TOKEN_FILE
-              value: {{ .Values.spokeTokenFile | quote }}
-            {{- end }}
-            - name: SINGLOMERS_TRAINING_ENABLED
-              value: {{ .Values.training.enabled | quote }}
-            {{- if .Values.training.enabled }}
-            {{- if .Values.training.trainImage }}
-            - name: DEFAULT_TRAIN_IMAGE
-              value: {{ .Values.training.trainImage | quote }}
-            {{- end }}
-            - name: TRAINING_S3_PREFIX
-              value: {{ .Values.training.s3Prefix | default "training" | quote }}
-            - name: DATASETS_S3_PREFIX
-              value: {{ .Values.training.datasetsS3Prefix | default "datasets" | quote }}
-            - name: CLASSIFIERS_S3_PREFIX
-              value: {{ .Values.training.classifiersPrefix | default "classifiers" | quote }}
-            - name: MAX_GPU_SECONDS_CAP
-              value: {{ .Values.training.maxGpuSecondsCap | default 43200 | quote }}
-            - name: TRAINING_PREEMPT_MODE
-              value: {{ .Values.training.preemptMode | default "criu" | quote }}
-            - name: TRAINING_NFS_HOST_PATH
-              value: {{ .Values.training.filestoreMountPath | default "/mnt/cedana-csx" | quote }}
-            - name: SINGLOMERS_XLA_CACHE_DIR
-              value: {{ .Values.training.xlaCacheDir | default "/mnt/cedana-csx/xla-cache" | quote }}
-            {{- if .Values.training.filestoreNfsServer }}
-            - name: SINGLOMERS_FILESTORE_NFS_SERVER
-              value: {{ .Values.training.filestoreNfsServer | quote }}
-            - name: SINGLOMERS_FILESTORE_NFS_PATH
-              value: {{ .Values.training.filestoreNfsPath | quote }}
-            - name: SINGLOMERS_FILESTORE_MOUNT_PATH
-              value: {{ .Values.training.filestoreMountPath | quote }}
-            - name: DATASETS_NFS_DIR
-              value: {{ .Values.training.datasetsPrefix | default "/mnt/cedana-csx/datasets" | quote }}
-            {{- end }}
-            {{- end }}
-            {{- if .Values.s3.bucket }}
-            - name: S3_BUCKET
-              value: {{ .Values.s3.bucket | quote }}
-            - name: S3_PREFIX
-              value: {{ .Values.s3.prefix | default "runs" | quote }}
-            {{- if .Values.s3.endpoint }}
-            - name: S3_ENDPOINT
-              value: {{ .Values.s3.endpoint | quote }}
-            {{- end }}
-            {{- if .Values.s3.region }}
-            - name: S3_REGION
-              value: {{ .Values.s3.region | quote }}
-            {{- end }}
-            {{- end }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.existingSecret }}
+                  key: uri
             - name: INFERENCE_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.secret.existingSecret }}
                   key: INFERENCE_KEY
+            - name: GCS_HOT_BUCKET
+              value: {{ .Values.gcsHot.bucket | quote }}
+            - name: GCS_ENDPOINT
+              value: {{ .Values.gcsHot.endpoint | quote }}
+            - name: GCS_REGION
+              value: {{ .Values.gcsHot.region | quote }}
+            - name: GCS_HMAC_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secret.existingSecret }}
+                  key: GCS_HMAC_ACCESS_KEY_ID
+            - name: GCS_HMAC_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secret.existingSecret }}
+                  key: GCS_HMAC_SECRET_ACCESS_KEY
+            - name: WASABI_BUCKET
+              value: {{ .Values.s3.bucket | quote }}
+            - name: WASABI_ENDPOINT
+              value: {{ .Values.s3.endpoint | quote }}
+            - name: WASABI_REGION
+              value: {{ .Values.s3.region | quote }}
+            - name: WASABI_URI_STAGING_PREFIX
+              value: {{ .Values.s3.prefix | quote }}
+            - name: CACHE_DIR
+              value: "/tmp/lru"
+            - name: MAX_CONCURRENT_BULK_JOBS
+              value: {{ .Values.jobs.maxConcurrentBulkJobs | quote }}
+            - name: MAX_CONCURRENT_RUN_JOBS
+              value: {{ .Values.jobs.maxConcurrentRunJobs | quote }}
+            - name: MAX_CONCURRENT_INTERACTIVE_JOBS
+              value: {{ .Values.jobs.maxConcurrentInteractiveJobs | quote }}
+            - name: JOB_BULK_CPU_REQUEST
+              value: {{ .Values.jobs.bulkCpuRequest | quote }}
+            - name: JOB_RUN_CPU_REQUEST
+              value: {{ .Values.jobs.runCpuRequest | quote }}
+            - name: JOB_INTERACTIVE_CPU_REQUEST
+              value: {{ .Values.jobs.interactiveCpuRequest | quote }}
             {{- if .Values.auth.existingSecret }}
             - name: SESSION_SECRET
               valueFrom:
@@ -157,13 +142,6 @@ spec:
                   name: {{ .Values.auth.existingSecret }}
                   key: GITHUB_CLIENT_SECRET
                   optional: true
-            {{- if .Values.mcp.enabled }}
-            - name: MCP_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.auth.existingSecret }}
-                  key: MCP_KEY
-            {{- end }}
             {{- end }}
             {{- if .Values.auth.adminEmails }}
             - name: ADMIN_EMAILS
@@ -177,14 +155,6 @@ spec:
             - name: REVOKED_USERS
               value: {{ .Values.auth.revokedUsers | quote }}
             {{- end }}
-            - name: OMP_NUM_THREADS
-              value: {{ .Values.threadCap | default 3 | quote }}
-            - name: OPENBLAS_NUM_THREADS
-              value: {{ .Values.threadCap | default 3 | quote }}
-            - name: MKL_NUM_THREADS
-              value: {{ .Values.threadCap | default 3 | quote }}
-            - name: NUMBA_NUM_THREADS
-              value: {{ .Values.threadCap | default 3 | quote }}
           startupProbe:
             httpGet:
               path: /live
@@ -194,7 +164,7 @@ spec:
                   value: localhost
             periodSeconds: 5
             timeoutSeconds: 5
-            failureThreshold: 24
+            failureThreshold: 12
           livenessProbe:
             httpGet:
               path: /live
@@ -207,7 +177,7 @@ spec:
             failureThreshold: 6
           readinessProbe:
             httpGet:
-              path: /live
+              path: /ready
               port: http
               httpHeaders:
                 - name: Host
@@ -217,76 +187,20 @@ spec:
           resources: {{- toYaml .Values.resources | nindent 12 }}
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
           volumeMounts:
-            - name: data
-              mountPath: /data
-            {{- if .Values.s3.bucket }}
-            - name: s3-credentials
-              mountPath: /var/run/s3
-              readOnly: true
-            {{- end }}
+            - name: lru-cache
+              mountPath: /tmp/lru
             {{- if and .Values.training.enabled .Values.training.filestoreNfsServer }}
             - name: filestore-datasets
               mountPath: {{ .Values.training.datasetsPrefix | default "/mnt/cedana-csx/datasets" }}
               subPath: datasets
               readOnly: true
             {{- end }}
-        {{- if .Values.mcp.enabled }}
-        {{- if not (and .Values.gateway.enabled .Values.auth.existingSecret) }}
-        {{- fail "mcp.enabled needs gateway.enabled and auth.existingSecret" }}
-        {{- end }}
-        - name: mcp
-          image: {{ include "sw.mcpImage" . }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
-          args: ["--addr", ":8081"]
-          ports:
-            - name: mcp
-              containerPort: 8081
-          env:
-            - name: PUBLIC_URL
-              value: {{ include "sw.publicURL" . | quote }}
-            - name: UPSTREAM_URL
-              value: "http://127.0.0.1:8080"
-            - name: MCP_DATA_DIR
-              value: "/data/singlomers-web/mcp"
-            - name: SERVER_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.auth.existingSecret }}
-                  key: SERVER_KEY
-            - name: MCP_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.auth.existingSecret }}
-                  key: MCP_KEY
-          # A liveness probe and no readiness probe: readiness belongs to the pod, and the web UI must not
-          # leave its Service because the sidecar is slow (designs/agent-mcp.org, consideration 30).
-          livenessProbe:
-            httpGet:
-              path: /healthz
-              port: mcp
-            periodSeconds: 20
-            failureThreshold: 3
-          resources: {{- toYaml .Values.mcp.resources | nindent 12 }}
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-          volumeMounts:
-            - name: data
-              mountPath: /data
-        {{- end }}
       volumes:
-        - name: data
-          persistentVolumeClaim:
-            claimName: {{ include "sw.name" . }}-data
-        {{- if .Values.s3.bucket }}
-        - name: s3-credentials
-          secret:
-            secretName: {{ .Values.secret.existingSecret }}
-            items:
-              - key: credentials
-                path: credentials
-        {{- end }}
+        - name: lru-cache
+          emptyDir:
+            sizeLimit: 2Gi
         {{- if and .Values.training.enabled .Values.training.filestoreNfsServer }}
         - name: filestore-datasets
           nfs:

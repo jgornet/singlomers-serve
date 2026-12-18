@@ -1,0 +1,33 @@
+# Isolated GKE staging CloudNativePG cluster (designs/web-runtime.org, consideration 45).
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: singlomers-pg
+  namespace: singlomers-web-staging
+spec:
+  instances: 1
+  imageName: ghcr.io/cloudnative-pg/postgresql:17
+  storage:
+    size: 20Gi
+    storageClass: standard-rwo
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+  backup:
+    retentionPolicy: 7d
+    barmanObjectStore:
+      destinationPath: s3://singlomers-pg-backups-staging/pg17
+      endpointURL: https://s3.wasabisys.com
+      s3Credentials:
+        accessKeyId:
+          name: singlomers-pg-backups
+          key: ACCESS_KEY_ID
+        secretAccessKey:
+          name: singlomers-pg-backups
+          key: ACCESS_SECRET_KEY
+      wal:
+        compression: gzip
