@@ -35,7 +35,9 @@ auth:
   adminGitHubLogins: "jgornet"
 
 storage:
-  size: 50Gi
+  size: 1Ti
+  # 1 TB (931 GiB), leaving ~70 GiB of ext4/WAL headroom on the 1Ti volume so 507 fires before ENOSPC.
+  maxDataBytes: 1000000000000
   storageClass: standard-rwo
 
 # GKE routes https://singlomers.com through the Switchyard Gateway (which keeps /v1, /health and /metrics)

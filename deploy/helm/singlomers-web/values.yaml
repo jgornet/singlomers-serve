@@ -52,6 +52,8 @@ auth:
 
 storage:
   size: 50Gi
+  # Optional override for --max-data-bytes (defaults to 50 GiB in singlomers-web when unset).
+  maxDataBytes: null
   storageClass: ""
 
 ingress:
