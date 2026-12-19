@@ -102,35 +102,113 @@ func (c *Client) spokeToken() string {
 }
 
 func (c *Client) ListModels(ctx context.Context) ([]map[string]any, error) {
-	if c.cfg.SpokeURL == "" {
-		return nil, nil
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.cfg.SpokeURL, "/")+"/v1/models", nil)
-	if err != nil {
-		return nil, err
-	}
-	if tok := c.spokeToken(); tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
-	}
 	cli := &http.Client{Timeout: 10 * time.Second}
 	if c.cfg.HTTPClient != nil {
 		cli = c.cfg.HTTPClient
 	}
-	resp, err := cli.Do(req)
-	if err != nil {
-		return nil, err
+	byName := map[string]map[string]any{}
+	order := []string{}
+	add := func(name string, entry map[string]any) {
+		if existing, ok := byName[name]; ok {
+			for k, v := range entry {
+				if v != nil {
+					existing[k] = v
+				}
+			}
+			return
+		}
+		byName[name] = entry
+		order = append(order, name)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("spoke /v1/models status %d", resp.StatusCode)
+
+	// 1. Switchyard callable models (OpenAI-style {"data": [{"id": ...}]}).
+	if c.cfg.SwitchyardURL != "" {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.cfg.SwitchyardURL, "/")+"/v1/models", nil)
+		if err == nil {
+			if c.cfg.InferenceKey != "" {
+				req.Header.Set("Authorization", "Bearer "+c.cfg.InferenceKey)
+			}
+			if resp, err := cli.Do(req); err == nil {
+				raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+				resp.Body.Close()
+				if resp.StatusCode < 400 {
+					var sw struct {
+						Data []map[string]any `json:"data"`
+					}
+					if json.Unmarshal(raw, &sw) == nil {
+						for _, m := range sw.Data {
+							if id, _ := m["id"].(string); id != "" {
+								add(id, map[string]any{
+									"name": id, "source": "switchyard", "callable": true,
+								})
+							}
+						}
+					}
+				}
+			}
+		}
 	}
-	var out struct {
-		Models []map[string]any `json:"models"`
+
+	// 2. Spoke models (JSON array [{"key": "ns/name", "state": ...}] or {"models": [...]}).
+	var spokeErr error
+	if c.cfg.SpokeURL != "" {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.cfg.SpokeURL, "/")+"/v1/models", nil)
+		if err != nil {
+			spokeErr = err
+		} else {
+			if tok := c.spokeToken(); tok != "" {
+				req.Header.Set("Authorization", "Bearer "+tok)
+			}
+			resp, err := cli.Do(req)
+			if err != nil {
+				spokeErr = err
+			} else {
+				raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+				resp.Body.Close()
+				if resp.StatusCode >= 400 {
+					spokeErr = fmt.Errorf("spoke /v1/models status %d", resp.StatusCode)
+				} else {
+					var arr []map[string]any
+					if err := json.Unmarshal(raw, &arr); err != nil {
+						var wrap struct {
+							Models []map[string]any `json:"models"`
+						}
+						if err2 := json.Unmarshal(raw, &wrap); err2 == nil {
+							arr = wrap.Models
+						} else {
+							spokeErr = err
+						}
+					}
+					for _, m := range arr {
+						name, _ := m["name"].(string)
+						if name == "" {
+							if key, _ := m["key"].(string); key != "" {
+								if _, after, ok := strings.Cut(key, "/"); ok {
+									name = after
+								} else {
+									name = key
+								}
+							}
+						}
+						if name == "" {
+							continue
+						}
+						entry := map[string]any{
+							"name": name, "source": "switchyard", "callable": true,
+							"state": m["state"], "queued": m["queued"], "lastRequestAt": m["lastRequestAt"],
+						}
+						add(name, entry)
+					}
+				}
+			}
+		}
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, err
+
+	out := make([]map[string]any, 0, len(order))
+	for _, name := range order {
+		out = append(out, byName[name])
 	}
-	return out.Models, nil
+	return out, spokeErr
 }
 
 func (c *Client) CreateScavenger(ctx context.Context, payload map[string]any) (string, error) {
