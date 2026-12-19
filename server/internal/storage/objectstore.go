@@ -83,14 +83,18 @@ func newS3Client(cfg BucketConfig) (*s3.Client, *s3.PresignClient) {
 		region = "us-east-1"
 	}
 	awsCfg := aws.Config{
-		Region:      region,
-		Credentials: credentials.NewStaticCredentialsProvider(cfg.AccessKeyID, cfg.SecretAccessKey, ""),
+		Region:                     region,
+		Credentials:                credentials.NewStaticCredentialsProvider(cfg.AccessKeyID, cfg.SecretAccessKey, ""),
+		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
+		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
 	}
 	cli := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
 		if cfg.Endpoint != "" {
 			o.BaseEndpoint = aws.String(cfg.Endpoint)
 		}
-		o.UsePathStyle = cfg.ForcePathStyle
+		o.UsePathStyle = cfg.ForcePathStyle ||
+			strings.Contains(cfg.Endpoint, "storage.googleapis.com") ||
+			strings.Contains(cfg.Endpoint, "wasabisys.com")
 	})
 	return cli, s3.NewPresignClient(cli)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"time"
 
@@ -111,13 +112,18 @@ func (c *JobController) claimAndLaunch(ctx context.Context) error {
 		rawSpec, _ := json.Marshal(specMap)
 
 		if err := c.obj.PutBytes(ctx, c.obj.GCSBucket(), specKey, rawSpec, "application/json"); err != nil {
+			slog.Error("cpu_job spec upload failed", "job_id", j.ID, "attempt", j.Attempt, "err", err)
+			_ = c.handleCrashOrOOM(ctx, j, "spec upload failed: "+err.Error())
 			continue
 		}
 		signedSpec, err := c.obj.SignJobKey(ctx, j, c.obj.GCSBucket(), "GET", specKey, 0, "")
 		if err != nil {
+			slog.Error("cpu_job spec sign failed", "job_id", j.ID, "attempt", j.Attempt, "err", err)
+			_ = c.handleCrashOrOOM(ctx, j, "spec sign failed: "+err.Error())
 			continue
 		}
 		if _, err := c.disp.Launch(ctx, j, signedSpec.URL, c.cfg.SignBaseURL, cl.SignToken); err != nil {
+			slog.Error("cpu_job launch failed", "job_id", j.ID, "attempt", j.Attempt, "err", err)
 			_ = c.handleCrashOrOOM(ctx, j, "launch failed: "+err.Error())
 		}
 	}
@@ -314,6 +320,39 @@ func (c *JobController) domainUpdater(ctx context.Context, j store.CPUJob, res s
 		}
 
 		switch j.Kind {
+		case "ingest", "preprocess":
+			sid, _ := payload["sample_id"].(string)
+			if sid != "" {
+				var specMap map[string]any
+				_ = json.Unmarshal(j.Spec, &specMap)
+				name, _ := specMap["name"].(string)
+				if name == "" {
+					name = sid + ".h5ad"
+				}
+				src := "upload"
+				if j.Kind == "preprocess" {
+					src = "preprocessed"
+				}
+				cells := int(numberField(payload, "cells"))
+				genes := int(numberField(payload, "genes"))
+				bytesSz := int64(numberField(payload, "bytes"))
+				if bytesSz == 0 {
+					bytesSz = storageBytes
+				}
+				summaryRaw, _ := json.Marshal(payload)
+				_, err := tx.Exec(ctx, `
+					INSERT INTO samples (id, name, source, bytes, cells, genes, summary, artifact_generation, storage_bytes)
+					VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+					ON CONFLICT (id) DO UPDATE SET
+						name = EXCLUDED.name,
+						cells = EXCLUDED.cells,
+						genes = EXCLUDED.genes,
+						summary = EXCLUDED.summary,
+						artifact_generation = EXCLUDED.artifact_generation,
+						storage_bytes = EXCLUDED.storage_bytes`,
+					sid, name, src, bytesSz, cells, genes, summaryRaw, gen, storageBytes)
+				return err
+			}
 		case "derive_run":
 			id, _ := strconv.ParseInt(j.RefID, 10, 64)
 			_, err := tx.Exec(ctx, `
@@ -359,4 +398,11 @@ func (c *JobController) domainUpdater(ctx context.Context, j store.CPUJob, res s
 		}
 		return nil
 	}
+}
+
+func numberField(m map[string]any, key string) float64 {
+	if v, ok := m[key].(float64); ok {
+		return v
+	}
+	return 0
 }

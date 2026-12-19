@@ -258,7 +258,11 @@ func runServe(args []string, getenv func(string) string, stderr io.Writer) error
 			return fmt.Errorf("kube client: %w", err)
 		}
 		disp = jobs.NewKubeJobDispatcher(kc, jobs.KubeConfig{
-			Namespace: *jobNamespace, WorkerImage: *workerImage, WorkerSA: "singlomers-worker",
+			Namespace:     *jobNamespace,
+			WorkerImage:   *workerImage,
+			WorkerSA:      "singlomers-worker",
+			NodePoolLabel: "workload",
+			NodePoolValue: "singlomers-cpu-jobs",
 		})
 	} else {
 		disp = jobs.NewExecDispatcher(*workerBin)
