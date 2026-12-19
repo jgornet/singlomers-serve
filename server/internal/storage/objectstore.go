@@ -99,15 +99,16 @@ func newS3Client(cfg BucketConfig) (*s3.Client, *s3.PresignClient) {
 			strings.Contains(cfg.Endpoint, "wasabisys.com")
 		if strings.Contains(cfg.Endpoint, "storage.googleapis.com") {
 			// GCS XML API rejects SigV4 signatures covering Accept-Encoding: identity added by aws-sdk-go-v2.
+			// Use Add(..., middleware.Before) so it applies cleanly to both normal and presign stacks.
 			o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
-				return stack.Finalize.Insert(middleware.FinalizeMiddlewareFunc("StripAcceptEncodingForGCS", func(
+				return stack.Finalize.Add(middleware.FinalizeMiddlewareFunc("StripAcceptEncodingForGCS", func(
 					ctx context.Context, in middleware.FinalizeInput, next middleware.FinalizeHandler,
 				) (middleware.FinalizeOutput, middleware.Metadata, error) {
 					if req, ok := in.Request.(*smithyhttp.Request); ok {
 						req.Header.Del("Accept-Encoding")
 					}
 					return next.HandleFinalize(ctx, in)
-				}), "Signing", middleware.Before)
+				}), middleware.Before)
 			})
 		}
 	})
