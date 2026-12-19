@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -16,12 +19,19 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
 	"github.com/jgornet/singlomers-serve/server/internal/httpapi"
 	"github.com/jgornet/singlomers-serve/server/internal/jobs"
 	"github.com/jgornet/singlomers-serve/server/internal/leader"
+	"github.com/jgornet/singlomers-serve/server/internal/mcp/httpserver"
+	"github.com/jgornet/singlomers-serve/server/internal/mcp/oauth"
+	mcpserver "github.com/jgornet/singlomers-serve/server/internal/mcp/server"
+	"github.com/jgornet/singlomers-serve/server/internal/mcp/tools"
+	"github.com/jgornet/singlomers-serve/server/internal/mcp/transfer"
+	"github.com/jgornet/singlomers-serve/server/internal/mcp/webclient"
 	"github.com/jgornet/singlomers-serve/server/internal/queue"
 	"github.com/jgornet/singlomers-serve/server/internal/storage"
 	"github.com/jgornet/singlomers-serve/server/internal/store"
@@ -89,6 +99,22 @@ func runServe(args []string, getenv func(string) string, stderr io.Writer) error
 		return fmt.Errorf("migrate database: %w", err)
 	}
 
+	wasabiAK := getenv("WASABI_ACCESS_KEY_ID")
+	wasabiSK := getenv("WASABI_SECRET_ACCESS_KEY")
+	if wasabiAK == "" || wasabiSK == "" {
+		credPath := envDefault(getenv, "WASABI_CREDENTIALS_FILE", getenv("AWS_SHARED_CREDENTIALS_FILE"))
+		if credPath == "" {
+			if _, err := os.Stat("/var/run/s3/credentials"); err == nil {
+				credPath = "/var/run/s3/credentials"
+			}
+		}
+		if credPath != "" {
+			if ak, sk := parseAWSCredentialsINI(credPath); ak != "" && sk != "" {
+				wasabiAK, wasabiSK = ak, sk
+			}
+		}
+	}
+
 	obj, err := storage.New(storage.Config{
 		GCSHot: storage.BucketConfig{
 			Bucket:          envDefault(getenv, "GCS_HOT_BUCKET", "singlomers-gke-hot"),
@@ -102,8 +128,8 @@ func runServe(args []string, getenv func(string) string, stderr io.Writer) error
 			Bucket:          envDefault(getenv, "WASABI_BUCKET", "singlomers-gke"),
 			Endpoint:        envDefault(getenv, "WASABI_ENDPOINT", "https://s3.wasabisys.com"),
 			Region:          envDefault(getenv, "WASABI_REGION", "us-east-1"),
-			AccessKeyID:     getenv("WASABI_ACCESS_KEY_ID"),
-			SecretAccessKey: getenv("WASABI_SECRET_ACCESS_KEY"),
+			AccessKeyID:     wasabiAK,
+			SecretAccessKey: wasabiSK,
 			ForcePathStyle:  getenv("S3_FORCE_PATH_STYLE") == "true",
 		},
 		CacheDir: envDefault(getenv, "CACHE_DIR", "/tmp/singlomers-lru"),
@@ -126,14 +152,91 @@ func runServe(args []string, getenv func(string) string, stderr io.Writer) error
 			hosts = append(hosts, s)
 		}
 	}
+
+	var mcpHandler http.Handler
+	serverKeyRaw := strings.TrimSpace(getenv("SERVER_KEY"))
+	mcpKeyRaw := strings.TrimSpace(getenv("MCP_KEY"))
+	if len(serverKeyRaw) >= 32 && mcpKeyRaw != "" && *publicURL != "" {
+		sqlDB := stdlib.OpenDBFromPool(pool)
+		defer sqlDB.Close()
+		oauthStore := oauth.OpenPostgres(sqlDB)
+		pubHost := ""
+		if u, err := url.Parse(*publicURL); err == nil {
+			pubHost = u.Host
+		}
+		loopbackBase := "http://127.0.0.1" + *addr
+		if !strings.HasPrefix(*addr, ":") {
+			loopbackBase = "http://" + *addr
+		}
+		wc := &webclient.Client{
+			BaseURL:    loopbackBase,
+			PublicHost: pubHost,
+			MCPKey:     mcpKeyRaw,
+			HTTP:       &http.Client{Timeout: 60 * time.Second},
+			OnRevoked:  oauthStore.RevokeUser,
+		}
+		oa, err := oauth.New(oauth.Config{
+			Issuer:    strings.TrimRight(*publicURL, "/"),
+			ServerKey: []byte(serverKeyRaw),
+			Store:     oauthStore,
+			Web:       wc,
+			Log:       log,
+		})
+		if err != nil {
+			return fmt.Errorf("init mcp oauth: %w", err)
+		}
+		ticketHash := func(raw string) []byte {
+			h := hmac.New(sha256.New, []byte(serverKeyRaw))
+			h.Write([]byte("ticket|" + raw))
+			return h.Sum(nil)
+		}
+		tkt := &transfer.Tickets{
+			Store:     oauthStore,
+			Hash:      ticketHash,
+			PublicURL: strings.TrimRight(*publicURL, "/"),
+		}
+		deps := &mcpserver.Deps{Web: wc, Tickets: tkt, Log: log}
+		readSrv, err := mcpserver.New(mcpserver.Options{Name: "singlomers", Version: "1.0.0", ReadOnly: true}, deps, tools.All())
+		if err != nil {
+			return fmt.Errorf("init mcp read server: %w", err)
+		}
+		fullSrv, err := mcpserver.New(mcpserver.Options{Name: "singlomers", Version: "1.0.0", ReadOnly: false}, deps, tools.All())
+		if err != nil {
+			return fmt.Errorf("init mcp full server: %w", err)
+		}
+		trHandler := &transfer.Handler{
+			Store:      oauthStore,
+			Web:        wc,
+			StreamHTTP: &http.Client{Timeout: time.Hour},
+			UploadSem:  make(chan struct{}, 2),
+			Hash:       ticketHash,
+		}
+		mcpHandler = httpserver.Handler(httpserver.Options{
+			ReadServer: readSrv,
+			FullServer: fullSrv,
+			Auth:       oa,
+			Transfer:   trHandler,
+			PingStore:  st.Ping,
+			Log:        log,
+		})
+	}
+
 	srv := httpapi.New(httpapi.Config{
-		AllowedHosts:   hosts,
-		PublicURL:      *publicURL,
-		AuthRequired:   *authRequired,
-		SessionSecret:  getenv("SESSION_SECRET"),
-		MaxDataBytes:   *maxDataBytes,
-		DatasetsPrefix: *datasetsPrefix,
-		SmokeAdminOnly: *smokeAdminOnly,
+		AllowedHosts:       hosts,
+		PublicURL:          *publicURL,
+		AuthRequired:       *authRequired,
+		SessionSecret:      getenv("SESSION_SECRET"),
+		MaxDataBytes:       *maxDataBytes,
+		DatasetsPrefix:     *datasetsPrefix,
+		SmokeAdminOnly:     *smokeAdminOnly,
+		GoogleClientID:     getenv("GOOGLE_CLIENT_ID"),
+		GoogleClientSecret: getenv("GOOGLE_CLIENT_SECRET"),
+		GitHubClientID:     getenv("GITHUB_CLIENT_ID"),
+		GitHubClientSecret: getenv("GITHUB_CLIENT_SECRET"),
+		AdminEmails:        splitCSV(getenv("ADMIN_EMAILS")),
+		AdminGitHubLogins:  splitCSV(getenv("ADMIN_GITHUB_LOGINS")),
+		MCPKey:             mcpKeyRaw,
+		MCPHandler:         mcpHandler,
 	}, st, obj, up)
 
 	var smokeCutoff *time.Time
@@ -244,4 +347,41 @@ func envDefault(getenv func(string) string, key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func splitCSV(raw string) []string {
+	var out []string
+	for _, s := range strings.Split(raw, ",") {
+		if t := strings.TrimSpace(s); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func parseAWSCredentialsINI(path string) (string, string) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", ""
+	}
+	var ak, sk string
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "[") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k = strings.ToLower(strings.TrimSpace(k))
+		v = strings.TrimSpace(v)
+		switch k {
+		case "aws_access_key_id":
+			ak = v
+		case "aws_secret_access_key":
+			sk = v
+		}
+	}
+	return ak, sk
 }

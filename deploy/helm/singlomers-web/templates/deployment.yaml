@@ -97,6 +97,8 @@ spec:
               value: {{ .Values.s3.region | quote }}
             - name: WASABI_URI_STAGING_PREFIX
               value: {{ .Values.s3.prefix | quote }}
+            - name: WASABI_CREDENTIALS_FILE
+              value: "/var/run/s3/credentials"
             - name: CACHE_DIR
               value: "/tmp/lru"
             - name: MAX_CONCURRENT_BULK_JOBS
@@ -141,6 +143,18 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.auth.existingSecret }}
                   key: GITHUB_CLIENT_SECRET
+                  optional: true
+            - name: SERVER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret }}
+                  key: SERVER_KEY
+                  optional: true
+            - name: MCP_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret }}
+                  key: MCP_KEY
                   optional: true
             {{- end }}
             {{- if .Values.auth.adminEmails }}
@@ -191,6 +205,9 @@ spec:
           volumeMounts:
             - name: lru-cache
               mountPath: /tmp/lru
+            - name: s3-credentials
+              mountPath: /var/run/s3
+              readOnly: true
             {{- if and .Values.training.enabled .Values.training.filestoreNfsServer }}
             - name: filestore-datasets
               mountPath: {{ .Values.training.datasetsPrefix | default "/mnt/cedana-csx/datasets" }}
@@ -201,6 +218,13 @@ spec:
         - name: lru-cache
           emptyDir:
             sizeLimit: 2Gi
+        - name: s3-credentials
+          secret:
+            secretName: {{ .Values.secret.existingSecret }}
+            items:
+              - key: credentials
+                path: credentials
+            optional: true
         {{- if and .Values.training.enabled .Values.training.filestoreNfsServer }}
         - name: filestore-datasets
           nfs:

@@ -2,10 +2,12 @@ package httpapi
 
 import (
 	"context"
+	"crypto/hmac"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"path"
 	"strconv"
@@ -31,6 +33,13 @@ type Config struct {
 	MaxCPUFitCells         int
 	DatasetsPrefix         string
 	SmokeAdminOnly         bool
+	GoogleClientID         string
+	GoogleClientSecret     string
+	GitHubClientID         string
+	GitHubClientSecret     string
+	AdminEmails            []string
+	AdminGitHubLogins      []string
+	MCPKey                 string
 	MCPHandler             http.Handler // optional mounted /mcp, /oauth/*, /transfer/* handler
 }
 
@@ -147,7 +156,30 @@ func (s *HTTPServer) AccessGuard(next http.Handler) http.Handler {
 		}
 
 		var resolved *store.User
-		if s.auth != nil {
+		if mcpKey := r.Header.Get("X-Singlomers-MCP-Key"); mcpKey != "" {
+			host, _, _ := net.SplitHostPort(r.RemoteAddr)
+			isLoopback := host == "127.0.0.1" || host == "::1" || host == "localhost"
+			if s.cfg.MCPKey == "" || !isLoopback || !hmac.Equal([]byte(mcpKey), []byte(s.cfg.MCPKey)) {
+				writeJSONError(w, http.StatusForbidden, "the MCP key header is not accepted")
+				return
+			}
+			uid, err := strconv.ParseInt(r.Header.Get("X-Singlomers-MCP-User"), 10, 64)
+			if err != nil {
+				writeJSONError(w, http.StatusForbidden, "the user of this agent does not exist")
+				return
+			}
+			u, err := s.store.ResolveActiveUser(r.Context(), uid, "")
+			if errors.Is(err, store.ErrUserRevoked) {
+				w.Header().Set("X-Singlomers-Revoked", "1")
+				writeJSONError(w, http.StatusForbidden, "your account access has been revoked")
+				return
+			}
+			if err != nil {
+				writeJSONError(w, http.StatusForbidden, "the user of this agent does not exist")
+				return
+			}
+			resolved = &u
+		} else if s.auth != nil {
 			u, err := s.auth.ResolveSession(r.Context(), r)
 			if errors.Is(err, store.ErrUserRevoked) {
 				writeJSONError(w, http.StatusForbidden, "your account access has been revoked")
@@ -190,6 +222,8 @@ func (s *HTTPServer) Routes() http.Handler {
 	mux.HandleFunc("GET /api/config", s.handleConfig)
 	mux.HandleFunc("GET /api/auth/me", s.handleAuthMe)
 	mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
+	mux.HandleFunc("POST /api/auth/mcp-grant", s.handleMCPGrant)
+	mux.HandleFunc("GET /auth/{provider}", s.handleOAuthLogin)
 	mux.HandleFunc("GET /auth/{provider}/login", s.handleOAuthLogin)
 	mux.HandleFunc("GET /auth/{provider}/callback", s.handleOAuthCallback)
 	mux.HandleFunc("GET /api/models", s.handleListModels)
@@ -302,16 +336,35 @@ func (s *HTTPServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *HTTPServer) handleAuthMe(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.AuthRequired {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"auth_enabled":  false,
+			"authenticated": true,
+			"providers":     []string{},
+			"user":          nil,
+			"error":         nil,
+		})
+		return
+	}
 	u := userFromCtx(r.Context())
 	if u == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"auth_enabled": s.cfg.AuthRequired, "user": nil})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"auth_enabled":  true,
+			"authenticated": false,
+			"providers":     s.configuredProviders(),
+			"user":          nil,
+			"error":         nil,
+		})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"auth_enabled": s.cfg.AuthRequired,
+		"auth_enabled":  true,
+		"authenticated": true,
+		"providers":     s.configuredProviders(),
 		"user": map[string]any{
-			"id": u.ID, "login": u.Login, "email": u.Email, "name": u.Name, "is_admin": u.IsAdmin,
+			"id": u.ID, "provider": u.Provider, "login": u.Login, "email": u.Email, "name": u.Name, "is_admin": u.IsAdmin,
 		},
+		"error": nil,
 	})
 }
 
@@ -323,15 +376,6 @@ func (s *HTTPServer) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	auth.ClearCookie(w, auth.SessionCookieName(secure), secure)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-func (s *HTTPServer) handleOAuthLogin(w http.ResponseWriter, r *http.Request) {
-	returnTo := auth.SafeReturnTo(r.URL.Query().Get("return_to"))
-	http.Redirect(w, r, returnTo, http.StatusFound)
-}
-
-func (s *HTTPServer) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
-	http.Redirect(w, r, "/", http.StatusFound)
 }
 
 func (s *HTTPServer) handleListModels(w http.ResponseWriter, r *http.Request) {
@@ -371,7 +415,7 @@ func (s *HTTPServer) handleListUsers(w http.ResponseWriter, r *http.Request) {
 			"is_admin": admin, "revoked": rev, "created_at": ca, "last_seen_at": lsa,
 		})
 	}
-	writeJSON(w, http.StatusOK, out)
+	writeJSON(w, http.StatusOK, map[string]any{"users": out})
 }
 
 func (s *HTTPServer) handleRevokeUser(w http.ResponseWriter, r *http.Request) {

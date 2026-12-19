@@ -176,10 +176,23 @@ cmd_lifecycle() {
     # shellcheck disable=SC1090
     . "$S3_ENV_FILE"
     set +a
-    AWS_ACCESS_KEY_ID="${S3_ACCESS_KEY_ID:?}" AWS_SECRET_ACCESS_KEY="${S3_SECRET_ACCESS_KEY:?}" \
-      AWS_ENDPOINT_URL="$S3_ENDPOINT" AWS_DEFAULT_REGION="$S3_REGION" \
-      aws s3api put-bucket-lifecycle-configuration --bucket "$S3_BUCKET" --lifecycle-configuration \
-      '{"Rules":[{"ID":"expire-singlomers-web-uri-staging","Filter":{"Prefix":"uri-staging/"},"Status":"Enabled","Expiration":{"Days":7}}]}'
+    if command -v aws >/dev/null 2>&1; then
+      AWS_ACCESS_KEY_ID="${S3_ACCESS_KEY_ID:?}" AWS_SECRET_ACCESS_KEY="${S3_SECRET_ACCESS_KEY:?}" \
+        AWS_ENDPOINT_URL="$S3_ENDPOINT" AWS_DEFAULT_REGION="$S3_REGION" \
+        aws s3api put-bucket-lifecycle-configuration --bucket "$S3_BUCKET" --lifecycle-configuration \
+        '{"Rules":[{"ID":"expire-singlomers-web-uri-staging","Filter":{"Prefix":"uri-staging/"},"Status":"Enabled","Expiration":{"Days":7}}]}'
+    else
+      S3_BUCKET="$S3_BUCKET" S3_ENDPOINT="$S3_ENDPOINT" S3_REGION="$S3_REGION" \
+        uv run --project "$ROOT/web" python -c '
+import os, boto3
+s3 = boto3.client("s3", endpoint_url=os.environ["S3_ENDPOINT"], region_name=os.environ["S3_REGION"],
+    aws_access_key_id=os.environ["S3_ACCESS_KEY_ID"], aws_secret_access_key=os.environ["S3_SECRET_ACCESS_KEY"])
+s3.put_bucket_lifecycle_configuration(Bucket=os.environ["S3_BUCKET"], LifecycleConfiguration={
+    "Rules": [{"ID": "expire-singlomers-web-uri-staging", "Filter": {"Prefix": "uri-staging/"},
+               "Status": "Enabled", "Expiration": {"Days": 7}}]
+})
+'
+    fi
   )
   log "7-day rule on s3://${S3_BUCKET}/uri-staging/ ONLY"
 }
@@ -209,7 +222,7 @@ cmd_deploy() {
 
   local values_file="${VALUES:-$DIR/singlomers-web.yaml}"
   helm upgrade --install singlomers-web "$ROOT/deploy/helm/singlomers-web" -n "$NAMESPACE" \
-    -f "$values_file" "${extra_args[@]}"
+    -f "$values_file" "${extra_args[@]}" "$@"
   kubectl -n "$NAMESPACE" rollout status deploy/singlomers-web --timeout=10m
   local deadline=$(($(date +%s) + 1800))
   until curl -fsS "https://${host}/api/auth/me" 2>/dev/null | jq -e '.auth_enabled == true' >/dev/null 2>&1 \

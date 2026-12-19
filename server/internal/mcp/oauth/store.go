@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io/fs"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -88,9 +90,34 @@ type Ticket struct {
 //go:embed migrations/*.sql
 var migrations embed.FS
 
-// Store keeps the OAuth data and the transfer tickets in 1 SQLite file. The driver needs no CGO.
+// Store keeps the OAuth data and the transfer tickets in SQLite (tests) or PostgreSQL (production).
 type Store struct {
 	db *sql.DB
+	pg bool
+}
+
+// OpenPostgres wraps an existing PostgreSQL *sql.DB whose schema was migrated by server/internal/store.
+func OpenPostgres(db *sql.DB) *Store {
+	return &Store{db: db, pg: true}
+}
+
+func (s *Store) q(query string) string {
+	if !s.pg {
+		return query
+	}
+	var b strings.Builder
+	b.Grow(len(query) + 16)
+	n := 1
+	for i := 0; i < len(query); i++ {
+		if query[i] == '?' {
+			b.WriteByte('$')
+			b.WriteString(strconv.Itoa(n))
+			n++
+		} else {
+			b.WriteByte(query[i])
+		}
+	}
+	return b.String()
 }
 
 // Open opens or creates the file and runs the migrations.
@@ -177,9 +204,9 @@ func (s *Store) PutClient(ctx context.Context, c Client) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO oauth_clients (client_id, kind, name, redirect_uris, secret_hash, created_at, fetched_at)
+	_, err = s.db.ExecContext(ctx, s.q(`INSERT INTO oauth_clients (client_id, kind, name, redirect_uris, secret_hash, created_at, fetched_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (client_id) DO UPDATE SET name = excluded.name, redirect_uris = excluded.redirect_uris, fetched_at = excluded.fetched_at`,
+		ON CONFLICT (client_id) DO UPDATE SET name = excluded.name, redirect_uris = excluded.redirect_uris, fetched_at = excluded.fetched_at`),
 		c.ID, c.Kind, c.Name, string(uris), c.SecretHash, unix(c.CreatedAt), unix(c.FetchedAt))
 	return err
 }
@@ -189,7 +216,7 @@ func (s *Store) Client(ctx context.Context, id string) (Client, error) {
 	var c Client
 	var uris string
 	var created, fetched int64
-	err := s.db.QueryRowContext(ctx, `SELECT client_id, kind, name, redirect_uris, secret_hash, created_at, fetched_at FROM oauth_clients WHERE client_id = ?`, id).
+	err := s.db.QueryRowContext(ctx, s.q(`SELECT client_id, kind, name, redirect_uris, secret_hash, created_at, fetched_at FROM oauth_clients WHERE client_id = ?`), id).
 		Scan(&c.ID, &c.Kind, &c.Name, &uris, &c.SecretHash, &created, &fetched)
 	if err != nil {
 		return c, notFound(err)
@@ -200,8 +227,8 @@ func (s *Store) Client(ctx context.Context, id string) (Client, error) {
 
 // PutRequest stores the request of a consent page.
 func (s *Store) PutRequest(ctx context.Context, r Request) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO oauth_requests (id, client_id, redirect_uri, client_state, code_challenge, scope, resource, browser_hash, user_id, expires_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	_, err := s.db.ExecContext(ctx, s.q(`INSERT INTO oauth_requests (id, client_id, redirect_uri, client_state, code_challenge, scope, resource, browser_hash, user_id, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
 		r.ID, r.ClientID, r.RedirectURI, r.ClientState, r.CodeChallenge, r.Scope, r.Resource, r.BrowserHash, r.UserID, unix(r.ExpiresAt))
 	return err
 }
@@ -223,7 +250,7 @@ func scanRequest(row interface{ Scan(...any) error }) (Request, error) {
 
 // Request returns a request.
 func (s *Store) Request(ctx context.Context, id string) (Request, error) {
-	return scanRequest(s.db.QueryRowContext(ctx, `SELECT `+requestColumns+` FROM oauth_requests WHERE id = ?`, id))
+	return scanRequest(s.db.QueryRowContext(ctx, s.q(`SELECT `+requestColumns+` FROM oauth_requests WHERE id = ?`), id))
 }
 
 // TakeCode marks a code used and returns its request. A code used before returns ErrCodeReused with
@@ -234,14 +261,14 @@ func (s *Store) TakeCode(ctx context.Context, codeHash []byte, now time.Time) (R
 		return Request{}, err
 	}
 	defer tx.Rollback()
-	r, err := scanRequest(tx.QueryRowContext(ctx, `SELECT `+requestColumns+` FROM oauth_requests WHERE code_hash = ?`, codeHash))
+	r, err := scanRequest(tx.QueryRowContext(ctx, s.q(`SELECT `+requestColumns+` FROM oauth_requests WHERE code_hash = ?`), codeHash))
 	if err != nil {
 		return r, err
 	}
 	if r.CodeUsedAt != nil {
 		return r, ErrCodeReused
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE oauth_requests SET code_used_at = ? WHERE id = ?`, unix(now), r.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, s.q(`UPDATE oauth_requests SET code_used_at = ? WHERE id = ?`), unix(now), r.ID); err != nil {
 		return r, err
 	}
 	t := now
@@ -264,7 +291,7 @@ func scanGrant(row interface{ Scan(...any) error }) (Grant, error) {
 
 // Grant returns a grant.
 func (s *Store) Grant(ctx context.Context, id string) (Grant, error) {
-	return scanGrant(s.db.QueryRowContext(ctx, `SELECT `+grantColumns+` FROM grants g WHERE g.id = ?`, id))
+	return scanGrant(s.db.QueryRowContext(ctx, s.q(`SELECT `+grantColumns+` FROM grants g WHERE g.id = ?`), id))
 }
 
 // CreateGrant makes the grant and sets the code of the request, in 1 transaction.
@@ -274,11 +301,11 @@ func (s *Store) CreateGrant(ctx context.Context, requestID string, g Grant, code
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO grants (id, client_id, scope, user_id, user_label, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+	if _, err := tx.ExecContext(ctx, s.q(`INSERT INTO grants (id, client_id, scope, user_id, user_label, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?)`),
 		g.ID, g.ClientID, g.Scope, g.UserID, g.UserLabel, unix(g.CreatedAt), unix(g.CreatedAt)); err != nil {
 		return err
 	}
-	res, err := tx.ExecContext(ctx, `UPDATE oauth_requests SET code_hash = ?, grant_id = ?, expires_at = ? WHERE id = ? AND code_hash IS NULL`,
+	res, err := tx.ExecContext(ctx, s.q(`UPDATE oauth_requests SET code_hash = ?, grant_id = ?, expires_at = ? WHERE id = ? AND code_hash IS NULL`),
 		codeHash, g.ID, unix(codeExpires), requestID)
 	if err != nil {
 		return err
@@ -289,9 +316,9 @@ func (s *Store) CreateGrant(ctx context.Context, requestID string, g Grant, code
 	return tx.Commit()
 }
 
-func addTokens(ctx context.Context, ex execer, ts []Token) error {
+func (s *Store) addTokens(ctx context.Context, ex execer, ts []Token) error {
 	for _, t := range ts {
-		if _, err := ex.ExecContext(ctx, `INSERT INTO grant_tokens (token_hash, grant_id, kind, expires_at) VALUES (?, ?, ?, ?)`,
+		if _, err := ex.ExecContext(ctx, s.q(`INSERT INTO grant_tokens (token_hash, grant_id, kind, expires_at) VALUES (?, ?, ?, ?)`),
 			t.Hash, t.GrantID, t.Kind, unix(t.ExpiresAt)); err != nil {
 			return err
 		}
@@ -301,7 +328,7 @@ func addTokens(ctx context.Context, ex execer, ts []Token) error {
 
 // AddTokens stores tokens.
 func (s *Store) AddTokens(ctx context.Context, ts ...Token) error {
-	return addTokens(ctx, s.db, ts)
+	return s.addTokens(ctx, s.db, ts)
 }
 
 // Token returns a token and its grant.
@@ -312,8 +339,8 @@ func (s *Store) Token(ctx context.Context, hash []byte) (Token, Grant, error) {
 	var g Grant
 	var created, last int64
 	var revoked sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT t.token_hash, t.grant_id, t.kind, t.expires_at, t.used_at, `+grantColumns+`
-		FROM grant_tokens t JOIN grants g ON g.id = t.grant_id WHERE t.token_hash = ?`, hash).
+	err := s.db.QueryRowContext(ctx, s.q(`SELECT t.token_hash, t.grant_id, t.kind, t.expires_at, t.used_at, `+grantColumns+`
+		FROM grant_tokens t JOIN grants g ON g.id = t.grant_id WHERE t.token_hash = ?`), hash).
 		Scan(&t.Hash, &t.GrantID, &t.Kind, &exp, &used, &g.ID, &g.ClientID, &g.Scope, &g.UserID, &g.UserLabel, &created, &last, &revoked)
 	if err != nil {
 		return t, g, notFound(err)
@@ -334,20 +361,20 @@ func (s *Store) Rotate(ctx context.Context, refreshHash []byte, now time.Time, n
 	var grantID, kind string
 	var exp int64
 	var used sql.NullInt64
-	err = tx.QueryRowContext(ctx, `SELECT grant_id, kind, expires_at, used_at FROM grant_tokens WHERE token_hash = ?`, refreshHash).Scan(&grantID, &kind, &exp, &used)
+	err = tx.QueryRowContext(ctx, s.q(`SELECT grant_id, kind, expires_at, used_at FROM grant_tokens WHERE token_hash = ?`), refreshHash).Scan(&grantID, &kind, &exp, &used)
 	if err != nil {
 		return Grant{}, notFound(err)
 	}
 	if kind != "refresh" {
 		return Grant{}, ErrNotFound
 	}
-	g, err := scanGrant(tx.QueryRowContext(ctx, `SELECT `+grantColumns+` FROM grants g WHERE g.id = ?`, grantID))
+	g, err := scanGrant(tx.QueryRowContext(ctx, s.q(`SELECT `+grantColumns+` FROM grants g WHERE g.id = ?`), grantID))
 	if err != nil {
 		return g, err
 	}
 	if used.Valid {
 		// A refresh token that comes again: someone holds a copy. Revoke.
-		if _, err := tx.ExecContext(ctx, `UPDATE grants SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?`, unix(now), grantID); err != nil {
+		if _, err := tx.ExecContext(ctx, s.q(`UPDATE grants SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?`), unix(now), grantID); err != nil {
 			return g, err
 		}
 		if err := tx.Commit(); err != nil {
@@ -358,16 +385,16 @@ func (s *Store) Rotate(ctx context.Context, refreshHash []byte, now time.Time, n
 	if !g.Active() || fromUnix(exp).Before(now) {
 		return g, ErrNotFound
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE grant_tokens SET used_at = ? WHERE token_hash = ?`, unix(now), refreshHash); err != nil {
+	if _, err := tx.ExecContext(ctx, s.q(`UPDATE grant_tokens SET used_at = ? WHERE token_hash = ?`), unix(now), refreshHash); err != nil {
 		return g, err
 	}
 	for i := range next {
 		next[i].GrantID = grantID
 	}
-	if err := addTokens(ctx, tx, next); err != nil {
+	if err := s.addTokens(ctx, tx, next); err != nil {
 		return g, err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE grants SET last_used_at = ? WHERE id = ?`, unix(now), grantID); err != nil {
+	if _, err := tx.ExecContext(ctx, s.q(`UPDATE grants SET last_used_at = ? WHERE id = ?`), unix(now), grantID); err != nil {
 		return g, err
 	}
 	return g, tx.Commit()
@@ -380,10 +407,10 @@ func (s *Store) Revoke(ctx context.Context, grantID string, now time.Time) error
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `UPDATE grants SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?`, unix(now), grantID); err != nil {
+	if _, err := tx.ExecContext(ctx, s.q(`UPDATE grants SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?`), unix(now), grantID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM grant_tokens WHERE grant_id = ?`, grantID); err != nil {
+	if _, err := tx.ExecContext(ctx, s.q(`DELETE FROM grant_tokens WHERE grant_id = ?`), grantID); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -403,7 +430,7 @@ func (s *Store) RevokeUser(ctx context.Context, userID int64) error {
 		`DELETE FROM oauth_requests WHERE user_id = ?`, // the codes are in these rows
 		`DELETE FROM grants WHERE user_id = ?`,
 	} {
-		if _, err := tx.ExecContext(ctx, q, userID); err != nil {
+		if _, err := tx.ExecContext(ctx, s.q(q), userID); err != nil {
 			return err
 		}
 	}
@@ -412,7 +439,7 @@ func (s *Store) RevokeUser(ctx context.Context, userID int64) error {
 
 // Touch records the use of a grant, at most once a minute.
 func (s *Store) Touch(ctx context.Context, grantID string, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE grants SET last_used_at = ? WHERE id = ? AND last_used_at < ?`, unix(now), grantID, unix(now.Add(-time.Minute)))
+	_, err := s.db.ExecContext(ctx, s.q(`UPDATE grants SET last_used_at = ? WHERE id = ? AND last_used_at < ?`), unix(now), grantID, unix(now.Add(-time.Minute)))
 	return err
 }
 
@@ -434,7 +461,7 @@ func (s *Store) Cleanup(ctx context.Context, now time.Time) (int64, error) {
 		{`DELETE FROM grants WHERE revoked_at IS NOT NULL AND revoked_at < ?`, []any{month}},
 		{`DELETE FROM oauth_clients WHERE kind = 'dcr' AND created_at < ? AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.client_id = oauth_clients.client_id)`, []any{month}},
 	} {
-		res, err := s.db.ExecContext(ctx, q.sql, q.args...)
+		res, err := s.db.ExecContext(ctx, s.q(q.sql), q.args...)
 		if err != nil {
 			return total, err
 		}
@@ -453,7 +480,7 @@ func (s *Store) CreateTicket(ctx context.Context, hash []byte, t Ticket, now tim
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM transfer_tickets WHERE expires_at <= ?`, now.Unix()); err != nil {
+	if _, err := tx.ExecContext(ctx, s.q(`DELETE FROM transfer_tickets WHERE expires_at <= ?`), now.Unix()); err != nil {
 		return err
 	}
 	var active int
@@ -463,8 +490,8 @@ func (s *Store) CreateTicket(ctx context.Context, hash []byte, t Ticket, now tim
 	if active >= MaxActiveTickets {
 		return ErrTooManyTickets
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO transfer_tickets (ticket_hash, `+ticketColumns+`, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, hash, t.ID, t.UserID, t.Direction, t.TargetKind, t.Format,
+	_, err = tx.ExecContext(ctx, s.q(`INSERT INTO transfer_tickets (ticket_hash, `+ticketColumns+`, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`), hash, t.ID, t.UserID, t.Direction, t.TargetKind, t.Format,
 		t.UpstreamPath, t.ParamsJSON, t.MaxBytes, t.ExpiresAt.Unix(), now.Unix())
 	if err != nil {
 		return err
@@ -485,15 +512,15 @@ func scanTicket(row *sql.Row) (Ticket, error) {
 
 // ConsumeTicket marks a ticket as used in 1 statement, so 2 requests cannot use the same ticket.
 func (s *Store) ConsumeTicket(ctx context.Context, hash []byte, direction string, now time.Time) (Ticket, error) {
-	return scanTicket(s.db.QueryRowContext(ctx, `UPDATE transfer_tickets SET consumed_at = ?
+	return scanTicket(s.db.QueryRowContext(ctx, s.q(`UPDATE transfer_tickets SET consumed_at = ?
 		WHERE ticket_hash = ? AND direction = ? AND consumed_at IS NULL AND expires_at > ?
-		RETURNING `+ticketColumns, now.Unix(), hash, direction, now.Unix()))
+		RETURNING `+ticketColumns), now.Unix(), hash, direction, now.Unix()))
 }
 
 // PeekTicket reads an active ticket and does not use it. The upload page calls it.
 func (s *Store) PeekTicket(ctx context.Context, hash []byte, direction string, now time.Time) (Ticket, error) {
-	return scanTicket(s.db.QueryRowContext(ctx, `SELECT `+ticketColumns+` FROM transfer_tickets
-		WHERE ticket_hash = ? AND direction = ? AND consumed_at IS NULL AND expires_at > ?`, hash, direction, now.Unix()))
+	return scanTicket(s.db.QueryRowContext(ctx, s.q(`SELECT `+ticketColumns+` FROM transfer_tickets
+		WHERE ticket_hash = ? AND direction = ? AND consumed_at IS NULL AND expires_at > ?`), hash, direction, now.Unix()))
 }
 
 // TicketByID reads a ticket that the user of the ticket made, active or used, with its result.
@@ -501,7 +528,7 @@ func (s *Store) TicketByID(ctx context.Context, id string, userID int64) (Ticket
 	var t Ticket
 	var exp int64
 	var result sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT `+ticketColumns+`, result_id FROM transfer_tickets WHERE id = ? AND user_id = ?`, id, userID).
+	err := s.db.QueryRowContext(ctx, s.q(`SELECT `+ticketColumns+`, result_id FROM transfer_tickets WHERE id = ? AND user_id = ?`), id, userID).
 		Scan(&t.ID, &t.UserID, &t.Direction, &t.TargetKind, &t.Format, &t.UpstreamPath, &t.ParamsJSON, &t.MaxBytes, &exp, &result)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Ticket{}, "", ErrTicketGone
@@ -513,13 +540,13 @@ func (s *Store) TicketByID(ctx context.Context, id string, userID int64) (Ticket
 // ReleaseTicket makes a used upload ticket active again. The upload handler calls it when singlomers-web
 // did not answer. A ticket with a result stays used, and the expiry of the ticket does not change.
 func (s *Store) ReleaseTicket(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE transfer_tickets SET consumed_at = NULL
-		WHERE id = ? AND direction = 'up' AND result_id IS NULL`, id)
+	_, err := s.db.ExecContext(ctx, s.q(`UPDATE transfer_tickets SET consumed_at = NULL
+		WHERE id = ? AND direction = 'up' AND result_id IS NULL`), id)
 	return err
 }
 
 // RecordTicketResultID keeps the ID that singlomers-web gave for the upload of a ticket.
 func (s *Store) RecordTicketResultID(ctx context.Context, id, result string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE transfer_tickets SET result_id = ? WHERE id = ?`, result, id)
+	_, err := s.db.ExecContext(ctx, s.q(`UPDATE transfer_tickets SET result_id = ? WHERE id = ?`), result, id)
 	return err
 }
