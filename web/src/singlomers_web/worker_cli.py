@@ -537,20 +537,17 @@ def backfill_offline(
                 continue
             gen_prefix = f"gen/backfill-run-{rid}"
             files_map: dict[str, str] = {}
-            for fname in (
-                "umap_1.bin",
-                "umap_2.bin",
-                "pca_1.bin",
-                "graph.npz",
-                "cluster.bin",
-                "view.json",
-                "agent.json",
-            ):
-                fp = rdir / fname
-                if fp.is_file():
-                    k = f"{gen_prefix}/{fname}"
-                    gcs_client.put_object(Bucket=gcs_bucket, Key=k, Body=fp.read_bytes())
-                    files_map[fname] = k
+            for fp in sorted(rdir.rglob("*")):
+                if not fp.is_file():
+                    continue
+                rel = fp.relative_to(rdir).as_posix()
+                if rel.startswith("output.") or rel.startswith("annotated."):
+                    continue
+                k = f"{gen_prefix}/{rel}"
+                gcs_client.put_object(Bucket=gcs_bucket, Key=k, Body=fp.read_bytes())
+                files_map[rel] = k
+                if rel.startswith("columns/") and "/" not in rel[len("columns/") :]:
+                    files_map[rel[len("columns/") :]] = k
             if "agent.json" not in files_map:
                 k = f"{gen_prefix}/agent.json"
                 gcs_client.put_object(
@@ -571,28 +568,23 @@ def backfill_offline(
             bid = int(row["id"])
             bdir = data_dir / "batches" / str(bid)
             view_p = bdir / "view.json"
-            cl_p = bdir / "cluster.bin"
             if not view_p.is_file():
                 continue
-            latest_mtime = max(p.stat().st_mtime for p in (view_p, cl_p) if p.is_file())
+            cl_candidates = [p for p in (view_p, bdir / "cluster.bin", bdir / "columns" / "cluster.bin") if p.is_file()]
+            latest_mtime = max(p.stat().st_mtime for p in cl_candidates)
             if changed_since is not None and latest_mtime < changed_since:
                 continue
             gen_prefix = f"gen/backfill-batch-{bid}"
             files_map = {}
-            for fname in (
-                "umap_1.bin",
-                "umap_2.bin",
-                "pca_1.bin",
-                "graph.npz",
-                "cluster.bin",
-                "view.json",
-                "agent.json",
-            ):
-                fp = bdir / fname
-                if fp.is_file():
-                    k = f"{gen_prefix}/{fname}"
-                    gcs_client.put_object(Bucket=gcs_bucket, Key=k, Body=fp.read_bytes())
-                    files_map[fname] = k
+            for fp in sorted(bdir.rglob("*")):
+                if not fp.is_file():
+                    continue
+                rel = fp.relative_to(bdir).as_posix()
+                k = f"{gen_prefix}/{rel}"
+                gcs_client.put_object(Bucket=gcs_bucket, Key=k, Body=fp.read_bytes())
+                files_map[rel] = k
+                if rel.startswith("columns/") and "/" not in rel[len("columns/") :]:
+                    files_map[rel[len("columns/") :]] = k
             man = {"version": 1, "kind": "batch", "files": files_map}
             gcs_client.put_object(
                 Bucket=gcs_bucket,
@@ -640,11 +632,18 @@ def main(argv: list[str] | None = None) -> int:
         token = os.environ.get(args.token_env, "")
         return run_job(args.spec_url, args.sign_url, args.job_id, token)
     if args.cmd == "backfill":
+        from botocore.config import Config
+
         gcs = boto3.client(
             "s3",
             endpoint_url=args.gcs_endpoint,
             aws_access_key_id=os.environ.get("GCS_HMAC_ACCESS_KEY_ID", ""),
             aws_secret_access_key=os.environ.get("GCS_HMAC_SECRET_ACCESS_KEY", ""),
+            config=Config(
+                request_checksum_calculation="when_required",
+                response_checksum_validation="when_required",
+                s3={"addressing_style": "path"},
+            ),
         )
         counts = backfill_offline(args.db, args.data_dir, gcs, args.gcs, changed_since=args.changed_since)
         print(json.dumps(counts))

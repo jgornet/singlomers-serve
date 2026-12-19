@@ -251,6 +251,7 @@ func (s *HTTPServer) Routes() http.Handler {
 	mux.HandleFunc("POST /api/runs/{id}/retry", s.handleRetryRun)
 	mux.HandleFunc("POST /api/runs/{id}/clusters", s.handleReclusterRun)
 	mux.HandleFunc("GET /api/runs/{id}/download", s.handleDownloadRunAnnotated)
+	mux.HandleFunc("GET /api/runs/{id}/output", s.handleDownloadRunOutput)
 	mux.HandleFunc("GET /api/runs/{id}/table.csv", s.handleRunTableCSV)
 	mux.HandleFunc("GET /api/runs/{id}/records.jsonl", s.handleRunRecordsJSONL)
 	mux.HandleFunc("GET /api/runs/{id}/report.md", s.handleRunReportMD)
@@ -267,6 +268,10 @@ func (s *HTTPServer) Routes() http.Handler {
 	mux.HandleFunc("POST /api/batches/{id}/cancel", s.handleCancelBatch)
 	mux.HandleFunc("POST /api/batches/{id}/retry", s.handleRetryBatch)
 	mux.HandleFunc("POST /api/batches/{id}/clusters", s.handleReclusterBatch)
+	mux.HandleFunc("GET /api/batches/{id}/view", s.handleBatchView)
+	mux.HandleFunc("GET /api/batches/{id}/columns/{name}", s.handleBatchColumn)
+	mux.HandleFunc("GET /api/batches/{id}/summary.csv", s.handleBatchSummaryCSV)
+	mux.HandleFunc("GET /api/batches/{id}/table.csv", s.handleBatchTableCSV)
 	mux.HandleFunc("GET /api/batches/{id}/archive.tar", s.handleBatchArchiveTar)
 
 	// Datasets, classifiers, training.
@@ -326,8 +331,20 @@ func (s *HTTPServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		used, _ = s.store.TotalStorageBytes(r.Context())
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"body_limit":                256 << 20,
+		"max_upload_bytes":          4 << 30,
+		"max_uri_bytes":             8 << 30,
 		"max_data_bytes":            s.cfg.MaxDataBytes,
 		"used_data_bytes":           used,
+		"used_bytes":                used,
+		"uri":                       s.obj != nil,
+		"training_enabled":          true,
+		"training_recipes":          []string{"fine-tune", "als-finetune", "als-pretrain", "classifier-fit"},
+		"max_gpu_seconds_cap":       43200,
+		"preempt_mode":              "graceful_sigterm",
+		"tasks":                     []string{"embedding", "simulation", "classification"},
+		"arguments":                 map[string]string{"radius": "20", "min_cells_per_sample": "1", "with_centre_cells": "true"},
+		"task_arguments":            map[string]map[string]string{"simulation": {"num_steps": "1"}},
 		"max_preprocess_nnz":        s.cfg.MaxPreprocessNnz,
 		"max_batch_embedding_cells": s.cfg.MaxBatchEmbeddingCells,
 		"max_cpu_fit_cells":         s.cfg.MaxCPUFitCells,

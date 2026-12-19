@@ -1,10 +1,12 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jgornet/singlomers-serve/server/internal/export"
@@ -12,31 +14,69 @@ import (
 	"github.com/jgornet/singlomers-serve/server/internal/store"
 )
 
-func (s *HTTPServer) handleListRuns(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.store.Pool().Query(r.Context(), `
-		SELECT r.id, r.sample_id, s.name, r.model, r.task, r.state, COALESCE(r.error, ''),
-		       r.artifact_generation, r.created_at, r.finished_at
-		FROM runs r JOIN samples s ON s.id = r.sample_id
-		ORDER BY r.id DESC`)
+func (s *HTTPServer) queryRuns(ctx context.Context, where string, args ...any) ([]map[string]any, error) {
+	q := `
+		SELECT r.id, r.sample_id, s.name, r.batch_id, r.batch_order, r.model, r.task,
+		       r.arguments, r.input, r.state, r.status, COALESCE(r.error, ''),
+		       r.cells, r.request_bytes, r.output_bytes, r.wait_seconds, r.request_seconds, r.derive_seconds,
+		       r.classifier_id, r.artifact_generation, r.created_at, r.finished_at
+		FROM runs r JOIN samples s ON s.id = r.sample_id ` + where + ` ORDER BY r.id DESC`
+	rows, err := s.store.Pool().Query(ctx, q, args...)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, err
 	}
 	defer rows.Close()
 	out := []map[string]any{}
 	for rows.Next() {
 		var id int64
 		var sampleID, sampleName, model, task, state, errMsg, gen string
+		var argsRaw, inpRaw []byte
+		var batchID, reqBytes, outBytes *int64
+		var batchOrder, status, cells *int
+		var waitSec float64
+		var reqSec, derSec *float64
+		var clfID *string
 		var createdAt time.Time
 		var finishedAt *time.Time
-		if err := rows.Scan(&id, &sampleID, &sampleName, &model, &task, &state, &errMsg, &gen, &createdAt, &finishedAt); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
-			return
+		if err := rows.Scan(
+			&id, &sampleID, &sampleName, &batchID, &batchOrder, &model, &task,
+			&argsRaw, &inpRaw, &state, &status, &errMsg,
+			&cells, &reqBytes, &outBytes, &waitSec, &reqSec, &derSec,
+			&clfID, &gen, &createdAt, &finishedAt,
+		); err != nil {
+			return nil, err
+		}
+		argsMap := map[string]any{}
+		_ = json.Unmarshal(argsRaw, &argsMap)
+		inpMap := map[string]any{}
+		_ = json.Unmarshal(inpRaw, &inpMap)
+		var errVal any
+		if errMsg != "" {
+			errVal = errMsg
 		}
 		out = append(out, map[string]any{
-			"id": id, "sample_id": sampleID, "sample_name": sampleName, "model": model, "task": task,
-			"state": state, "error": errMsg, "artifact_generation": gen, "created_at": createdAt, "finished_at": finishedAt,
+			"id": id, "sample_id": sampleID, "sample_name": sampleName,
+			"batch_id": batchID, "batch_order": batchOrder,
+			"model": model, "task": task, "arguments": argsMap, "input": inpMap,
+			"state": state, "status": status, "error": errVal,
+			"cells": cells, "request_bytes": reqBytes, "output_bytes": outBytes,
+			"wait_seconds": waitSec, "request_seconds": reqSec, "derive_seconds": derSec,
+			"classifier_id": clfID, "artifact_generation": gen,
+			"created_at": createdAt, "finished_at": finishedAt,
 		})
+	}
+	return out, rows.Err()
+}
+
+func (s *HTTPServer) handleListRuns(w http.ResponseWriter, r *http.Request) {
+	where := ""
+	if r.URL.Query().Get("active") == "1" {
+		where = `WHERE r.state NOT IN ('done', 'failed', 'cancelled')`
+	}
+	out, err := s.queryRuns(r.Context(), where)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -116,20 +156,16 @@ func (s *HTTPServer) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid run id")
 		return
 	}
-	var sampleID, model, task, state, errMsg, gen string
-	var createdAt time.Time
-	var finishedAt *time.Time
-	err = s.store.Pool().QueryRow(r.Context(), `
-		SELECT sample_id, model, task, state, COALESCE(error,''), artifact_generation, created_at, finished_at
-		FROM runs WHERE id = $1`, id).Scan(&sampleID, &model, &task, &state, &errMsg, &gen, &createdAt, &finishedAt)
+	out, err := s.queryRuns(r.Context(), `WHERE r.id = $1`, id)
 	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if len(out) == 0 {
 		writeJSONError(w, http.StatusNotFound, "unknown run")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"id": id, "sample_id": sampleID, "model": model, "task": task, "state": state,
-		"error": errMsg, "artifact_generation": gen, "created_at": createdAt, "finished_at": finishedAt,
-	})
+	writeJSON(w, http.StatusOK, out[0])
 }
 
 func (s *HTTPServer) handleDeleteRun(w http.ResponseWriter, r *http.Request) {
@@ -334,26 +370,79 @@ func (s *HTTPServer) handleRunAgent(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(raw)
 }
 
+func (s *HTTPServer) handleDownloadRunOutput(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid run id")
+		return
+	}
+	var task, outKey string
+	err = s.store.Pool().QueryRow(r.Context(), `SELECT task, COALESCE(output_key, '') FROM runs WHERE id = $1`, id).Scan(&task, &outKey)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "unknown run")
+		return
+	}
+	if outKey == "" {
+		switch task {
+		case "embedding":
+			outKey = fmt.Sprintf("runs/%d/output.npy", id)
+		case "classification":
+			outKey = fmt.Sprintf("runs/%d/output.npz", id)
+		default:
+			outKey = fmt.Sprintf("runs/%d/output.h5ad", id)
+		}
+	}
+	u, err := s.obj.PresignDownload(r.Context(), outKey, 15*time.Minute)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	http.Redirect(w, r, u, http.StatusFound)
+}
+
 func (s *HTTPServer) handleRunColumn(w http.ResponseWriter, r *http.Request) {
 	in, err := s.loadRunExportInput(r)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "unknown run")
 		return
 	}
-	man, err := s.obj.ReadGenerationManifest(r.Context(), in.ArtifactGeneration)
-	if err != nil {
-		writeJSONError(w, http.StatusNotFound, "manifest unavailable")
-		return
+	name := r.PathValue("name")
+	if man, err := s.obj.ReadGenerationManifest(r.Context(), in.ArtifactGeneration); err == nil {
+		for _, cand := range []string{name + ".bin", "columns/" + name + ".bin", name, "columns/" + name} {
+			if key := man.Files[cand]; key != "" {
+				if raw, err := s.obj.GetBytes(r.Context(), s.obj.GCSBucket(), key); err == nil {
+					w.Header().Set("Content-Type", "application/octet-stream")
+					_, _ = w.Write(raw)
+					return
+				}
+			}
+		}
 	}
-	key := man.Files[r.PathValue("name")+".bin"]
-	if key == "" {
-		key = man.Files[r.PathValue("name")]
+	// Fall back to sample manifest for x, y, obs:<col> columns.
+	if sman, err := s.obj.ReadSampleManifest(r.Context(), in.SampleArtifactGeneration); err == nil {
+		if name == "x" || name == "y" {
+			for _, coord := range sman.Obsm {
+				key := coord.XKey
+				if name == "y" {
+					key = coord.YKey
+				}
+				if raw, err := s.obj.GetBytes(r.Context(), s.obj.GCSBucket(), key); err == nil {
+					w.Header().Set("Content-Type", "application/octet-stream")
+					_, _ = w.Write(raw)
+					return
+				}
+				break
+			}
+		}
+		if col, ok := strings.CutPrefix(name, "obs:"); ok {
+			if entry, exists := sman.Obs[col]; exists {
+				if raw, err := s.obj.GetBytes(r.Context(), s.obj.GCSBucket(), entry.Key); err == nil {
+					w.Header().Set("Content-Type", "application/octet-stream")
+					_, _ = w.Write(raw)
+					return
+				}
+			}
+		}
 	}
-	raw, err := s.obj.GetBytes(r.Context(), s.obj.GCSBucket(), key)
-	if err != nil {
-		writeJSONError(w, http.StatusNotFound, "column missing")
-		return
-	}
-	w.Header().Set("Content-Type", "application/octet-stream")
-	_, _ = w.Write(raw)
+	writeJSONError(w, http.StatusNotFound, "column missing")
 }

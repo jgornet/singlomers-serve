@@ -417,11 +417,39 @@ func copyBatches(ctx context.Context, db *sql.DB, tx pgx.Tx) (int64, error) {
 	return n, rows.Err()
 }
 
+func colExists(db *sql.DB, table, col string) bool {
+	rows, err := db.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notnull, pk int
+		var dflt any
+		if rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk) == nil && name == col {
+			return true
+		}
+	}
+	return false
+}
+
 func copyRuns(ctx context.Context, db *sql.DB, tx pgx.Tx) (int64, error) {
 	if !tableExists(db, "runs") {
 		return 0, nil
 	}
-	rows, err := db.QueryContext(ctx, `SELECT id, sample_id, batch_id, batch_order, model, task, arguments, input, state, attempts, output_bytes, error, created_at, finished_at FROM runs`)
+	sel := func(col, fallback string) string {
+		if colExists(db, "runs", col) {
+			return col
+		}
+		return fallback
+	}
+	q := fmt.Sprintf(`SELECT id, sample_id, batch_id, batch_order, model, task, arguments, input, state, attempts,
+		%s, %s, %s, output_bytes, %s, %s, %s, error, created_at, finished_at FROM runs`,
+		sel("status", "NULL"), sel("cells", "NULL"), sel("request_bytes", "NULL"),
+		sel("wait_seconds", "0"), sel("request_seconds", "NULL"), sel("derive_seconds", "NULL"))
+	rows, err := db.QueryContext(ctx, q)
 	if err != nil {
 		return 0, err
 	}
@@ -429,37 +457,72 @@ func copyRuns(ctx context.Context, db *sql.DB, tx pgx.Tx) (int64, error) {
 	var n int64
 	for rows.Next() {
 		var id int64
-		var bid, outBytes sql.NullInt64
-		var border sql.NullInt64
+		var bid, reqBytes, outBytes sql.NullInt64
+		var border, status, cells sql.NullInt64
+		var waitSec sql.NullFloat64
+		var reqSec, derSec sql.NullFloat64
 		var sid, model, task, st string
 		var args, inp, errStr, ca, fa sql.NullString
 		var attempts int
-		if err := rows.Scan(&id, &sid, &bid, &border, &model, &task, &args, &inp, &st, &attempts, &outBytes, &errStr, &ca, &fa); err != nil {
+		if err := rows.Scan(&id, &sid, &bid, &border, &model, &task, &args, &inp, &st, &attempts, &status, &cells, &reqBytes, &outBytes, &waitSec, &reqSec, &derSec, &errStr, &ca, &fa); err != nil {
 			return n, err
 		}
-		var bPtr *int64
+		var bPtr, rbPtr, obPtr *int64
 		if bid.Valid {
 			bPtr = &bid.Int64
 		}
-		var boPtr *int
+		if reqBytes.Valid {
+			rbPtr = &reqBytes.Int64
+		}
+		if outBytes.Valid {
+			obPtr = &outBytes.Int64
+		}
+		var boPtr, stPtr, cPtr *int
 		if border.Valid {
 			v := int(border.Int64)
 			boPtr = &v
+		}
+		if status.Valid {
+			v := int(status.Int64)
+			stPtr = &v
+		}
+		if cells.Valid {
+			v := int(cells.Int64)
+			cPtr = &v
+		}
+		var rsPtr, dsPtr *float64
+		if reqSec.Valid {
+			rsPtr = &reqSec.Float64
+		}
+		if derSec.Valid {
+			dsPtr = &derSec.Float64
 		}
 		gen := ""
 		var outKey string
 		if st == "done" {
 			gen = fmt.Sprintf("backfill-run-%d", id)
-			outKey = fmt.Sprintf("runs/%d/output.h5ad", id)
+			switch task {
+			case "embedding":
+				outKey = fmt.Sprintf("runs/%d/output.npy", id)
+			case "classification":
+				outKey = fmt.Sprintf("runs/%d/output.npz", id)
+			default:
+				outKey = fmt.Sprintf("runs/%d/output.h5ad", id)
+			}
 		}
 		var sb int64
 		if outBytes.Valid {
 			sb = outBytes.Int64
 		}
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO runs (id, sample_id, batch_id, batch_order, model, task, arguments, input, state, attempts, artifact_generation, output_key, storage_bytes, error, created_at, finished_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT (id) DO NOTHING`,
-			id, sid, bPtr, boPtr, model, task, jsonOrEmpty(args, "{}"), jsonOrEmpty(inp, "{}"), st, attempts, gen, outKey, sb, errStr.String, parseTS(ca), parseTS(fa)); err != nil {
+			INSERT INTO runs (id, sample_id, batch_id, batch_order, model, task, arguments, input, state, attempts, status, cells, request_bytes, output_bytes, wait_seconds, request_seconds, derive_seconds, artifact_generation, output_key, storage_bytes, error, created_at, finished_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
+			ON CONFLICT (id) DO UPDATE SET
+				cells = EXCLUDED.cells, output_bytes = EXCLUDED.output_bytes,
+				request_seconds = EXCLUDED.request_seconds, derive_seconds = EXCLUDED.derive_seconds,
+				artifact_generation = EXCLUDED.artifact_generation, output_key = EXCLUDED.output_key`,
+			id, sid, bPtr, boPtr, model, task, jsonOrEmpty(args, "{}"), jsonOrEmpty(inp, "{}"), st, attempts,
+			stPtr, cPtr, rbPtr, obPtr, waitSec.Float64, rsPtr, dsPtr, gen, outKey, sb, errStr.String, parseTS(ca), parseTS(fa)); err != nil {
 			return n, err
 		}
 		n++
@@ -557,6 +620,35 @@ func copyOAuthTables(ctx context.Context, db *sql.DB, tx pgx.Tx, counts map[stri
 		}
 		rows.Close()
 		counts["grants"] = n
+	}
+	if tableExists(db, "grant_tokens") {
+		rows, err := db.QueryContext(ctx, `SELECT token_hash, grant_id, kind, expires_at, used_at FROM grant_tokens`)
+		if err != nil {
+			return err
+		}
+		var n int64
+		for rows.Next() {
+			var th []byte
+			var gid, kind string
+			var exp int64
+			var used sql.NullInt64
+			if err := rows.Scan(&th, &gid, &kind, &exp, &used); err != nil {
+				rows.Close()
+				return err
+			}
+			var uPtr *int64
+			if used.Valid {
+				uPtr = &used.Int64
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO grant_tokens (token_hash, grant_id, kind, expires_at, used_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (token_hash) DO NOTHING`,
+				th, gid, kind, exp, uPtr); err != nil {
+				rows.Close()
+				return err
+			}
+			n++
+		}
+		rows.Close()
+		counts["grant_tokens"] = n
 	}
 	return nil
 }
