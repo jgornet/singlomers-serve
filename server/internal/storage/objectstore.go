@@ -18,6 +18,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+	"github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 
 	"github.com/jgornet/singlomers-serve/server/internal/store"
 )
@@ -95,6 +97,19 @@ func newS3Client(cfg BucketConfig) (*s3.Client, *s3.PresignClient) {
 		o.UsePathStyle = cfg.ForcePathStyle ||
 			strings.Contains(cfg.Endpoint, "storage.googleapis.com") ||
 			strings.Contains(cfg.Endpoint, "wasabisys.com")
+		if strings.Contains(cfg.Endpoint, "storage.googleapis.com") {
+			// GCS XML API rejects SigV4 signatures covering Accept-Encoding: identity added by aws-sdk-go-v2.
+			o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
+				return stack.Finalize.Insert(middleware.FinalizeMiddlewareFunc("StripAcceptEncodingForGCS", func(
+					ctx context.Context, in middleware.FinalizeInput, next middleware.FinalizeHandler,
+				) (middleware.FinalizeOutput, middleware.Metadata, error) {
+					if req, ok := in.Request.(*smithyhttp.Request); ok {
+						req.Header.Del("Accept-Encoding")
+					}
+					return next.HandleFinalize(ctx, in)
+				}), "Signing", middleware.Before)
+			})
+		}
 	})
 	return cli, s3.NewPresignClient(cli)
 }
