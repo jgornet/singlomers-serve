@@ -90,29 +90,34 @@ func newS3Client(cfg BucketConfig) (*s3.Client, *s3.PresignClient) {
 		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
 		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
 	}
-	cli := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
+	baseOpts := func(o *s3.Options) {
 		if cfg.Endpoint != "" {
 			o.BaseEndpoint = aws.String(cfg.Endpoint)
 		}
 		o.UsePathStyle = cfg.ForcePathStyle ||
 			strings.Contains(cfg.Endpoint, "storage.googleapis.com") ||
 			strings.Contains(cfg.Endpoint, "wasabisys.com")
-		if strings.Contains(cfg.Endpoint, "storage.googleapis.com") {
-			// GCS XML API rejects SigV4 signatures covering Accept-Encoding: identity added by aws-sdk-go-v2.
-			// Use Add(..., middleware.Before) so it applies cleanly to both normal and presign stacks.
+	}
+	cliOpts := []func(*s3.Options){baseOpts}
+	if strings.Contains(cfg.Endpoint, "storage.googleapis.com") {
+		// GCS XML API rejects SigV4 signatures covering Accept-Encoding: identity added by aws-sdk-go-v2.
+		// Insert right before "Signing" on the normal client; keep presign on a separate clean client.
+		cliOpts = append(cliOpts, func(o *s3.Options) {
 			o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
-				return stack.Finalize.Add(middleware.FinalizeMiddlewareFunc("StripAcceptEncodingForGCS", func(
+				return stack.Finalize.Insert(middleware.FinalizeMiddlewareFunc("StripAcceptEncodingForGCS", func(
 					ctx context.Context, in middleware.FinalizeInput, next middleware.FinalizeHandler,
 				) (middleware.FinalizeOutput, middleware.Metadata, error) {
 					if req, ok := in.Request.(*smithyhttp.Request); ok {
 						req.Header.Del("Accept-Encoding")
 					}
 					return next.HandleFinalize(ctx, in)
-				}), middleware.Before)
+				}), "Signing", middleware.Before)
 			})
-		}
-	})
-	return cli, s3.NewPresignClient(cli)
+		})
+	}
+	cli := s3.NewFromConfig(awsCfg, cliOpts...)
+	presignCli := s3.NewPresignClient(s3.NewFromConfig(awsCfg, baseOpts))
+	return cli, presignCli
 }
 
 func New(cfg Config) (*ObjectStore, error) {
