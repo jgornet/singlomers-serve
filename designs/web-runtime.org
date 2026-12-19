@@ -1,48 +1,59 @@
 #+TITLE: Migrating singlomers-web to a Go control-plane server backed by CloudNativePG, GCS plus Wasabi object storage, and ephemeral Kubernetes Jobs removes Python GIL stalls and isolates scientific compute
 #+DATE: 2026-12-17
-#+STATUS: Final, 2026-12-18: Code changes written (C1 to C28). All 32 questions (Q1 to Q22 plus grill questions Q23 to Q32) are decided and folded (0 open). Stage 1 drafting (dd-draft-peers-of-agy, round 02), Stage 3 grilling (dd-grill-peers-of-agy, round 01, 4/4 active), Stage 4 review rounds 01 and 02 (dd-review-peers-of-agy, 4/4 active in both rounds), and Stage 5 Implementer's read are complete. Architecture: unified Go 1.26 server (web + MCP, 2 replicas, RollingUpdate, 1 elected background leader, dedicated port 8081 internal signer), standalone CloudNativePG PostgreSQL 17 cluster with isolated Wasabi backup bucket, GCS hot working store (HMAC S3 XML API) plus zero-egress Wasabi canonical store (URI staging moved to uri-staging/), ephemeral on-demand Kubernetes Jobs with job-scoped signing endpoint and atomic generation manifests, and 202 Accepted async polling for Job-backed routes; dispatcher.k8s retired. Facts about the code come from =jgornet/singlomers-serve= at =c21b949= (branch =fix/failed-runs=, based on =origin/main= at =d1cf25a=) and =feat/extend-gke-volume= at =72419f9=, read on 2026-12-17 and 2026-12-18. Live latency probes against =https://singlomers.com= ran on 2026-12-17 between 20:39 and 20:43 UTC.
+#+STATUS: Final, 2026-12-19: Implemented, staged, and cut over live on GKE =singlomers-tf= (production =https://singlomers.com= Helm rev 14, Go 1.26 + CloudNativePG PostgreSQL 17 + GCS hot / Wasabi canonical + ephemeral Kubernetes Jobs on =cpu-jobs=). All 32 questions (Q1 to Q22 plus grill questions Q23 to Q32) are decided and folded (0 open). Stage 1 drafting (dd-draft-peers-of-agy, round 02), Stage 3 grilling (dd-grill-peers-of-agy, round 01, 4/4 active), Stage 4 review rounds 01 and 02 (dd-review-peers-of-agy, 4/4 active in both rounds), and Stage 5 Implementer's read are complete. Architecture: unified Go 1.26 server (web + MCP, 2 replicas, RollingUpdate, 1 elected background leader, dedicated port 8081 internal signer), standalone CloudNativePG PostgreSQL 17 cluster with isolated Wasabi backup bucket, GCS hot working store (HMAC S3 XML API) plus zero-egress Wasabi canonical store (URI staging moved to uri-staging/), ephemeral on-demand Kubernetes Jobs with job-scoped signing endpoint and atomic generation manifests, and 202 Accepted async polling for Job-backed routes; dispatcher.k8s retired. Pre-cutover facts came from =jgornet/singlomers-serve= at =c21b949= (branch =fix/failed-runs=, based on =origin/main= at =d1cf25a=) and =feat/extend-gke-volume= at =72419f9=, with baseline probes on 2026-12-17 (20:39 to 20:43 UTC). Post-cutover production probes ran on 2026-12-19 at 01:04 UTC against =https://singlomers.com= at =681e9cd=.
 #+OPTIONS: toc:2 num:nil ^:nil
 #+HTML_HEAD: <link rel="stylesheet" href="file:///Users/jamesgornet/Dropbox/GitHub/orgcss/build/org.css"/>
 
 * Progress
 
-Steps 1 to 10 are implemented and verified on branch =feat/web-runtime= (worktree =worktrees/feat/web-runtime=, branched from =origin/main= at =d1cf25a= with =fix/failed-runs= at =c21b949= and =feat/extend-gke-volume= at =72419f9= merged in =9159437=). Step 11 (live GKE staging verification, pre-seed/delta cutover, and production benchmarks) is pending valid live =gcloud= credentials.
+Steps 1 to 11 are implemented, verified on GKE staging (=singlomers-web-staging=), and cut over live to production (=singlomers-web= / =https://singlomers.com=, Helm revision 14) on branch =feat/web-runtime= (worktree =worktrees/feat/web-runtime=, branched from =origin/main= at =d1cf25a= with =fix/failed-runs= at =c21b949= and =feat/extend-gke-volume= at =72419f9= merged in =9159437=). Hardening fixes discovered during staging and production admin-gate verification are committed through =681e9cd=.
 
-| Step | Scope                                                               | Status  | Commit  |
-|------+---------------------------------------------------------------------+---------+---------|
-| 1    | Phase 0 stabilization on FastAPI chart and =check-chart-runtime.sh=   | done    | =e8f8022= |
-| 2    | Go 1.26 module, PG 17 migrations, =Store=, conflicts, leader election | done    | =5fee3b1= |
-| 3    | Dual GCS/Wasabi =ObjectStore=, manifests, Range =.npy=, sanity, exports | done    | =3a670f2= |
-| 4    | Embedded UI, Go OAuth, unified MCP, =202= routes, =:8081= signer, CLI   | done    | =d5fe647= |
-| 5    | Leader GPU =RunQueue= and =TrainingManager= wired into =main.go=          | done    | =aeb07b9= |
-| 6    | =singlomers-worker= CLI (12 kinds + offline backfill), =worker/= Docker | done    | =61a1693= |
-| 7    | =KubeJobDispatcher=, =ExecDispatcher=, =JobController=, daily GC          | done    | =4a3224b= |
-| 8    | =migrate-sqlite= CLI and =deploy/gke/migrate-web-runtime.sh=            | done    | =cde8463= |
-| 9    | Standalone CNPG, staging values, Go Deployment, retire =mcp=/=disp.=    | done    | =346a65c= |
-| 10   | Svelte =202= polling (9 views), cancel-in-deriving, retry, CI, E2E    | done    | =831a6ee= |
-| 11   | GKE staging verification, pre-seed/delta cutover, and benchmarks    | pending | —       |
+| Step | Scope                                                               | Status | Commit                                             |
+|------+---------------------------------------------------------------------+--------+----------------------------------------------------|
+| 1    | Phase 0 stabilization on FastAPI chart and =check-chart-runtime.sh=   | done   | =e8f8022=                                            |
+| 2    | Go 1.26 module, PG 17 migrations, =Store=, conflicts, leader election | done   | =5fee3b1=                                            |
+| 3    | Dual GCS/Wasabi =ObjectStore=, manifests, Range =.npy=, sanity, exports | done   | =3a670f2=                                            |
+| 4    | Embedded UI, Go OAuth, unified MCP, =202= routes, =:8081= signer, CLI   | done   | =d5fe647=                                            |
+| 5    | Leader GPU =RunQueue= and =TrainingManager= wired into =main.go=          | done   | =aeb07b9=                                            |
+| 6    | =singlomers-worker= CLI (12 kinds + offline backfill), =worker/= Docker | done   | =61a1693=                                            |
+| 7    | =KubeJobDispatcher=, =ExecDispatcher=, =JobController=, daily GC          | done   | =4a3224b=                                            |
+| 8    | =migrate-sqlite= CLI and =deploy/gke/migrate-web-runtime.sh=            | done   | =cde8463=                                            |
+| 9    | Standalone CNPG, staging values, Go Deployment, retire =mcp=/=disp.=    | done   | =346a65c=                                            |
+| 10   | Svelte =202= polling (9 views), cancel-in-deriving, retry, CI, E2E    | done   | =831a6ee=                                            |
+| 11   | GKE staging verification, pre-seed/delta cutover, and benchmarks    | done   | =7e64d17=..=681e9cd= (prod Helm rev 14, staging rev 6) |
 
 ** What has been verified
 
-| Date       | Command                                                                                              | Result                                                                              |
-|------------+------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------|
-| 2026-12-18 | =cd server && test -z "$(gofmt -l .)" && go vet ./... && go test -race -count=1 ./... && go build ...= | Passed: all 16 tested Go packages pass under =-race= against real PostgreSQL 16.      |
-| 2026-12-18 | =cd web && uv run ruff check . && uv run ruff format --check . && uv run pytest=                       | Passed: 0 lint/format errors; 130/130 Python tests pass (incl. worker CLI, skills). |
-| 2026-12-18 | =docker run ... node:22-slim bash -lc "npm ci && npm run check && npm test && npm run build"=          | Passed: =svelte-check= 0 errors/0 warnings, 57/57 Vitest pass, Vite build clean.      |
-| 2026-12-18 | =helm lint= + =check-chart.sh= (prod + staging) + =check-chart-runtime.sh= + =check-chart-limits.sh=         | Passed: all 5 chart and manifest verification checks print =ok=.                      |
-| 2026-12-18 | =uv run python web/e2e/serve.py= Go backend smoke test (PG + FakeS3 + =ExecDispatcher=)                  | Passed: =/live= 200, =/ready= 200, =/= SPA 200, =PUT /api/samples= 202, signer 404.       |
+| Date       | Command / Check                                                                                        | Result                                                                                                                                                                        |
+|------------+--------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| 2026-12-18 | =cd server && test -z "$(gofmt -l .)" && go vet ./... && go test -race -count=1 ./... && go build ...=   | Passed: all 16 tested Go packages pass under =-race= against real PostgreSQL 16.                                                                                                |
+| 2026-12-18 | =cd web && uv run ruff check . && uv run ruff format --check . && uv run pytest=                         | Passed: 0 lint/format errors; 130/130 Python tests pass (incl. worker CLI, skills).                                                                                           |
+| 2026-12-18 | =docker run ... node:22-slim bash -lc "npm ci && npm run check && npm test && npm run build"=            | Passed: =svelte-check= 0 errors/0 warnings, 57/57 Vitest pass, Vite build clean.                                                                                                |
+| 2026-12-18 | =helm lint= + =check-chart.sh= (prod + staging) + =check-chart-runtime.sh= + =check-chart-limits.sh=           | Passed: all 5 chart and manifest verification checks print =ok=.                                                                                                                |
+| 2026-12-18 | =uv run python web/e2e/serve.py= Go backend smoke test (PG + FakeS3 + =ExecDispatcher=)                    | Passed: =/live= 200, =/ready= 200, =/= SPA 200, =PUT /api/samples= 202, signer 404.                                                                                                 |
+| 2026-12-19 | GKE provisioning (=singlomers-tf=, =us-central1-a=)                                                        | Passed: =cpu-jobs= pool (=e2-highmem-4=, 0 to 4), CNPG operator, GCS hot + HMAC, Wasabi buckets + =uri-staging/= lifecycle, =singlomers-web-data= PVC kept.                           |
+| 2026-12-19 | Staging (=singlomers-web-staging=, Helm rev 6): HTTP, OAuth PKCE, MCP, signer, T10, T6, T23              | Passed: T10 rollout handover in 15 s; T23 CNPG backup in 28 s; T6 live =PUT /api/samples= Job autoscaled =cpu-jobs= 0->1, committed sample in 126 s; =:8080= /internal 404.         |
+| 2026-12-19 | Production pre-seed (=preseed-migrate= with FastAPI online, 0 downtime)                                  | Passed in 979.0 s: uploaded 565 Wasabi objects (=samples/*=, =runs/*=); backfilled 422 samples, 143 done runs, 2 done batches to =gs://singlomers-gke-hot=.                         |
+| 2026-12-19 | Production cutover (=migrate-sqlite-pg --verify-manifests=, admin smoke rev 13, live open rev 14)        | Passed: 100% SQLite->PG row parity (422 samples, 146 runs, 2 batches, 3 users, 347 audit events) + 567/567 GCS manifests verified; 13 live models; legacy =default= SA dropped. |
+| 2026-12-19 | Production day-0 CNPG backup (=prod-cutover-backup-1=) + live HTTPS benchmarks on =https://singlomers.com= | Passed: CNPG backup to =s3://singlomers-pg-backups/pg17= completed in 93 s; =/live= p50 75.9 ms / max 126.1 ms; =/api/config= 401 p50 78.7 ms / max 98.8 ms.                        |
 
 Not verified:
 
-- Live GKE Step 11 verification (T6 Numba JIT <15 s in Job pod, T10 live =RollingUpdate= handover, T12 live Job pod kill + recluster safety, T23 CNPG backup/restore drill, live pre-seed/delta cutover, and all 4 production benchmarks in =* Measurement=): blocked locally because =gcloud= auth for =jgornet@caltech.edu= is expired.
-- =docker buildx build --ssh default -f worker/Dockerfile .=: local environment has no SSH agent loaded with =SINGLOMERS_DEPLOY_KEY= for private =singlomers-core= git dependencies.
-- Full Playwright browser run (=cd web/e2e && npx playwright test=): Playwright Chromium binaries are not installed on the local host (configured in =.github/workflows/web.yml= =e2e= job; =web/e2e/serve.py= Go backend path was smoke-tested directly).
+- Live =dispatcher.k8s= Argo CD deletion check: only the GKE =singlomers-tf= context was accessed during Step 11; confirm no live Argo CD =Application/singlomers-web= remains on =dispatcher.k8s= before merging =feat/web-runtime= to =main=.
+- T6 Numba JIT target (<15 s): a warm =cpu-jobs= node benchmark (=numba-jit-bench=) measured =45.622 s= for =sc.tl.umap= because =warmup-numba= currently warms =pynndescent.NNDescent= only and does not compile =umap.umap_.simplicial_set_embedding= epoch kernels; extending =warmup-numba= to run a tiny =sc.tl.umap= pass is a follow-up optimization.
+- T12 live Kubernetes Job pod kill during recluster + safe generation-pointer preservation, and T23 scratch-cluster CNPG restore drill (staging and production CNPG backups both succeeded; full restore into a scratch cluster has not been run yet).
+- Controlled large-scale =web/benchmarks/batch_trial.py= runs (1M-cell embedding, 240M-value Preprocess & QC, 500k-cell classifier fit, and 50-client concurrent load during 2 bulk Jobs).
+- Full Playwright browser run (=cd web/e2e && npx playwright test=): Playwright Chromium binaries are not installed on the local host (configured in =.github/workflows/web.yml= =e2e= job).
 
 ** Where the code differs from the design
 
 1. =web/src/singlomers_web/app.py= falls back to mounting =server/internal/ui/assets/= when =web/src/singlomers_web/static/= is absent, keeping legacy FastAPI test =web/tests/e2e/test_training_e2e.py= green after Vite's =outDir= moved to =server/internal/ui/assets/=.
 2. =.gitignore= adds =server/internal/ui/assets/assets/= so compiled Vite JS/CSS chunks are not tracked in Git while the committed =server/internal/ui/assets/index.html= placeholder stays clean for fresh =go build=.
 3. =server/internal/jobs/controller_test.go= runs =TestT5GoLiveLatencyUnder5msDuringConcurrentTraffic= using a 16-worker keepalive HTTP client sending 200 requests instead of spawning 200 simultaneous cold TCP connections under =-race=.
+4. =server/internal/storage/client.go= disables AWS SDK v2 automatic CRC32 request/response checksums (=WhenRequired=), enables path-style addressing for GCS/Wasabi S3 endpoints, strips =Accept-Encoding= before SigV4 signing on the normal GCS S3 client, and builds a separate clean =s3.PresignClient= so GCS HMAC SigV4 accepts both direct =PutObject= and presigned URLs (=5621a64=, =7f9b5ee=, =fe081f0=).
+5. =server/Dockerfile= and =deploy/helm/singlomers-web/templates/deployment.yaml= specify numeric UID/GID =65532:65532= instead of the symbolic distroless =nonroot= user so Kubernetes =runAsNonRoot: true= admission succeeds (=dcd2951=).
+6. =server/internal/upstream/client.go= parses Token Factory spoke =/v1/models= as a JSON array (=[{"key": "ns/name", "state": ...}]=) and merges it with Switchyard =/v1/models= (={"data": [...]}=) (=681e9cd=).
+7. Production =singlomers-pg-backups= currently uses the existing Wasabi key while a dedicated CNPG-only Wasabi IAM subuser is created as a credential-hygiene follow-up.
 
 * Summary
 
@@ -949,6 +960,25 @@ What the numbers say:
 - TCP connect and TLS handshake stayed at 20 to 85 ms throughout, and Switchyard =/health= on the same Gateway answered 10/10 requests in 123 to 165 ms, ruling out DNS, TLS, and Load Balancer issues.
 - Both =/live= (3.825 s) and unauthenticated =/api/config= 401 (8.410 s and 12.872 s) stalled inside Python =singlomers-web= despite executing 0 SQLite queries and 0 disk reads, proving event-loop or GIL starvation during an active burst that ended around 20:41:48 UTC.
 - What this measurement cannot resolve: which exact run, batch, preprocess, or Numba compile ran in the GKE pod between 20:39 and 20:41 UTC, because =gcloud= credentials were expired during the probe window.
+
+Post-cutover live production probes ran on 2026-12-19 at 01:04 UTC from the same Linux workstation against =https://singlomers.com= (Helm revision 14, 2 Go 1.26 replicas at =681e9cd=, CloudNativePG PostgreSQL 17, GCS =singlomers-gke-hot= + Wasabi =singlomers-gke=), sending 50 sequential HTTP/1.1 keepalive requests per endpoint:
+
+| Endpoint                                         | Status | Samples | p50     | p95      | p99      | Max      | Baseline max (2026-12-17) |
+|--------------------------------------------------+--------+---------+---------+----------+----------+----------+---------------------------|
+| =singlomers-web= =/live=                             | 200    | 50      | 75.9 ms | 95.2 ms  | 118.1 ms | 126.1 ms | 3,825 ms (30x slower)     |
+| =singlomers-web= =/ready= (CNPG =SELECT 1=)            | 200    | 50      | 75.9 ms | 90.3 ms  | 94.3 ms  | 97.8 ms  | —                         |
+| =singlomers-web= =/api/config=                       | 401    | 50      | 78.7 ms | 90.0 ms  | 98.6 ms  | 98.8 ms  | 12,872 ms (130x slower)   |
+| =singlomers-web= =/api/auth/me=                      | 200    | 50      | 79.4 ms | 117.6 ms | 216.1 ms | 217.0 ms | —                         |
+| =singlomers-web= =/.well-known/oauth-auth...-server= | 200    | 50      | 77.3 ms | 88.2 ms  | 90.5 ms  | 92.6 ms  | —                         |
+| Switchyard =/health= (WAN RTT reference)           | 200    | 50      | 75.8 ms | 109.4 ms | 134.8 ms | 140.4 ms | 165 ms                    |
+
+Operational timings recorded on 2026-12-19 during GKE staging and production cutover:
+
+- Staging =RollingUpdate= leader handover (T10): 15 s rollout completion with 0 failed probes.
+- Staging live ephemeral Kubernetes Job (T6 =PUT /api/samples= with cold =cpu-jobs= scale-from-0): 126 s end-to-end (node provision + worker image pull + ingest + GCS column backfill + Wasabi canonical promotion).
+- Staging warm-node Numba UMAP benchmark (=numba-jit-bench=): 45.622 s for =sc.tl.umap= (see =* Progress= for =warmup-numba= follow-up).
+- Production live pre-seed (=preseed-migrate= while FastAPI served traffic): 979.0 s total for 565 Wasabi uploads + 422 samples, 143 runs, and 2 batches backfilled to GCS.
+- CNPG base backups to Wasabi: 28 s in staging (=staging-drill-backup-1=) and 93 s in production (=prod-cutover-backup-1=).
 
 ** Benchmarks
 
