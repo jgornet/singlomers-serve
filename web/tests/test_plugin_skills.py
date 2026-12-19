@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-GOLDEN = ROOT / "mcp" / "internal" / "tools" / "testdata" / "tools.golden.json"
+GOLDEN = ROOT / "server" / "internal" / "mcp" / "tools" / "testdata" / "tools.golden.json"
 SKILLS = ("singlomers-inference", "singlomers-training")
 
 
@@ -46,7 +46,7 @@ def test_t21_skills_and_symlinks() -> None:
 def test_t21_tool_and_field_names_exist() -> None:
     tools = _tools()
     fields = set().union(*tools.values())
-    assert len(tools) == 18
+    assert len(tools) == 19
     for path, text in _texts().items():
         for name in re.findall(r"\bsinglomers_[a-z_]+\b", text):
             assert name in tools, f"{path.name}: no tool {name}"

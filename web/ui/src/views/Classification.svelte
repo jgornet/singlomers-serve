@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Download } from 'lucide-svelte'
-  import { column, fetchClassificationCompare, getJson } from '../lib/api'
+  import { column, downloadAnnotated, fetchClassificationCompare, getJson } from '../lib/api'
   import { categoryPalette, SEQUENTIAL } from '../lib/colors'
   import { countByCategory, fit, singleMap, type Colour, type PlotController } from '../lib/maps'
   import type { ClassificationColorMode, ClassificationCompare, Run, RunView } from '../lib/types'
@@ -15,6 +15,7 @@
 
   let view = $state<RunView | null>(null)
   let error = $state('')
+  let downloading = $state(false)
   let colourMode = $state<ClassificationColorMode>('pred_class')
   let probIndex = $state(0)
   let selection = $state<number[]>([])
@@ -144,6 +145,18 @@
     URL.revokeObjectURL(url)
   }
 
+  async function handleDownloadAnnotated() {
+    error = ''
+    downloading = true
+    try {
+      await downloadAnnotated(`/api/runs/${run.id}/download`)
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : String(cause)
+    } finally {
+      downloading = false
+    }
+  }
+
   $effect(() => {
     if (tissueCanvas) {
       controller = singleMap(tissueCanvas, (cells) => {
@@ -189,10 +202,10 @@
         <Download class="h-4 w-4" />
         Output (.npz, {formatBytes(run.output_bytes)})
       </a>
-      <a class="btn" href={`/api/runs/${run.id}/download`} download>
+      <button type="button" class="btn" disabled={downloading} onclick={handleDownloadAnnotated}>
         <Download class="h-4 w-4" />
-        Annotated h5ad
-      </a>
+        {downloading ? 'Preparing h5ad…' : 'Annotated h5ad'}
+      </button>
       <a class="btn" href={`/api/runs/${run.id}/table.csv`} download>
         <Download class="h-4 w-4" />
         Table (CSV)

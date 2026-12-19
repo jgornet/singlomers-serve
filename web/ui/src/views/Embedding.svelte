@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Download, RefreshCw } from 'lucide-svelte'
-  import { column, getJson, send } from '../lib/api'
+  import { column, downloadAnnotated, getJson, sendOrPoll } from '../lib/api'
   import { categoryPalette, SEQUENTIAL } from '../lib/colors'
   import { countByCategory, fit, linkedMaps, type Colour } from '../lib/maps'
   import type { Run, RunView } from '../lib/types'
@@ -21,6 +21,7 @@
   let selectedGene = $state('')
   let resolution = $state('1.0')
   let recomputing = $state(false)
+  let downloading = $state(false)
 
   let selection = $state<number[]>([])
   let clusterCodes = $state<Uint16Array | null>(null)
@@ -135,7 +136,7 @@
     error = ''
     recomputing = true
     try {
-      await send('POST', `/runs/${run.id}/clusters`, { resolution: value })
+      await sendOrPoll('POST', `/runs/${run.id}/clusters`, { resolution: value })
       const v = await getJson<RunView>(`/runs/${run.id}/view`)
       view = v
       const clusterMeta = v.columns.find((c) => c.name === 'cluster')
@@ -146,6 +147,18 @@
       error = cause instanceof Error ? cause.message : String(cause)
     } finally {
       recomputing = false
+    }
+  }
+
+  async function handleDownloadAnnotated() {
+    error = ''
+    downloading = true
+    try {
+      await downloadAnnotated(`/api/runs/${run.id}/download`)
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : String(cause)
+    } finally {
+      downloading = false
     }
   }
 
@@ -216,10 +229,10 @@
         <Download class="h-4 w-4" />
         Output (.npy, {formatBytes(run.output_bytes)})
       </a>
-      <a class="btn" href={`/api/runs/${run.id}/download`} download>
+      <button type="button" class="btn" disabled={downloading} onclick={handleDownloadAnnotated}>
         <Download class="h-4 w-4" />
-        Annotated h5ad
-      </a>
+        {downloading ? 'Preparing h5ad…' : 'Annotated h5ad'}
+      </button>
       <a class="btn" href={`/api/runs/${run.id}/table.csv`} download>
         <Download class="h-4 w-4" />
         Table (CSV)

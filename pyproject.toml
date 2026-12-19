@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     # The pinned commit names the exact model + Flax ALS training code in the image.
-    "singlomers[jax,sklearn] @ git+ssh://git@github.com/jgornet/singlomers.git@3b1dcc2f8a7cd67615088493587579aae016d67d",
+    "singlomers[jax,sklearn] @ git+ssh://git@github.com/jgornet/singlomers.git@250c4b5f53da4667974525995b55ca293db1d79f",
     "torch>=2.8.0,<2.10.0",
     "jax[cuda12]>=0.8.0,<0.13.0",
     "fastapi>=0.115",

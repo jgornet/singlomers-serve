@@ -1,0 +1,91 @@
+package export_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"math"
+	"strings"
+	"testing"
+
+	"github.com/jgornet/singlomers-serve/server/internal/export"
+	"github.com/jgornet/singlomers-serve/server/internal/storage"
+)
+
+func encodeF32(vals []float32) []byte {
+	var b bytes.Buffer
+	for _, v := range vals {
+		_ = binary.Write(&b, binary.LittleEndian, math.Float32bits(v))
+	}
+	return b.Bytes()
+}
+
+func encodeI32(vals []int32) []byte {
+	var b bytes.Buffer
+	for _, v := range vals {
+		_ = binary.Write(&b, binary.LittleEndian, uint32(v))
+	}
+	return b.Bytes()
+}
+
+func TestT15ExportCSVJSONLAndReport(t *testing.T) {
+	ctx := context.Background()
+	fake := storage.NewFakeS3("singlomers-gke-hot", "singlomers-gke")
+	defer fake.Close()
+
+	obj, err := storage.New(storage.Config{
+		GCSHot: storage.BucketConfig{Bucket: "singlomers-gke-hot", Endpoint: fake.URL(), AccessKeyID: "a", SecretAccessKey: "b", ForcePathStyle: true},
+		Wasabi: storage.BucketConfig{Bucket: "singlomers-gke", Endpoint: fake.URL(), AccessKeyID: "a", SecretAccessKey: "b", ForcePathStyle: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cellIDs, _ := json.Marshal([]string{"c1", "c2"})
+	_ = obj.PutBytes(ctx, "singlomers-gke-hot", "gen/s1/cell_ids.json", cellIDs, "application/json")
+	sm, _ := json.Marshal(storage.SampleManifest{Version: 1, Cells: 2, Genes: 1, CellIDKey: "gen/s1/cell_ids.json"})
+	_ = obj.PutBytes(ctx, "singlomers-gke-hot", "gen/s1/columns/manifest.json", sm, "application/json")
+
+	_ = obj.PutBytes(ctx, "singlomers-gke-hot", "gen/r1/umap_1.bin", encodeF32([]float32{1.25, -0.5}), "application/octet-stream")
+	_ = obj.PutBytes(ctx, "singlomers-gke-hot", "gen/r1/umap_2.bin", encodeF32([]float32{0.5, 2.0}), "application/octet-stream")
+	_ = obj.PutBytes(ctx, "singlomers-gke-hot", "gen/r2/cluster.bin", encodeI32([]int32{0, 1}), "application/octet-stream")
+	_ = obj.PutBytes(ctx, "singlomers-gke-hot", "gen/r2/view.json", []byte(`{"cells":2}`), "application/json")
+	gm, _ := json.Marshal(storage.GenerationManifest{
+		Version: 1, Kind: "run",
+		Files: map[string]string{
+			"umap_1.bin":  "gen/r1/umap_1.bin", // inherited from prior generation
+			"umap_2.bin":  "gen/r1/umap_2.bin",
+			"cluster.bin": "gen/r2/cluster.bin",
+			"view.json":   "gen/r2/view.json",
+		},
+	})
+	_ = obj.PutBytes(ctx, "singlomers-gke-hot", "gen/r2/manifest.json", gm, "application/json")
+
+	in := export.RunExportInput{RunID: 42, Model: "cifm", Task: "embedding", ArtifactGeneration: "r2", SampleArtifactGeneration: "s1"}
+
+	var csvBuf bytes.Buffer
+	if err := export.StreamRunTableCSV(ctx, &csvBuf, nil, obj, in); err != nil {
+		t.Fatal(err)
+	}
+	wantCSV := "cell_id,umap_1,umap_2,cluster\nc1,1.250000,0.500000,0\nc2,-0.500000,2.000000,1\n"
+	if csvBuf.String() != wantCSV {
+		t.Fatalf("CSV mismatch:\ngot:\n%s\nwant:\n%s", csvBuf.String(), wantCSV)
+	}
+
+	var jsonlBuf bytes.Buffer
+	if err := export.StreamRunRecordsJSONL(ctx, &jsonlBuf, obj, in); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(jsonlBuf.String(), `"cell_id":"c2"`) {
+		t.Fatalf("unexpected JSONL: %s", jsonlBuf.String())
+	}
+
+	var mdBuf bytes.Buffer
+	if err := export.WriteRunReportMD(ctx, &mdBuf, obj, in); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(mdBuf.String(), "Run #42") {
+		t.Fatalf("unexpected report.md: %s", mdBuf.String())
+	}
+}

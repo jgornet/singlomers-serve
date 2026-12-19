@@ -1,0 +1,55 @@
+# Isolated GKE staging Helm values (designs/web-runtime.org, consideration 45).
+switchyardURL: "http://switchyard.cedana-token-factory.svc:4000"
+spokeURL: "http://tokenfactory.cedana-token-factory.svc:8090"
+spokeNamespace: "cedana-inference"
+spokeTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+
+replicaCount: 2
+smokeAdminOnly: false
+
+s3:
+  bucket: singlomers-gke-staging
+  prefix: uri-staging
+  endpoint: https://s3.wasabisys.com
+  region: us-east-1
+
+gcsHot:
+  bucket: singlomers-gke-hot-staging
+  endpoint: https://storage.googleapis.com
+  region: us-central1
+
+database:
+  existingSecret: singlomers-pg-app
+
+training:
+  enabled: true
+  trainImage: "us-central1-docker.pkg.dev/caltech-thomson-cifm-retrain/singlomers/singlomers-serve@sha256:1741f2f6b172a0e56a516970ff855eeb0a5fa82e6100db867735f914a5a178ff"
+  s3Prefix: training
+  datasetsS3Prefix: datasets
+  classifiersPrefix: classifiers
+  filestoreNfsServer: ""
+  filestoreNfsPath: "/cedana_csx"
+  filestoreMountPath: "/mnt/cedana-csx"
+  datasetsPrefix: "/mnt/cedana-csx/datasets"
+  xlaCacheDir: "/mnt/cedana-csx/xla-cache"
+  maxGpuSecondsCap: 43200
+  preemptMode: graceful_sigterm
+
+secret:
+  existingSecret: singlomers-web-secrets
+
+auth:
+  required: true
+  existingSecret: singlomers-web-oauth
+  publicURL: "https://staging.singlomers.com"
+  adminGitHubLogins: "jgornet"
+
+ingress:
+  enabled: false
+
+gateway:
+  enabled: true
+  host: staging.singlomers.com
+  existing:
+    name: switchyard-gateway
+    namespace: cedana-token-factory

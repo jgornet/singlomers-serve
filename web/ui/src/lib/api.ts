@@ -30,12 +30,80 @@ async function checked(response: Response): Promise<Response> {
   throw new ApiError(response.status, message)
 }
 
-export async function getJson<T>(path: string): Promise<T> {
-  return (await checked(await fetch(`/api${path}`))).json()
+export async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+  return (await checked(await (signal ? fetch(`/api${path}`, { signal }) : fetch(`/api${path}`)))).json()
+}
+
+export interface CPUJobStatus<T = unknown> {
+  job_id: string
+  kind?: string
+  lane?: string
+  state: 'queued' | 'launching' | 'running' | 'done' | 'failed' | 'cancelled'
+  attempt?: number
+  result?: T
+  http_code?: number
+  error?: string
+  created_at?: string
+  finished_at?: string | null
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+export async function pollJob<T>(
+  jobId: string,
+  signal?: AbortSignal,
+  onState?: (state: CPUJobStatus['state']) => void,
+): Promise<T> {
+  for (let attempt = 0; attempt < 3600; attempt++) {
+    const job = await getJson<CPUJobStatus<T>>(`/jobs/${encodeURIComponent(jobId)}`, signal)
+    onState?.(job.state)
+    if (job.state === 'done') return job.result as T
+    if (job.state === 'failed' || job.state === 'cancelled') {
+      throw new ApiError(job.http_code ?? 500, job.error || `Job ${job.state}`)
+    }
+    await sleepAbortable(Math.min(1000 + attempt * 250, 3000), signal)
+  }
+  throw new ApiError(504, 'Timed out waiting for background job')
+}
+
+export async function downloadAnnotated(path: string, signal?: AbortSignal): Promise<void> {
+  const res = await checked(await fetch(path, { headers: { 'X-Singlomers-Web': '1' }, signal }))
+  if (res.status === 202) {
+    const { job_id } = (await res.json()) as { job_id: string }
+    const done = await pollJob<{ download_url: string }>(job_id, signal)
+    window.location.assign(done.download_url)
+    return
+  }
+  const ct = res.headers.get('content-type') ?? ''
+  if (ct.includes('application/json')) {
+    const { download_url } = (await res.json()) as { download_url: string }
+    window.location.assign(download_url)
+    return
+  }
+  const blob = await res.blob()
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = ''
+  a.click()
+  URL.revokeObjectURL(url)
 }
 
 // Each request that changes state has the header that makes it not a simple request.
-export async function send<T>(method: 'POST' | 'DELETE', path: string, body?: unknown): Promise<T> {
+export async function send<T>(method: 'POST' | 'DELETE', path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = { 'X-Singlomers-Web': '1' }
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   const response = await checked(
@@ -43,10 +111,37 @@ export async function send<T>(method: 'POST' | 'DELETE', path: string, body?: un
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
     }),
   )
   if (response.status === 204) return undefined as T
   return response.json()
+}
+
+// Like send(), but transparently polls GET /api/jobs/{job_id} when the backend returns 202 Accepted.
+export async function sendOrPoll<T>(
+  method: 'POST' | 'DELETE',
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+  onState?: (state: CPUJobStatus['state']) => void,
+): Promise<T> {
+  const headers: Record<string, string> = { 'X-Singlomers-Web': '1' }
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  const response = await checked(
+    await fetch(`/api${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
+    }),
+  )
+  if (response.status === 204) return undefined as T
+  const data = (await response.json()) as Record<string, unknown>
+  if (response.status === 202 && typeof data?.job_id === 'string') {
+    return pollJob<T>(data.job_id, signal, onState)
+  }
+  return data as unknown as T
 }
 
 const ARRAYS = { float32: Float32Array, uint16: Uint16Array } as const
@@ -115,6 +210,8 @@ export function upload(
   type: string,
   minCounts: number | null,
   onProgress: (fraction: number) => void,
+  onState?: (state: CPUJobStatus['state']) => void,
+  signal?: AbortSignal,
 ): Promise<Sample> {
   return new Promise((resolve, reject) => {
     const query = new URLSearchParams({ name })
@@ -122,16 +219,39 @@ export function upload(
     const request = new XMLHttpRequest()
     request.open('PUT', `/api/samples?${query}`)
     request.setRequestHeader('Content-Type', type)
+    request.setRequestHeader('X-Singlomers-Web', '1')
+    const onAbort = () => {
+      request.abort()
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
     request.upload.onprogress = (event) => {
       if (event.lengthComputable) onProgress(event.loaded / event.total)
     }
-    request.onerror = () => reject(new ApiError(0, 'The upload did not reach the backend'))
+    request.onerror = () => {
+      signal?.removeEventListener('abort', onAbort)
+      reject(new ApiError(0, 'The upload did not reach the backend'))
+    }
     request.onload = () => {
+      signal?.removeEventListener('abort', onAbort)
       let answer: Record<string, unknown> | null = null
       try {
         answer = JSON.parse(request.responseText)
       } catch {
         /* not JSON */
+      }
+      if (request.status === 202 && answer && typeof answer.job_id === 'string') {
+        onProgress(1)
+        pollJob<Sample & { sample_id?: string }>(answer.job_id, signal, onState)
+          .then((result) => {
+            if (result && typeof result.id === 'string') return result as Sample
+            if (result && typeof result.sample_id === 'string') {
+              return getJson<Sample>(`/samples/${encodeURIComponent(result.sample_id)}`, signal)
+            }
+            return result as Sample
+          })
+          .then(resolve, reject)
+        return
       }
       if (request.status >= 200 && request.status < 300 && answer) resolve(answer as unknown as Sample)
       else {
@@ -147,6 +267,8 @@ export async function uploadClassifierSkops(
   file: File,
   name: string,
   baseModel?: string,
+  onState?: (state: CPUJobStatus['state']) => void,
+  signal?: AbortSignal,
 ): Promise<ClassifierInfo> {
   const query = new URLSearchParams({ name })
   if (baseModel) query.set('base_model', baseModel)
@@ -155,9 +277,14 @@ export async function uploadClassifierSkops(
       method: 'PUT',
       headers: { 'X-Singlomers-Web': '1', 'Content-Type': 'application/octet-stream' },
       body: file,
+      signal,
     }),
   )
-  return response.json()
+  const data = (await response.json()) as Record<string, unknown>
+  if (response.status === 202 && typeof data?.job_id === 'string') {
+    return pollJob<ClassifierInfo>(data.job_id, signal, onState)
+  }
+  return data as unknown as ClassifierInfo
 }
 
 export async function fetchClassificationCompare(runId: number, obsCol: string): Promise<ClassificationCompare> {

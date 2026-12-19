@@ -35,7 +35,7 @@
   let dirInput: HTMLInputElement | undefined
 
   // 1 file at a time, in pick order. A failed file goes into the summary banner and the queue goes on (open question 3).
-  let queue = $state<{ index: number; total: number; name: string; fraction: number } | null>(null)
+  let queue = $state<{ index: number; total: number; name: string; fraction: number; phase?: string } | null>(null)
   let uploadErrors = $state<{ name: string; message: string }[]>([])
   let uploadedCount = $state(0)
 
@@ -45,9 +45,18 @@
 
   async function sendUpload(name: string, body: Blob, type: string, archive: boolean, index = 0, total = 1) {
     queue = { index, total, name, fraction: 0 }
-    const sample = await upload(name, body, type, archive ? minCounts : null, (fraction) => {
-      if (queue) queue.fraction = fraction
-    })
+    const sample = await upload(
+      name,
+      body,
+      type,
+      archive ? minCounts : null,
+      (fraction) => {
+        if (queue) queue.fraction = fraction
+      },
+      (jobState) => {
+        if (queue) queue.phase = jobState
+      },
+    )
     samples = [sample, ...samples.filter((other) => other.id !== sample.id)]
     selected = sample
     onChanged?.()
@@ -261,7 +270,11 @@
             <div class="h-full bg-accent transition-all" style:width="{Math.round(queue.fraction * 100)}%"></div>
           </div>
           <p class="mt-1 text-xs text-muted-foreground" data-testid="upload-progress">
-            Uploading {queue.index + 1} of {queue.total}: {queue.name} ({Math.round(queue.fraction * 100)}%)
+            {#if queue.phase}
+              Processing {queue.index + 1} of {queue.total}: {queue.name} ({queue.phase})
+            {:else}
+              Uploading {queue.index + 1} of {queue.total}: {queue.name} ({Math.round(queue.fraction * 100)}%)
+            {/if}
           </p>
         </div>
       {/if}

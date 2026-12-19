@@ -177,11 +177,11 @@ INFERENCE_KEY=<key> uv run --project web singlomers-web --switchyard-url "https:
 uv run --project web singlomers-web --endpoint local=http://127.0.0.1:8000
 ```
 
-See `deploy/cluster/README.md` for deploying `singlomers-web` to `dispatcher.k8s` with Argo CD and registering `deploy/token-factory/singlomers-web.yaml` on the GKE Token Factory cluster.
+See `deploy/gke/web.sh` and `designs/web-runtime.org` for deploying the unified Go `singlomers-web` server, standalone CloudNativePG PostgreSQL 17 cluster, and ephemeral `singlomers-worker` Kubernetes Jobs on GKE.
 
 ## Agents: the MCP server and the plugin
 
-`https://singlomers.com/mcp` is a remote MCP server (`mcp/`, the `singlomers-mcp` sidecar of the GKE pod). A client signs in to singlomers.com with Google or GitHub, and the consent page gives it `read` or `read write`. The design is in `designs/agent-mcp.org`.
+`https://singlomers.com/mcp` is a remote MCP server served directly by the unified Go `singlomers-web` control plane (`server/internal/mcp/`). A client signs in to singlomers.com with Google or GitHub, and the consent page gives it `read` or `read write`. The design is in `designs/agent-mcp.org` and `designs/web-runtime.org`.
 
 The plugin `singlomers` connects that server and adds the skills `singlomers-inference` and `singlomers-training` (`skills/`). This repository is its marketplace. Claude Code clones it with your git credentials, so you need read access to `jgornet/singlomers-serve`.
 

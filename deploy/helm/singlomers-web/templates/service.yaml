@@ -10,19 +10,17 @@ spec:
     - name: http
       port: 8080
       targetPort: http
-{{- if .Values.mcp.enabled }}
 ---
-# The Service of singlomers-mcp. It has its own GKE health check on /healthz.
+# Cluster-only internal signer Service on :8081. Never referenced by any external HTTPRoute.
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "sw.name" . }}-mcp
+  name: {{ include "sw.name" . }}-internal
   labels: {{- include "sw.labels" . | nindent 4 }}
 spec:
   type: ClusterIP
   selector: {{- include "sw.selector" . | nindent 4 }}
   ports:
-    - name: mcp
+    - name: internal
       port: 8081
-      targetPort: mcp
-{{- end }}
+      targetPort: internal

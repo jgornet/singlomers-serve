@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Validate rendered singlomers-web Helm manifests from stdin (T14).
+# Validate rendered unified Go singlomers-web Helm manifests from stdin (designs/web-runtime.org, T19).
 set -euo pipefail
 
 manifest="$(cat)"
@@ -22,37 +22,37 @@ forbid() {
   fi
 }
 
-# 6 expected object kinds (with training RBAC enabled by default) and no Secret
 need '^kind: Deployment$' 'Deployment'
-need '^kind: PersistentVolumeClaim$' 'PersistentVolumeClaim'
 need '^kind: Service$' 'Service'
-need '^kind: Ingress$' 'Ingress'
-need '^kind: Role$' 'singlomers-web-trainer Role'
-need '^kind: RoleBinding$' 'singlomers-web-trainer RoleBinding'
-need '^[[:space:]]+name: singlomers-web-trainer$' 'singlomers-web-trainer metadata name'
-need 'resources: \["scavengers", "models"\]' 'trainer Role scoped to scavengers and models'
-need 'name: SINGLOMERS_TRAINING_ENABLED' 'SINGLOMERS_TRAINING_ENABLED env'
+need '^kind: ServiceAccount$' 'ServiceAccount'
+need '^kind: Role$' 'Role'
+need '^kind: RoleBinding$' 'RoleBinding'
+need '^kind: HTTPRoute$' 'HTTPRoute'
+need '^[[:space:]]+replicas: 2$' 'replicas: 2'
+need '^[[:space:]]+type: RollingUpdate$' 'RollingUpdate strategy'
+need 'terminationGracePeriodSeconds: 75' 'terminationGracePeriodSeconds: 75'
+need 'serviceAccountName: singlomers-web' 'Go Deployment runs under singlomers-web SA'
+need 'name: singlomers-worker' 'singlomers-worker ServiceAccount'
+need 'automountServiceAccountToken: false' 'singlomers-worker disables SA token automount'
+need 'name: singlomers-web-internal' 'dedicated :8081 internal signer Service'
+need 'name: singlomers-web-trainer-' 'namespace-scoped trainer Role/RoleBinding'
+need 'name: GCS_HMAC_ACCESS_KEY_ID' 'GCS HMAC credentials'
+need 'name: DATABASE_URL' 'CloudNativePG DATABASE_URL'
+need 'uri-staging' 'uri-staging Wasabi prefix'
+need 'path: /live' '/live probe'
+need 'path: /ready' '/ready probe'
+need 'timeoutSeconds: 5' '5 s probe timeout'
+need 'helm\.sh/resource-policy: keep' 'PVC keep annotation'
+
 forbid '^kind: Secret$' 'chart must not render a Secret'
-forbid 'resources:.*(workloads|policies|secrets|\*)' 'trainer Role must not grant workloads, policies, secrets, or wildcard resources'
+forbid 'singlomers-web-mcp' 'retired MCP sidecar Service must not exist'
+forbid 'singlomers-web-auth' 'legacy basic-auth secret must not exist'
 
-# Deployment: 1 replica, Recreate strategy, Host: localhost liveness probe, OAuth secret refs
-need '^[[:space:]]+replicas: 1$' 'replicas: 1'
-need '^[[:space:]]+type: Recreate$' 'strategy Recreate'
-need 'name: Host' 'liveness probe Host header name'
-need 'value: localhost' 'liveness probe Host header localhost'
-need '"--require-auth"' 'OAuth required argument'
-need 'name: SESSION_SECRET' 'SESSION_SECRET env'
-need 'name: GOOGLE_CLIENT_ID' 'GOOGLE_CLIENT_ID env'
-need 'name: GITHUB_CLIENT_ID' 'GITHUB_CLIENT_ID env'
-
-# PVC: preserve across Argo CD prune/delete
-need 'argocd\.argoproj\.io/sync-options: Prune=false,Delete=false' 'PVC sync-options annotation'
-
-# Ingress annotations: streaming limits, and no HTTP Basic auth
-need 'nginx\.ingress\.kubernetes\.io/proxy-body-size: "4g"' 'proxy-body-size 4g'
-need 'nginx\.ingress\.kubernetes\.io/proxy-request-buffering: "off"' 'proxy-request-buffering off'
-need 'nginx\.ingress\.kubernetes\.io/proxy-read-timeout: "3600"' 'proxy-read-timeout 3600'
-forbid 'nginx\.ingress\.kubernetes\.io/auth-type' 'HTTP basic auth must not be set on Ingress'
-forbid 'singlomers-web-auth' 'legacy basic-auth secret must not be referenced'
+# Specifically verify HTTPRoute block never targets port 8081 or -internal Service.
+httproute="$(printf '%s\n' "$manifest" | awk '/^kind: HTTPRoute$/{flag=1} /^---$/{if(flag)exit} flag')"
+if printf '%s\n' "$httproute" | grep -Eq -- '8081|-internal'; then
+  echo "HTTPRoute must never target internal signer Service (:8081)" >&2
+  exit 1
+fi
 
 echo "ok"

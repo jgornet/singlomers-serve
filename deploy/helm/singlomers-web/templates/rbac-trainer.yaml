@@ -2,7 +2,7 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: singlomers-web-trainer
+  name: singlomers-web-trainer-{{ .Release.Namespace }}
   namespace: {{ .Values.spokeNamespace | default "cedana-inference" }}
   labels: {{- include "sw.labels" . | nindent 4 }}
 rules:
@@ -16,13 +16,13 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: singlomers-web-trainer
+  name: singlomers-web-trainer-{{ .Release.Namespace }}
   namespace: {{ .Values.spokeNamespace | default "cedana-inference" }}
   labels: {{- include "sw.labels" . | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: singlomers-web-trainer
+  name: singlomers-web-trainer-{{ .Release.Namespace }}
 subjects:
   - kind: ServiceAccount
     name: {{ include "sw.serviceAccountName" . }}

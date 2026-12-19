@@ -23,7 +23,7 @@ STATUS_MESSAGES: dict[int, str] = {
     413: "The body is above the limit of Switchyard, or the object is above --max-uri-bytes of the server.",
     422: "The pipeline refused the sample.",
     429: "The quota of the Workload is full, and Switchyard gave no time to wait.",
-    500: "The server has no S3 credentials file.",
+    500: "The server returned an internal error.",
     502: "Switchyard did not reach the server, the GKE Gateway did not reach Switchyard, or S3 refused the server.",
     503: "Switchyard has no place in the queue of the model, or its control plane does not answer.",
     504: "The GKE Gateway closed the connection at GCPBackendPolicy timeoutSec (300 s).",

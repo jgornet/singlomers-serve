@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Download, RefreshCw } from 'lucide-svelte'
-  import { column, getJson, send } from '../lib/api'
+  import { column, downloadAnnotated, getJson, sendOrPoll } from '../lib/api'
   import { categoryPalette, SEQUENTIAL } from '../lib/colors'
   import { clusterRows, downloadText, selectionCsv } from '../lib/cohort'
   import {
@@ -28,6 +28,7 @@
   let selectedGene = $state('')
   let resolution = $state('1.0')
   let recomputing = $state(false)
+  let downloading = $state(false)
   let focused = $state<number | null>(null) // the index of the focused slide in view.samples
   let selection = $state<number[]>([])
   let frame = $state<Frame | null>(null)
@@ -130,7 +131,7 @@
     error = ''
     recomputing = true
     try {
-      await send('POST', `${base}/clusters`, { resolution: value })
+      await sendOrPoll('POST', `${base}/clusters`, { resolution: value })
       const v = await getJson<BatchEmbeddingView>(`${base}/view`)
       clusterCodes = (await column(base, 'cluster', 'uint16', v.cells)) as Uint16Array
       view = v
@@ -138,6 +139,18 @@
       error = cause instanceof Error ? cause.message : String(cause)
     } finally {
       recomputing = false
+    }
+  }
+
+  async function handleDownloadArchive() {
+    error = ''
+    downloading = true
+    try {
+      await downloadAnnotated(`/api/batches/${batch.id}/archive.tar?kind=annotated`)
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : String(cause)
+    } finally {
+      downloading = false
     }
   }
 
@@ -196,10 +209,10 @@
         <Download class="h-4 w-4" />
         Table CSV
       </a>
-      <a class="btn" href={`/api/batches/${batch.id}/archive.tar?kind=annotated`} download>
+      <button type="button" class="btn" disabled={downloading} onclick={handleDownloadArchive}>
         <Download class="h-4 w-4" />
-        Archive
-      </a>
+        {downloading ? 'Preparing archive…' : 'Archive'}
+      </button>
     </div>
   </div>
   {#if error}<div class="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800" role="alert">{error}</div>{/if}

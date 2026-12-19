@@ -1,6 +1,6 @@
 <script lang="ts">
   import { ChevronLeft, ChevronRight, Download, Pause, Play } from 'lucide-svelte'
-  import { column, getJson } from '../lib/api'
+  import { column, downloadAnnotated, getJson } from '../lib/api'
   import { formatClampToken } from '../lib/clamps'
   import { DIVERGING, SEQUENTIAL } from '../lib/colors'
   import { fit, singleMap, type PlotController } from '../lib/maps'
@@ -17,6 +17,7 @@
 
   let view = $state<RunView | null>(null)
   let error = $state('')
+  let downloading = $state(false)
   let query = $state('')
   let sortKey = $state<'model' | 'baseline' | 'gain'>('model')
   let descending = $state(true)
@@ -175,6 +176,18 @@
     }, 900)
     return () => clearInterval(timer)
   })
+
+  async function handleDownloadAnnotated() {
+    error = ''
+    downloading = true
+    try {
+      await downloadAnnotated(`/api/runs/${run.id}/download`)
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : String(cause)
+    } finally {
+      downloading = false
+    }
+  }
 </script>
 
 <div class="space-y-4">
@@ -203,10 +216,10 @@
         <Download class="h-4 w-4" />
         Output (.h5ad, {formatBytes(run.output_bytes)})
       </a>
-      <a class="btn" href={`/api/runs/${run.id}/download`} download>
+      <button type="button" class="btn" disabled={downloading} onclick={handleDownloadAnnotated}>
         <Download class="h-4 w-4" />
-        Annotated h5ad
-      </a>
+        {downloading ? 'Preparing h5ad…' : 'Annotated h5ad'}
+      </button>
       <a class="btn" href={numSteps > 1 ? `/api/runs/${run.id}/table.csv?step=${selectedStep}` : `/api/runs/${run.id}/table.csv`} download>
         <Download class="h-4 w-4" />
         Table (CSV)

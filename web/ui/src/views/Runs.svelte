@@ -1,5 +1,6 @@
 <script lang="ts">
   import { ChevronDown, ChevronRight, Play } from 'lucide-svelte'
+  import { downloadAnnotated } from '../lib/api'
   import {
     batchActions,
     batchSegments,
@@ -10,6 +11,7 @@
     deleteRun,
     refresh,
     retryBatch,
+    retryRun,
     runActions,
     runsRows,
     runState,
@@ -33,6 +35,7 @@
 
   let expandedId = $state<number | null>(null)
   let actionError = $state('')
+  let downloadingRunId = $state<number | null>(null)
   let filter = $state<RunsFilter>('all')
   let openBatches = $state<number[]>([])
   const rows = $derived(runsRows(runState.runs, batchState.batches, filter))
@@ -69,6 +72,18 @@
       onChanged?.()
     } catch (cause) {
       actionError = cause instanceof Error ? cause.message : String(cause)
+    }
+  }
+
+  async function handleDownloadRun(runId: number) {
+    actionError = ''
+    downloadingRunId = runId
+    try {
+      await downloadAnnotated(`/api/runs/${runId}/download`)
+    } catch (cause) {
+      actionError = cause instanceof Error ? cause.message : String(cause)
+    } finally {
+      if (downloadingRunId === runId) downloadingRunId = null
     }
   }
 
@@ -156,14 +171,29 @@
           >
             Open
           </button>
-          <a
-            class="text-sm font-medium text-accent hover:underline"
-            href={`/api/runs/${run.id}/download`}
-            download
-            onclick={(e) => e.stopPropagation()}
+          <button
+            type="button"
+            class="text-sm font-medium text-accent hover:underline disabled:opacity-50"
+            disabled={downloadingRunId === run.id}
+            onclick={(e) => {
+              e.stopPropagation()
+              void handleDownloadRun(run.id)
+            }}
           >
-            Download
-          </a>
+            {downloadingRunId === run.id ? 'Preparing…' : 'Download'}
+          </button>
+        {/if}
+        {#if can.retry}
+          <button
+            type="button"
+            class="text-sm font-medium text-accent hover:underline"
+            onclick={(e) => {
+              e.stopPropagation()
+              void act(() => retryRun(run.id))
+            }}
+          >
+            Retry derive
+          </button>
         {/if}
         {#if can.runAgain}
           <button

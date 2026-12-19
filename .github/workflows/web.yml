@@ -1,16 +1,21 @@
 name: web
 on:
   pull_request:
-    paths: ['web/**', 'mcp/**', 'deploy/**', 'scripts/**', '.github/workflows/web.yml']
+    paths: ['server/**', 'worker/**', 'web/**', 'deploy/**', 'scripts/**', '.github/workflows/web.yml']
   push:
     branches: [main]
-    paths: ['web/**', 'mcp/**', 'deploy/**', 'scripts/**', '.github/workflows/web.yml']
+    paths: ['server/**', 'worker/**', 'web/**', 'deploy/**', 'scripts/**', '.github/workflows/web.yml']
 permissions:
   contents: read
-env:
-  IMAGE: cr.jamesgornet.com/singlomers/singlomers-web
 jobs:
-  backend:
+  server:
+    runs-on: singlomers-linux
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v5
+        with: {go-version-file: server/go.mod, cache-dependency-path: server/go.sum}
+      - run: cd server && test -z "$(gofmt -l .)" && go vet ./... && go test -race ./...
+  worker:
     runs-on: singlomers-linux
     steps:
       - uses: actions/checkout@v5
@@ -19,13 +24,6 @@ jobs:
         with: {ssh-private-key: '${{ secrets.SINGLOMERS_DEPLOY_KEY }}'}
       - run: cd web && uv lock --check
       - run: cd web && uv sync --frozen && uv run ruff check . && uv run ruff format --check . && uv run pytest
-  mcp:
-    runs-on: singlomers-linux
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v5
-        with: {go-version-file: mcp/go.mod, cache-dependency-path: mcp/go.sum}
-      - run: cd mcp && test -z "$(gofmt -l .)" && go vet ./... && go test -race ./...
   ui:
     runs-on: singlomers-linux
     steps:
@@ -33,64 +31,28 @@ jobs:
       - uses: actions/setup-node@v5
         with: {node-version: 22, cache: npm, cache-dependency-path: web/ui/package-lock.json}
       - run: cd web/ui && npm ci && npm run check && npm test && npm run build
-  e2e:
-    runs-on: singlomers-linux
-    steps:
-      - uses: actions/checkout@v5
-      - uses: astral-sh/setup-uv@v6
-      - uses: actions/setup-node@v5
-        with: {node-version: 22, cache: npm, cache-dependency-path: web/ui/package-lock.json}
-      - run: cd web/ui && npm ci && npm run build
-      - uses: webfactory/ssh-agent@v0.9.0
-        with: {ssh-private-key: '${{ secrets.SINGLOMERS_DEPLOY_KEY }}'}
-      - run: cd web && uv sync --frozen && cd e2e && npm ci && npx playwright install --with-deps chromium && npx playwright test
   chart:
     runs-on: singlomers-linux
     steps:
       - uses: actions/checkout@v5
       - uses: azure/setup-helm@v4
-      - run: helm lint deploy/helm/singlomers-web -f deploy/cluster/singlomers-web.yaml
-      - run: helm template singlomers-web deploy/helm/singlomers-web -f deploy/cluster/singlomers-web.yaml | scripts/check-chart.sh
-      - run: scripts/ci-deploy-test.sh
+      - run: helm lint deploy/helm/singlomers-web
+      - run: helm template singlomers-web deploy/helm/singlomers-web -f deploy/gke/singlomers-web.yaml | scripts/check-chart.sh
+      - run: helm template singlomers-web deploy/helm/singlomers-web -f deploy/gke/singlomers-web-staging.yaml -n singlomers-web-staging | scripts/check-chart.sh
+      - run: scripts/check-chart-runtime.sh
       - run: scripts/check-chart-limits.sh
-      - run: scripts/check-chart-mcp.sh
-  image:
+  e2e:
     runs-on: singlomers-linux
+    needs: [server, worker, ui]
     steps:
       - uses: actions/checkout@v5
-      - uses: docker/setup-buildx-action@v3
-        with:
-          driver-opts: network=host
-          buildkitd-config-inline: |
-            [registry."docker.io"]
-              mirrors = ["dockerhub-mirror.arc-runners.svc:5000"]
-            [registry."dockerhub-mirror.arc-runners.svc:5000"]
-              http = true
-      - uses: docker/login-action@v3
-        with: {registry: cr.jamesgornet.com, username: '${{ secrets.HARBOR_USER }}', password: '${{ secrets.HARBOR_TOKEN }}'}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: server/go.mod, cache-dependency-path: server/go.sum}
+      - uses: astral-sh/setup-uv@v6
       - uses: webfactory/ssh-agent@v0.9.0
         with: {ssh-private-key: '${{ secrets.SINGLOMERS_DEPLOY_KEY }}'}
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: web/Dockerfile
-          ssh: default
-          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-          tags: ${{ env.IMAGE }}:${{ github.sha }}
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: mcp/Dockerfile
-          build-args: VERSION=${{ github.sha }}
-          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-          tags: ${{ env.IMAGE }}-mcp:${{ github.sha }}
-  deploy:
-    needs: [backend, mcp, ui, e2e, chart, image]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !failure() && !cancelled()
-    runs-on: singlomers-linux
-    concurrency: {group: deploy-web, cancel-in-progress: false}
-    permissions: {contents: write}
-    steps:
-      - uses: actions/checkout@v5
-        with: {ref: main, fetch-depth: 0}
-      - run: scripts/ci-deploy.sh "$GITHUB_SHA"
+      - uses: actions/setup-node@v5
+        with: {node-version: 22, cache: npm, cache-dependency-path: web/ui/package-lock.json}
+      - run: cd web && uv sync --frozen
+      - run: cd web/ui && npm ci && npm run build
+      - run: cd web/e2e && npm ci && npx playwright install chromium && npx playwright test tests/runtime.spec.ts

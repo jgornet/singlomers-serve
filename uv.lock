@@ -5572,7 +5572,7 @@ wheels = [
 [[package]]
 name = "singlomers"
 version = "0.1.0.dev0"
-source = { git = "ssh://git@github.com/jgornet/singlomers.git?rev=3b1dcc2f8a7cd67615088493587579aae016d67d#3b1dcc2f8a7cd67615088493587579aae016d67d" }
+source = { git = "ssh://git@github.com/jgornet/singlomers.git?rev=250c4b5f53da4667974525995b55ca293db1d79f#250c4b5f53da4667974525995b55ca293db1d79f" }
 dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -5642,7 +5642,7 @@ requires-dist = [
     { name = "moto", extras = ["server"], marker = "extra == 'testing'", specifier = ">=5" },
     { name = "pytest", marker = "extra == 'testing'" },
     { name = "ruff", marker = "extra == 'quality'", specifier = "==0.14.10" },
-    { name = "singlomers", extras = ["jax", "sklearn"], git = "ssh://git@github.com/jgornet/singlomers.git?rev=3b1dcc2f8a7cd67615088493587579aae016d67d" },
+    { name = "singlomers", extras = ["jax", "sklearn"], git = "ssh://git@github.com/jgornet/singlomers.git?rev=250c4b5f53da4667974525995b55ca293db1d79f" },
     { name = "torch", specifier = ">=2.8.0,<2.10.0" },
     { name = "uvicorn", specifier = ">=0.30" },
 ]

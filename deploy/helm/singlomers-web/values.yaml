@@ -1,12 +1,17 @@
 image:
-  repository: cr.jamesgornet.com/singlomers/singlomers-web
-  tag: "0.1.0"
+  repository: us-central1-docker.pkg.dev/caltech-thomson-cifm-retrain/singlomers/singlomers-web
+  tag: "0.2.0"
   pullPolicy: IfNotPresent
+
+workerImage:
+  repository: "" # default: <image.repository>-worker
+  tag: ""        # default: image.tag
 
 imagePullSecrets: []
 
-# 1 replica only: this process owns SQLite web.db and the run queue on the RWO volume.
-replicaCount: 1
+# 2 stateless Go replicas behind RollingUpdate; 1 elected leader coordinates background queues.
+replicaCount: 2
+smokeAdminOnly: false
 
 switchyardURL: "https://switchyard.example.com"
 spokeURL: ""
@@ -14,7 +19,10 @@ spokeNamespace: "cedana-inference"
 spokeTokenFile: ""
 
 serviceAccount:
-  name: "default"
+  name: "singlomers-web"
+
+database:
+  existingSecret: "singlomers-pg-app"
 
 training:
   enabled: true
@@ -28,22 +36,24 @@ training:
   datasetsPrefix: "/mnt/cedana-csx/datasets"
   xlaCacheDir: "/mnt/cedana-csx/xla-cache"
   maxGpuSecondsCap: 43200
-  preemptMode: "criu"
+  preemptMode: "graceful_sigterm"
 
 s3:
-  bucket: ""
-  prefix: "runs"
-  endpoint: ""
-  region: ""
+  bucket: "singlomers-gke"
+  prefix: "uri-staging"
+  endpoint: "https://s3.wasabisys.com"
+  region: "us-east-1"
+
+gcsHot:
+  bucket: "singlomers-gke-hot"
+  endpoint: "https://storage.googleapis.com"
+  region: "us-central1"
 
 secret:
-  # The chart makes no Secret. Create this Secret with kubectl before deploying.
   existingSecret: "singlomers-web-secrets"
 
 auth:
   required: true
-  # Create this Secret with SESSION_SECRET, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,
-  # GITHUB_CLIENT_ID, and GITHUB_CLIENT_SECRET before deploying.
   existingSecret: "singlomers-web-oauth"
   publicURL: ""
   adminEmails: ""
@@ -51,18 +61,17 @@ auth:
   revokedUsers: ""
 
 storage:
-  size: 50Gi
-  storageClass: ""
+  size: 1Ti
+  maxDataBytes: 1000000000000
+  storageClass: "standard-rwo"
 
 ingress:
-  enabled: true
+  enabled: false
   className: nginx
   host: singlomers.example.com
   clusterIssuer: letsencrypt
   annotations: {}
 
-# GKE Gateway API: a Global external Application Load Balancer on a reserved global address
-# with a Google-managed certificate, or attached to an existing Gateway (ingress.enabled: false).
 gateway:
   enabled: false
   className: gke-l7-global-external-managed
@@ -74,29 +83,25 @@ gateway:
     name: ""
     namespace: ""
 
-# The most stored values of the matrix of 1 Preprocess & QC call. A call at 240,000,000 values had a peak of 8,001 MB
-# (designs/qc-and-normalization.org, Measurement, Memory spike). Change it together with resources.limits.memory.
-# The OAuth 2.1 and MCP sidecar singlomers-mcp (designs/agent-mcp.org). GKE only: it needs gateway.enabled for its
-# HTTPRoute rule and auth.existingSecret for SERVER_KEY and MCP_KEY.
-mcp:
-  enabled: false
-  image:
-    repository: ""  # default: <image.repository>-mcp
-    tag: ""         # default: image.tag
-  resources:
-    requests: {cpu: 50m, memory: 64Mi}
-    limits: {memory: 256Mi}
+# Ephemeral Kubernetes CPU Job pool packing (4 x e2-highmem-4 = ~14,000m allocatable after DaemonSets):
+# 2 bulk (3000m each, 2 nodes) + 2 run (1500m each, 1 node) + 2 interactive (1500m each, 1 node) = 6 Jobs on 4 nodes.
+jobs:
+  maxNodes: 4
+  maxConcurrentBulkJobs: 2
+  maxConcurrentRunJobs: 2
+  maxConcurrentInteractiveJobs: 2
+  bulkCpuRequest: "3000m"
+  runCpuRequest: "1500m"
+  interactiveCpuRequest: "1500m"
 
 maxPreprocessNnz: 240000000
-# The most cells of the joint UMAP and Leiden of an embedding batch (above it, a landmark set), and the most labeled
-# cells of a CPU classifier-fit from an embedding batch. Set them with resources.limits.memory
-# (designs/batch-inference.org, Measurement, Results).
 maxBatchEmbeddingCells: 1000000
 maxCpuFitCells: 500000
 
 resources:
   requests:
-    cpu: 500m
-    memory: 1Gi
+    cpu: 100m
+    memory: 128Mi
   limits:
-    memory: 16Gi
+    cpu: 1000m
+    memory: 512Mi
