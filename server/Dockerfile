@@ -19,5 +19,5 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=gobuild /out/singlomers-web /usr/local/bin/singlomers-web
 EXPOSE 8080 8081
-USER nonroot:nonroot
+USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/singlomers-web"]
