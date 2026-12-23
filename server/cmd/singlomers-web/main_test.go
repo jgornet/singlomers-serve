@@ -11,6 +11,7 @@ import (
 	"github.com/jgornet/singlomers-serve/server/internal/leader"
 	"github.com/jgornet/singlomers-serve/server/internal/pgtest"
 	"github.com/jgornet/singlomers-serve/server/internal/queue"
+	"github.com/jgornet/singlomers-serve/server/internal/storage"
 	"github.com/jgornet/singlomers-serve/server/internal/store"
 	"github.com/jgornet/singlomers-serve/server/internal/upstream"
 )
@@ -24,7 +25,18 @@ func TestT3LeaderWiringDispatchesEnqueuedRun(t *testing.T) {
 	if err := st.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	_, _ = pool.Exec(ctx, `INSERT INTO samples (id, name, source, bytes, cells, genes, summary) VALUES ('s1', 's1', 'upload', 10, 2, 2, '{}')`)
+	fake := storage.NewFakeS3("hot", "cold")
+	defer fake.Close()
+	obj, err := storage.New(storage.Config{
+		GCSHot: storage.BucketConfig{Bucket: "hot", Endpoint: fake.URL(), AccessKeyID: "a", SecretAccessKey: "b", ForcePathStyle: true},
+		Wasabi: storage.BucketConfig{Bucket: "cold", Endpoint: fake.URL(), AccessKeyID: "a", SecretAccessKey: "b", ForcePathStyle: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake.Put("hot", "gen/s1-gen/columns/manifest.json", []byte(`{"version":1,"cells":3,"genes":2,"request_key":"gen/s1-gen/request.h5ad"}`))
+	fake.Put("hot", "gen/s1-gen/request.h5ad", []byte("REQUEST"))
+	_, _ = pool.Exec(ctx, `INSERT INTO samples (id, name, source, bytes, cells, genes, summary, artifact_generation) VALUES ('s1', 's1', 'upload', 10, 3, 2, '{}', 's1-gen')`)
 	var runID int64
 	_ = pool.QueryRow(ctx, `INSERT INTO runs (sample_id, model, task, arguments, input, state) VALUES ('s1', 'm1', 'embedding', '{}', '{}', 'queued') RETURNING id`).Scan(&runID)
 
@@ -36,7 +48,7 @@ func TestT3LeaderWiringDispatchesEnqueuedRun(t *testing.T) {
 	defer swy.Close()
 
 	up := upstream.New(upstream.Config{SwitchyardURL: swy.URL, HTTPClient: swy.Client()})
-	rq := queue.New(queue.Config{PollInterval: 30 * time.Millisecond}, st, nil, up)
+	rq := queue.New(queue.Config{PollInterval: 30 * time.Millisecond}, st, obj, up)
 	el := leader.NewElector(pool)
 	go func() {
 		_ = el.RunAsLeader(ctx, func(lCtx context.Context) { rq.Run(lCtx) })

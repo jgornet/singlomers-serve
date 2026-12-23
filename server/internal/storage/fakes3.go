@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -37,7 +38,12 @@ type FakeS3 struct {
 	uploads map[string]*fakeMP
 	nextID  int
 	Server  *httptest.Server
+
+	failPuts atomic.Bool
 }
+
+// FailPuts makes each PutObject call fail until it is called with false.
+func (f *FakeS3) FailPuts(fail bool) { f.failPuts.Store(fail) }
 
 func NewFakeS3(buckets ...string) *FakeS3 {
 	f := &FakeS3{
@@ -118,6 +124,8 @@ func (f *FakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.handleCopy(w, bucket, key, r.Header.Get("X-Amz-Copy-Source"))
 	case r.Method == http.MethodPut:
 		f.handlePut(w, bucket, key, r)
+	case r.Method == http.MethodHead:
+		f.handleHead(w, bucket, key)
 	case r.Method == http.MethodGet:
 		f.handleGet(w, bucket, key, r.Header.Get("Range"))
 	case r.Method == http.MethodDelete:
@@ -148,7 +156,11 @@ func (f *FakeS3) putLocked(bucket, key string, data []byte, ct string) string {
 }
 
 func (f *FakeS3) handlePut(w http.ResponseWriter, bucket, key string, r *http.Request) {
-	body, _ := io.ReadAll(r.Body)
+	body, err := io.ReadAll(r.Body)
+	if err != nil || f.failPuts.Load() { // a short stream stores no object
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 	f.mu.Lock()
 	etag := f.putLocked(bucket, key, body, r.Header.Get("Content-Type"))
 	f.mu.Unlock()
@@ -177,6 +189,20 @@ func (f *FakeS3) handleCopy(w http.ResponseWriter, dstBucket, dstKey, copySource
 	etag := f.putLocked(dstBucket, dstKey, src.Data, src.ContentType)
 	w.Header().Set("Content-Type", "application/xml")
 	_, _ = fmt.Fprintf(w, `<CopyObjectResult><ETag>%s</ETag></CopyObjectResult>`, etag)
+}
+
+func (f *FakeS3) handleHead(w http.ResponseWriter, bucket, key string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	obj, ok := f.buckets[bucket][key]
+	if !ok {
+		w.WriteHeader(http.StatusNotFound) // a HEAD answer has no body
+		return
+	}
+	w.Header().Set("Content-Type", obj.ContentType)
+	w.Header().Set("ETag", obj.ETag)
+	w.Header().Set("Last-Modified", obj.LastMod.UTC().Format(http.TimeFormat))
+	w.Header().Set("Content-Length", strconv.Itoa(len(obj.Data)))
 }
 
 func (f *FakeS3) handleGet(w http.ResponseWriter, bucket, key, rangeHdr string) {

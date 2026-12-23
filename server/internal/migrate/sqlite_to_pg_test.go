@@ -76,7 +76,8 @@ func TestT22SQLiteMigrationSequenceResetManifestParityAndFailedBatchRetry(t *tes
 		GCSHot: storage.BucketConfig{Bucket: "singlomers-gke-hot", Endpoint: fakeS3.URL(), AccessKeyID: "a", SecretAccessKey: "b", ForcePathStyle: true},
 		Wasabi: storage.BucketConfig{Bucket: "singlomers-gke", Endpoint: fakeS3.URL(), AccessKeyID: "a", SecretAccessKey: "b", ForcePathStyle: true},
 	})
-	_ = obj.PutBytes(ctx, obj.GCSBucket(), "gen/backfill-sample-s1/columns/manifest.json", []byte(`{"version":1,"cells":10,"genes":5}`), "application/json")
+	_ = obj.PutBytes(ctx, obj.GCSBucket(), "gen/backfill-sample-s1/columns/manifest.json", []byte(`{"version":1,"cells":10,"genes":5,"request_key":"gen/backfill-sample-s1/request.h5ad"}`), "application/json")
+	_ = obj.PutBytes(ctx, obj.GCSBucket(), "gen/backfill-sample-s1/request.h5ad", []byte("REQUEST"), "application/x-hdf5")
 	_ = obj.PutBytes(ctx, obj.GCSBucket(), "gen/backfill-run-42/manifest.json", []byte(`{"version":1,"kind":"run","files":{"view.json":"gen/backfill-run-42/view.json"}}`), "application/json")
 	_ = obj.PutBytes(ctx, obj.GCSBucket(), "gen/backfill-batch-10/manifest.json", []byte(`{"version":1,"kind":"batch","files":{"view.json":"gen/backfill-batch-10/view.json"}}`), "application/json")
 

@@ -192,6 +192,15 @@ func (s *Store) FailOrRetryRunCAS(ctx context.Context, runID, epoch int64, statu
 	return tag.RowsAffected() == 1, err
 }
 
+// SetRunRequestCAS records the form ("body" or "uri") and the size of the request of a run before its GPU call.
+func (s *Store) SetRunRequestCAS(ctx context.Context, runID, epoch int64, form string, requestBytes int64) (bool, error) {
+	formJSON, _ := json.Marshal(form)
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE runs SET form = $3, request_bytes = $4
+		WHERE id = $1 AND state = 'running' AND dispatch_epoch = $2`, runID, epoch, formJSON, requestBytes)
+	return tag.RowsAffected() == 1, err
+}
+
 // MarkRunCancelledCAS ends a run whose GPU call or wake wait stopped after a cancel request.
 func (s *Store) MarkRunCancelledCAS(ctx context.Context, runID, epoch int64) (bool, error) {
 	tag, err := s.pool.Exec(ctx, `

@@ -105,7 +105,7 @@ func (s *HTTPServer) handleUploadClassifier(w http.ResponseWriter, r *http.Reque
 	uploadID := uuid.New().String()
 	stagingKey := "uri-staging/skops-" + uploadID
 	if s.obj != nil {
-		if err := s.obj.PutStream(r.Context(), s.obj.WasabiBucket(), stagingKey, r.Body, "application/octet-stream"); err != nil {
+		if err := s.obj.PutStream(r.Context(), s.obj.WasabiBucket(), stagingKey, r.Body, r.ContentLength, "application/octet-stream"); err != nil {
 			writeJSONError(w, http.StatusBadGateway, err.Error())
 			return
 		}

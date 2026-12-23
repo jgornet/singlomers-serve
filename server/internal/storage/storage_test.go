@@ -172,3 +172,52 @@ func TestT15ObjectStoreRoutingSignerMultipartPromoteAndRangeNpy(t *testing.T) {
 		t.Fatalf("gene 1 slice unexpected: %v err=%v", g1, err)
 	}
 }
+
+func TestStatAndStreams(t *testing.T) {
+	ctx := context.Background()
+	fake := storage.NewFakeS3("hot", "cold")
+	defer fake.Close()
+	bucket := func(name string) storage.BucketConfig {
+		return storage.BucketConfig{Bucket: name, Endpoint: fake.URL(), AccessKeyID: "a", SecretAccessKey: "b", ForcePathStyle: true}
+	}
+	cache := t.TempDir()
+	obj, err := storage.New(storage.Config{GCSHot: bucket("hot"), Wasabi: bucket("cold"), CacheDir: cache, MaxCache: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := obj.StatObject(ctx, "hot", "none"); !errors.Is(err, storage.ErrObjectNotFound) {
+		t.Fatalf("stat of a missing object: %v", err)
+	}
+	if _, err := obj.GetStream(ctx, "hot", "none"); !errors.Is(err, storage.ErrObjectNotFound) {
+		t.Fatalf("stream of a missing object: %v", err)
+	}
+	fake.Put("hot", "request", []byte("REQUEST"))
+	if info, err := obj.StatObject(ctx, "hot", "request"); err != nil || info.Size != 7 {
+		t.Fatalf("stat: %+v %v", info, err)
+	}
+	body, err := obj.GetStream(ctx, "hot", "request")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(body)
+	body.Close()
+	if string(raw) != "REQUEST" {
+		t.Fatalf("stream: %q", raw)
+	}
+	fake.Put("hot", "request", []byte("NEW")) // a stream does not fill the disk cache
+	if raw, err := obj.GetBytes(ctx, "hot", "request"); err != nil || string(raw) != "NEW" {
+		t.Fatalf("after the stream, GetBytes gives %q %v", raw, err)
+	}
+
+	// io.MultiReader hides the length and the seek, as an HTTP body does.
+	stream := func(text string) io.Reader { return io.MultiReader(bytes.NewReader([]byte(text))) }
+	if err := obj.PutStream(ctx, "cold", "out", stream("OUTPUT"), 6, "application/x-npy"); err != nil {
+		t.Fatal(err)
+	}
+	if data, ct, _ := fake.Get("cold", "out"); string(data) != "OUTPUT" || ct != "application/x-npy" {
+		t.Fatalf("stored %q %s", data, ct)
+	}
+	if err := obj.PutStream(ctx, "cold", "short", stream("OUT"), 6, ""); err == nil || fake.Has("cold", "short") {
+		t.Fatalf("a short stream stored an object: %v", err)
+	}
+}

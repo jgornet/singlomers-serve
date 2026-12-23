@@ -49,12 +49,16 @@ type GPURequest struct {
 	ContentType   string
 }
 
+// OutputSink stores the output of a body-form request. size is -1 when the answer has no Content-Length. It returns the
+// number of bytes that it stored.
+type OutputSink func(body io.Reader, size int64) (int64, error)
+
 type GPUCallResult struct {
 	ContentType string
 	StatusCode  int
 	Cells       *int
 	OutputURI   string // URI form: the output_uri of the receipt
-	OutputBytes int64  // body form: the bytes written to the output writer
+	OutputBytes int64  // body form: the bytes that the sink stored
 	Elapsed     time.Duration
 }
 
@@ -111,9 +115,9 @@ func newUpstreamError(resp *http.Response) *UpstreamError {
 	return out
 }
 
-// CallGPU posts 1 request to a model. The output of a body-form request streams into out. It returns *UpstreamError
+// CallGPU posts 1 request to a model. The output of a body-form request streams into sink. It returns *UpstreamError
 // for a status of 400 or more, and a plain error for a transport fault or an answer that breaks the contract.
-func (c *Client) CallGPU(ctx context.Context, in GPURequest, out io.Writer) (GPUCallResult, error) {
+func (c *Client) CallGPU(ctx context.Context, in GPURequest, sink OutputSink) (GPUCallResult, error) {
 	if c.cfg.SwitchyardURL == "" {
 		return GPUCallResult{}, fmt.Errorf("switchyard URL not configured")
 	}
@@ -161,10 +165,10 @@ func (c *Client) CallGPU(ctx context.Context, in GPURequest, out io.Writer) (GPU
 		err = readReceipt(resp.Body, isJSON, &res)
 	} else if isJSON {
 		err = fmt.Errorf("upstream answered a body-form request with JSON")
-	} else if out == nil {
-		err = fmt.Errorf("a body-form request needs an output writer")
+	} else if sink == nil {
+		err = fmt.Errorf("a body-form request needs an output sink")
 	} else {
-		res.OutputBytes, err = io.Copy(out, resp.Body)
+		res.OutputBytes, err = sink(resp.Body, resp.ContentLength)
 	}
 	res.Elapsed = time.Since(start)
 	return res, err

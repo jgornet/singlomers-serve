@@ -40,7 +40,9 @@ func TestT3QueryDerivationFairnessHandoverAndSmokeHold(t *testing.T) {
 	}
 
 	// 2. Seed sample + 1 pre-cutoff run (held by --smoke-admin-only) + 1 active run.
-	_, _ = pool.Exec(ctx, `INSERT INTO samples (id, name, source, bytes, cells, genes, summary) VALUES ('s1', 's1', 'upload', 10, 2, 2, '{}')`)
+	_, _ = pool.Exec(ctx, `INSERT INTO samples (id, name, source, bytes, cells, genes, summary, artifact_generation) VALUES ('s1', 's1', 'upload', 10, 3, 2, '{}', 's1-gen')`)
+	fakeS3.Put("singlomers-gke-hot", "gen/s1-gen/columns/manifest.json", []byte(`{"version":1,"cells":3,"genes":2,"request_key":"gen/s1-gen/request.h5ad"}`))
+	fakeS3.Put("singlomers-gke-hot", "gen/s1-gen/request.h5ad", []byte("REQUEST"))
 	oldTime := time.Now().UTC().Add(-10 * time.Minute)
 	var oldRunID int64
 	_ = pool.QueryRow(ctx, `

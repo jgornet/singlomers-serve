@@ -6,13 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"os"
 	"sync"
 	"time"
 
+	"github.com/jgornet/singlomers-serve/server/internal/sanity"
 	"github.com/jgornet/singlomers-serve/server/internal/storage"
 	"github.com/jgornet/singlomers-serve/server/internal/store"
 	"github.com/jgornet/singlomers-serve/server/internal/upstream"
@@ -201,6 +204,10 @@ func wakeDelay(err error) (time.Duration, bool) {
 // failure is the status of an error in runs.status, and if a new attempt can repair it. A status of 0 is a fault with
 // no answer, and 502 is an answer that breaks the contract.
 func failure(res upstream.GPUCallResult, err error) (int, bool) {
+	var plan *planError
+	if errors.As(err, &plan) {
+		return plan.status, plan.retryable()
+	}
 	var up *upstream.UpstreamError
 	if errors.As(err, &up) {
 		return up.StatusCode, up.StatusCode >= 500 || up.StatusCode == http.StatusTooManyRequests
@@ -258,9 +265,18 @@ func (q *RunQueue) dispatchOne(leaderCtx context.Context, run store.Run) {
 	defer cancelCall()
 	go q.holdRun(callCtx, cancelCall, run)
 
-	outKey := fmt.Sprintf("runs/%d/e%d/output.h5ad", run.ID, run.DispatchEpoch)
+	plan, err := q.planRun(callCtx, run)
+	if err != nil {
+		if callCtx.Err() != nil {
+			q.stopRun(leaderCtx, run, 0)
+			return
+		}
+		status, retryable := failure(upstream.GPUCallResult{}, err)
+		q.failRun(run, status, err.Error(), retryable)
+		return
+	}
 	res, ok := q.callUntilAwake(leaderCtx, callCtx, run, func(ctx context.Context) (upstream.GPUCallResult, error) {
-		return q.postRun(ctx, run, outKey)
+		return q.postRun(ctx, run, plan)
 	})
 	if !ok {
 		return
@@ -268,16 +284,16 @@ func (q *RunQueue) dispatchOne(leaderCtx context.Context, run store.Run) {
 	deriveSpec, _ := json.Marshal(map[string]any{
 		"run_id":     run.ID,
 		"sample_id":  run.SampleID,
-		"output_key": outKey,
+		"output_key": plan.OutputKey,
 		"task":       run.Task,
 		"model":      run.Model,
 		"allowed_reads": []store.AllowedRead{
-			{Bucket: q.wasabiBucket(), Key: outKey},
-			{Bucket: q.wasabiBucket(), Key: "samples/" + run.SampleID + "/sample.h5ad"},
+			{Bucket: q.wasabiBucket(), Key: plan.OutputKey},
+			{Bucket: q.wasabiBucket(), Key: sampleKey(run.SampleID)},
 		},
 	})
 	_, _, _ = q.store.CompleteGPURunAndEnqueueDeriveCAS(
-		context.Background(), run.ID, run.DispatchEpoch, outKey, res.OutputBytes, res.Cells, res.Elapsed.Seconds(), deriveSpec,
+		context.Background(), run.ID, run.DispatchEpoch, plan.OutputKey, res.OutputBytes, res.Cells, res.Elapsed.Seconds(), deriveSpec,
 	)
 }
 
@@ -340,27 +356,121 @@ func (q *RunQueue) callUntilAwake(
 	}
 }
 
-// postRun is 1 GPU call of a run: it reads the request object, posts it, and writes the output to Wasabi.
-func (q *RunQueue) postRun(ctx context.Context, run store.Run, outKey string) (upstream.GPUCallResult, error) {
-	var sampleGen string
-	_ = q.store.Pool().QueryRow(ctx, `SELECT artifact_generation FROM samples WHERE id = $1`, run.SampleID).Scan(&sampleGen)
-	var body []byte
-	if q.obj != nil && sampleGen != "" {
-		if man, err := q.obj.ReadSampleManifest(ctx, sampleGen); err == nil && man.RequestKey != "" {
-			body, _ = q.obj.GetBytes(ctx, q.obj.GCSBucket(), man.RequestKey)
+// planRun reads the sample, its manifest, the size of the request object and the classifier, plans the dispatch and
+// records it. An object that is missing or not readable is a fault with status 0, so no empty body goes to a GPU.
+func (q *RunQueue) planRun(ctx context.Context, run store.Run) (DispatchPlan, error) {
+	if q.obj == nil {
+		return DispatchPlan{}, &planError{0, "no object store is configured"}
+	}
+	in := planInput{Run: run, WasabiBucket: q.obj.WasabiBucket()}
+	var generation string
+	if err := q.store.Pool().QueryRow(ctx, `SELECT cells, artifact_generation FROM samples WHERE id = $1`, run.SampleID).
+		Scan(&in.SampleCells, &generation); err != nil {
+		return DispatchPlan{}, &planError{0, fmt.Sprintf("read sample %s: %v", run.SampleID, err)}
+	}
+	if item := sanity.CheckCells(run.Task, in.SampleCells); item.Status == sanity.StatusFail {
+		return DispatchPlan{}, &planError{http.StatusBadRequest, item.Message}
+	}
+	if generation == "" {
+		return DispatchPlan{}, &planError{0, fmt.Sprintf("sample %s has no artifact generation", run.SampleID)}
+	}
+	man, err := q.obj.ReadSampleManifest(ctx, generation)
+	if err != nil {
+		return DispatchPlan{}, &planError{0, fmt.Sprintf("read the manifest of sample %s: %v", run.SampleID, err)}
+	}
+	if man.RequestKey == "" {
+		return DispatchPlan{}, &planError{0, fmt.Sprintf("the manifest of sample %s has no request object", run.SampleID)}
+	}
+	request, err := q.obj.StatObject(ctx, q.obj.GCSBucket(), man.RequestKey)
+	if err != nil {
+		return DispatchPlan{}, &planError{0, fmt.Sprintf("read the request object of sample %s: %v", run.SampleID, err)}
+	}
+	in.RequestKey, in.RequestBytes = man.RequestKey, request.Size
+	if sanity.RequestForm(run.Task, request.Size) == formURI {
+		sample, err := q.obj.StatObject(ctx, q.obj.WasabiBucket(), sampleKey(run.SampleID))
+		if err != nil {
+			return DispatchPlan{}, &planError{0, fmt.Sprintf("read the file of sample %s: %v", run.SampleID, err)}
+		}
+		in.SampleBytes = sample.Size
+	}
+	if run.ClassifierID != nil && *run.ClassifierID != "" {
+		in.Classifier = &classifierFile{}
+		if err := q.store.Pool().QueryRow(ctx, `SELECT s3_uri, sha256 FROM classifiers WHERE id = $1`, *run.ClassifierID).
+			Scan(&in.Classifier.S3URI, &in.Classifier.SHA256); err != nil {
+			return DispatchPlan{}, &planError{0, fmt.Sprintf("read classifier %s: %v", *run.ClassifierID, err)}
 		}
 	}
-	var output bytes.Buffer
-	res, err := q.upstream.CallGPU(ctx, upstream.GPURequest{
-		Model: run.Model, Task: run.Task, Query: BuildQueryArgs(run),
-		Body: bytes.NewReader(body), ContentLength: int64(len(body)), ContentType: "application/x-hdf5",
-	}, &output)
-	if err == nil && q.obj != nil && output.Len() > 0 {
-		if putErr := q.obj.PutBytes(ctx, q.obj.WasabiBucket(), outKey, output.Bytes(), "application/x-hdf5"); putErr != nil {
-			err = fmt.Errorf("failed writing output to Wasabi: %w", putErr)
-		}
+	plan, err := planDispatch(in)
+	if err != nil {
+		return DispatchPlan{}, err
 	}
-	return res, err
+	if _, err := q.store.SetRunRequestCAS(ctx, run.ID, run.DispatchEpoch, plan.Form, plan.RequestBytes); err != nil {
+		return DispatchPlan{}, &planError{0, fmt.Sprintf("record the request: %v", err)}
+	}
+	return plan, nil
+}
+
+// postRun is 1 GPU call of a run. It opens the request object again for each call, because a refused call can have
+// read a part of the stream. It returns only after the output is a complete object on Wasabi.
+func (q *RunQueue) postRun(ctx context.Context, run store.Run, plan DispatchPlan) (upstream.GPUCallResult, error) {
+	request := upstream.GPURequest{
+		Model: run.Model, Task: run.Task, Query: BuildQueryArgs(run), ContentType: plan.RequestContentType,
+	}
+	if plan.Form == formURI {
+		request.Body, request.ContentLength = bytes.NewReader(plan.Payload), int64(len(plan.Payload))
+		res, err := q.upstream.CallGPU(ctx, request, nil)
+		if err != nil {
+			return res, err
+		}
+		if err := plan.checkReceipt(res.OutputURI); err != nil {
+			return res, err
+		}
+		output, err := q.obj.StatObject(ctx, q.obj.WasabiBucket(), plan.OutputKey)
+		if err != nil {
+			return res, fmt.Errorf("read the output that the model wrote: %w", err)
+		}
+		if output.Size <= 0 {
+			return res, fmt.Errorf("the model wrote an empty output to %s", plan.OutputURI)
+		}
+		res.OutputBytes = output.Size
+		return res, nil
+	}
+	body, err := q.obj.GetStream(ctx, q.obj.GCSBucket(), plan.RequestKey)
+	if err != nil {
+		return upstream.GPUCallResult{}, &planError{0, fmt.Sprintf("open the request object: %v", err)}
+	}
+	defer body.Close()
+	request.Body, request.ContentLength = body, plan.RequestBytes
+	return q.upstream.CallGPU(ctx, request, func(output io.Reader, size int64) (int64, error) {
+		return q.storeOutput(ctx, plan, output, size)
+	})
+}
+
+// storeOutput streams an output to Wasabi. An answer with no length goes through a temporary file first, because an S3
+// PutObject call needs the length.
+func (q *RunQueue) storeOutput(ctx context.Context, plan DispatchPlan, output io.Reader, size int64) (int64, error) {
+	if size < 0 {
+		spool, err := os.CreateTemp("", "singlomers-output-")
+		if err != nil {
+			return 0, err
+		}
+		defer os.Remove(spool.Name())
+		defer spool.Close()
+		if size, err = io.Copy(spool, output); err != nil {
+			return 0, fmt.Errorf("read the output of the model: %w", err)
+		}
+		if _, err := spool.Seek(0, io.SeekStart); err != nil {
+			return 0, err
+		}
+		output = spool
+	}
+	if size == 0 {
+		return 0, fmt.Errorf("the model returned an empty output")
+	}
+	if err := q.obj.PutStream(ctx, q.obj.WasabiBucket(), plan.OutputKey, output, size, plan.OutputContentType); err != nil {
+		return 0, fmt.Errorf("failed writing output to Wasabi: %w", err)
+	}
+	return size, nil
 }
 
 func (q *RunQueue) wasabiBucket() string {

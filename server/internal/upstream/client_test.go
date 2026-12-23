@@ -13,6 +13,10 @@ import (
 	"time"
 )
 
+func writeTo(w io.Writer) OutputSink {
+	return func(body io.Reader, _ int64) (int64, error) { return io.Copy(w, body) }
+}
+
 func newFake(t *testing.T, handler http.HandlerFunc) *Client {
 	t.Helper()
 	srv := httptest.NewServer(handler)
@@ -40,7 +44,7 @@ func TestCallGPUPostsToTissuePath(t *testing.T) {
 	res, err := c.CallGPU(context.Background(), GPURequest{
 		Model: "ns/m 1", Task: "embedding", Query: url.Values{"gene_key": {"ensembl id"}},
 		Body: io.MultiReader(strings.NewReader("BODY")), ContentLength: 4, ContentType: "application/x-hdf5",
-	}, &out)
+	}, writeTo(&out))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +61,7 @@ func TestCallGPUPostsToTissuePath(t *testing.T) {
 		t.Fatalf("out=%q res=%+v", out.String(), res)
 	}
 	for _, in := range []GPURequest{{Task: "embedding"}, {Model: "m"}} {
-		if _, err := c.CallGPU(context.Background(), in, &out); err == nil {
+		if _, err := c.CallGPU(context.Background(), in, writeTo(&out)); err == nil {
 			t.Fatalf("%+v: an empty model or task must fail", in)
 		}
 	}
@@ -95,7 +99,7 @@ func TestCallGPUCells(t *testing.T) {
 			})
 			res, err := c.CallGPU(context.Background(), GPURequest{
 				Model: "m", Task: "embedding", Body: strings.NewReader("{}"), ContentType: tc.reqType,
-			}, io.Discard)
+			}, writeTo(io.Discard))
 			if (err != nil) != tc.fails {
 				t.Fatalf("err = %v, want failure %v", err, tc.fails)
 			}
@@ -136,7 +140,7 @@ func TestCallGPUUpstreamError(t *testing.T) {
 				w.WriteHeader(tc.status)
 				_, _ = w.Write([]byte(tc.body))
 			})
-			res, err := c.CallGPU(context.Background(), GPURequest{Model: "m", Task: "embedding"}, io.Discard)
+			res, err := c.CallGPU(context.Background(), GPURequest{Model: "m", Task: "embedding"}, writeTo(io.Discard))
 			var up *UpstreamError
 			if !errors.As(err, &up) {
 				t.Fatalf("err = %v (%T)", err, err)
@@ -153,7 +157,7 @@ func TestCallGPUUpstreamError(t *testing.T) {
 		w.WriteHeader(500)
 		_, _ = w.Write(bytes.Repeat([]byte("x"), maxErrorBody+10))
 	})
-	_, err := big.CallGPU(context.Background(), GPURequest{Model: "m", Task: "embedding"}, io.Discard)
+	_, err := big.CallGPU(context.Background(), GPURequest{Model: "m", Task: "embedding"}, writeTo(io.Discard))
 	var up *UpstreamError
 	if !errors.As(err, &up) || len(up.Body) != maxErrorBody {
 		t.Fatalf("an error body keeps at most %d bytes: %d", maxErrorBody, len(up.Body))

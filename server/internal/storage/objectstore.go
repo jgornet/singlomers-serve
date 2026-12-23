@@ -192,7 +192,9 @@ func (o *ObjectStore) PutBytes(ctx context.Context, bucket, key string, data []b
 	return err
 }
 
-func (o *ObjectStore) PutStream(ctx context.Context, bucket, key string, body io.Reader, contentType string) error {
+// PutStream writes an object with 1 PutObject call, so a failed stream leaves no partial object. size is the length of
+// the body, or -1 when it is not known. S3 services can refuse a stream with no length.
+func (o *ObjectStore) PutStream(ctx context.Context, bucket, key string, body io.Reader, size int64, contentType string) error {
 	cli, _, err := o.clientFor(bucket)
 	if err != nil {
 		return err
@@ -201,6 +203,9 @@ func (o *ObjectStore) PutStream(ctx context.Context, bucket, key string, body io
 		Bucket: aws.String(bucket),
 		Key:    aws.String(key),
 		Body:   body,
+	}
+	if size >= 0 {
+		in.ContentLength = aws.Int64(size)
 	}
 	if contentType != "" {
 		in.ContentType = aws.String(contentType)
@@ -238,6 +243,38 @@ func (o *ObjectStore) GetBytes(ctx context.Context, bucket, key string) ([]byte,
 		o.lru.Put(bucket+"/"+key, raw)
 	}
 	return raw, nil
+}
+
+// StatObject reads the size of an object with a HEAD request. ErrObjectNotFound for an object that is not there.
+func (o *ObjectStore) StatObject(ctx context.Context, bucket, key string) (ObjectInfo, error) {
+	cli, _, err := o.clientFor(bucket)
+	if err != nil {
+		return ObjectInfo{}, err
+	}
+	resp, err := cli.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+	if err != nil {
+		if isNotFoundErr(err) {
+			return ObjectInfo{}, ErrObjectNotFound
+		}
+		return ObjectInfo{}, err
+	}
+	return ObjectInfo{Key: key, Size: aws.ToInt64(resp.ContentLength), LastModified: aws.ToTime(resp.LastModified)}, nil
+}
+
+// GetStream opens an object. It does not read or fill the disk cache: a request object has up to 256 MiB.
+func (o *ObjectStore) GetStream(ctx context.Context, bucket, key string) (io.ReadCloser, error) {
+	cli, _, err := o.clientFor(bucket)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := cli.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+	if err != nil {
+		if isNotFoundErr(err) {
+			return nil, ErrObjectNotFound
+		}
+		return nil, err
+	}
+	return resp.Body, nil
 }
 
 func (o *ObjectStore) ReadRangeGCS(ctx context.Context, key string, startByte, endByte int64) ([]byte, error) {

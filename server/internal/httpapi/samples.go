@@ -89,7 +89,7 @@ func (s *HTTPServer) handleUploadSample(w http.ResponseWriter, r *http.Request) 
 	uploadID := uuid.New().String()
 	stagingKey := "uri-staging/upload-" + uploadID
 	if s.obj != nil {
-		if err := s.obj.PutStream(r.Context(), s.obj.WasabiBucket(), stagingKey, r.Body, r.Header.Get("Content-Type")); err != nil {
+		if err := s.obj.PutStream(r.Context(), s.obj.WasabiBucket(), stagingKey, r.Body, r.ContentLength, r.Header.Get("Content-Type")); err != nil {
 			writeJSONError(w, http.StatusBadGateway, "failed to stream upload to Wasabi: "+err.Error())
 			return
 		}
