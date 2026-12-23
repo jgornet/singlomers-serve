@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -197,7 +198,11 @@ func (q *RunQueue) dispatchOne(leaderCtx context.Context, run store.Run) {
 	}
 
 	outKey := fmt.Sprintf("runs/%d/e%d/output.h5ad", run.ID, run.DispatchEpoch)
-	res, err := q.upstream.CallGPU(callCtx, run.Model, run.Task, BuildQueryArgs(run), body, "application/x-hdf5")
+	var output bytes.Buffer
+	res, err := q.upstream.CallGPU(callCtx, upstream.GPURequest{
+		Model: run.Model, Task: run.Task, Query: BuildQueryArgs(run),
+		Body: bytes.NewReader(body), ContentLength: int64(len(body)), ContentType: "application/x-hdf5",
+	}, &output)
 	if err != nil {
 		if q.isCancelRequested(run.ID) {
 			_, _ = q.store.Pool().Exec(context.Background(), `
@@ -215,8 +220,8 @@ func (q *RunQueue) dispatchOne(leaderCtx context.Context, run store.Run) {
 		return
 	}
 
-	if q.obj != nil && len(res.Body) > 0 {
-		if err := q.obj.PutBytes(callCtx, q.obj.WasabiBucket(), outKey, res.Body, "application/x-hdf5"); err != nil {
+	if q.obj != nil && output.Len() > 0 {
+		if err := q.obj.PutBytes(callCtx, q.obj.WasabiBucket(), outKey, output.Bytes(), "application/x-hdf5"); err != nil {
 			_, _ = q.store.FailOrRetryRunCAS(context.Background(), run.ID, run.DispatchEpoch, 502, "failed writing output to Wasabi: "+err.Error(), true, q.cfg.MaxGPUAttempts)
 			return
 		}
@@ -233,7 +238,7 @@ func (q *RunQueue) dispatchOne(leaderCtx context.Context, run store.Run) {
 		},
 	})
 	_, _, _ = q.store.CompleteGPURunAndEnqueueDeriveCAS(
-		context.Background(), run.ID, run.DispatchEpoch, outKey, int64(len(res.Body)), res.Cells, res.Elapsed.Seconds(), deriveSpec,
+		context.Background(), run.ID, run.DispatchEpoch, outKey, res.OutputBytes, res.Cells, res.Elapsed.Seconds(), deriveSpec,
 	)
 }
 

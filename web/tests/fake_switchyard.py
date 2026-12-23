@@ -67,6 +67,8 @@ def make_fake(
             return refusal(401, "invalid_api_key", "an API key is required")
         if model not in aliases:
             return refusal(403, "model_not_allowed", f"the workload may not call {model}")
+        if not path.startswith("v1/tissue/"):  # singlomers-serve has no other task route
+            return JSONResponse({"detail": "Not Found"}, 404)
         if app.state.script:
             status, headers = app.state.script.pop(0)
             code = "capacity_unavailable" if status == 503 else "rate_limit_exceeded" if status == 429 else "error"

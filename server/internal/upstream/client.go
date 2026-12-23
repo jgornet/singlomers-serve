@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -34,29 +35,105 @@ func New(cfg Config) *Client {
 	return &Client{cfg: cfg, http: cli}
 }
 
+// maxErrorBody is the most bytes of an error response that CallGPU keeps.
+const maxErrorBody = 1 << 20
+
+// GPURequest is 1 POST to a tissue task of a model behind Switchyard. Body streams; ContentLength is its size when
+// known. A request whose ContentType is application/json is the URI form, and its answer is a JSON receipt.
+type GPURequest struct {
+	Model         string
+	Task          string
+	Query         url.Values
+	Body          io.Reader
+	ContentLength int64
+	ContentType   string
+}
+
 type GPUCallResult struct {
-	Body        []byte
 	ContentType string
 	StatusCode  int
 	Cells       *int
+	OutputURI   string // URI form: the output_uri of the receipt
+	OutputBytes int64  // body form: the bytes written to the output writer
 	Elapsed     time.Duration
 }
 
-func (c *Client) CallGPU(ctx context.Context, model, task string, query url.Values, body []byte, contentType string) (GPUCallResult, error) {
+// UpstreamError is a response of Switchyard or of the model server with a status of 400 or more.
+type UpstreamError struct {
+	StatusCode int
+	RetryAfter time.Duration // 0 when the header is absent, malformed or in the past
+	Code       string        // error.code of the Switchyard error envelope
+	Body       string
+}
+
+func (e *UpstreamError) Error() string {
+	return fmt.Sprintf("upstream status %d: %s", e.StatusCode, strings.TrimSpace(e.Body))
+}
+
+// taskURL is the path that Switchyard passes through to singlomers-serve: /v1/models/<model>/ + /v1/tissue/<task>.
+func taskURL(base, model, task string) (string, error) {
+	if model == "" || task == "" {
+		return "", fmt.Errorf("model and task are required (model=%q, task=%q)", model, task)
+	}
+	return fmt.Sprintf("%s/v1/models/%s/v1/tissue/%s", strings.TrimRight(base, "/"), url.PathEscape(model), url.PathEscape(task)), nil
+}
+
+// parseRetryAfter reads delta-seconds or an HTTP date (RFC 9110). A value that is neither gives 0.
+func parseRetryAfter(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	if seconds, err := strconv.ParseInt(value, 10, 32); err == nil {
+		return time.Duration(max(seconds, 0)) * time.Second
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		return max(at.Sub(now), 0)
+	}
+	return 0
+}
+
+func newUpstreamError(resp *http.Response) *UpstreamError {
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+	out := &UpstreamError{
+		StatusCode: resp.StatusCode,
+		RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+		Body:       string(raw),
+	}
+	var envelope struct {
+		Error struct {
+			Code any `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &envelope) == nil {
+		out.Code, _ = envelope.Error.Code.(string)
+	}
+	return out
+}
+
+// CallGPU posts 1 request to a model. The output of a body-form request streams into out. It returns *UpstreamError
+// for a status of 400 or more, and a plain error for a transport fault or an answer that breaks the contract.
+func (c *Client) CallGPU(ctx context.Context, in GPURequest, out io.Writer) (GPUCallResult, error) {
 	if c.cfg.SwitchyardURL == "" {
 		return GPUCallResult{}, fmt.Errorf("switchyard URL not configured")
 	}
 	start := time.Now()
-	endpoint := fmt.Sprintf("%s/v1/models/%s/%s", strings.TrimRight(c.cfg.SwitchyardURL, "/"), url.PathEscape(model), url.PathEscape(task))
-	if encoded := query.Encode(); encoded != "" {
-		endpoint += "?" + encoded
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	endpoint, err := taskURL(c.cfg.SwitchyardURL, in.Model, in.Task)
 	if err != nil {
 		return GPUCallResult{}, err
 	}
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
+	if encoded := in.Query.Encode(); encoded != "" {
+		endpoint += "?" + encoded
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, in.Body)
+	if err != nil {
+		return GPUCallResult{}, err
+	}
+	if in.ContentLength > 0 {
+		req.ContentLength = in.ContentLength
+	}
+	if in.ContentType != "" {
+		req.Header.Set("Content-Type", in.ContentType)
 	}
 	if c.cfg.InferenceKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.cfg.InferenceKey)
@@ -66,28 +143,63 @@ func (c *Client) CallGPU(ctx context.Context, model, task string, query url.Valu
 		return GPUCallResult{}, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return GPUCallResult{}, err
-	}
-	out := GPUCallResult{
-		Body:        raw,
-		ContentType: resp.Header.Get("Content-Type"),
-		StatusCode:  resp.StatusCode,
-		Elapsed:     time.Since(start),
-	}
-	if strings.Contains(out.ContentType, "application/json") {
-		var parsed struct {
-			Cells *int `json:"cells"`
-		}
-		if json.Unmarshal(raw, &parsed) == nil {
-			out.Cells = parsed.Cells
-		}
-	}
+	res := GPUCallResult{ContentType: resp.Header.Get("Content-Type"), StatusCode: resp.StatusCode}
 	if resp.StatusCode >= 400 {
-		return out, fmt.Errorf("upstream status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		upErr := newUpstreamError(resp)
+		res.Elapsed = time.Since(start)
+		return res, upErr
 	}
-	return out, nil
+	if header := strings.TrimSpace(resp.Header.Get("x-singlomers-cells")); header != "" {
+		cells, err := strconv.Atoi(header)
+		if err != nil || cells <= 0 {
+			return res, fmt.Errorf("upstream x-singlomers-cells %q is not a positive integer", header)
+		}
+		res.Cells = &cells
+	}
+	isJSON := strings.Contains(res.ContentType, "application/json")
+	if in.ContentType == "application/json" {
+		err = readReceipt(resp.Body, isJSON, &res)
+	} else if isJSON {
+		err = fmt.Errorf("upstream answered a body-form request with JSON")
+	} else if out == nil {
+		err = fmt.Errorf("a body-form request needs an output writer")
+	} else {
+		res.OutputBytes, err = io.Copy(out, resp.Body)
+	}
+	res.Elapsed = time.Since(start)
+	return res, err
+}
+
+// readReceipt reads {"output_uri": ..., "cells": N} of the URI form into res.
+func readReceipt(body io.Reader, isJSON bool, res *GPUCallResult) error {
+	if !isJSON {
+		return fmt.Errorf("upstream answered a URI-form request with content type %q", res.ContentType)
+	}
+	var receipt struct {
+		OutputURI string `json:"output_uri"`
+		Cells     *int   `json:"cells"`
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, maxErrorBody))
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(raw, &receipt); err != nil {
+		return fmt.Errorf("decode upstream receipt: %w", err)
+	}
+	if receipt.OutputURI == "" {
+		return fmt.Errorf("upstream receipt has no output_uri")
+	}
+	if receipt.Cells != nil {
+		if *receipt.Cells <= 0 {
+			return fmt.Errorf("upstream receipt cells %d is not positive", *receipt.Cells)
+		}
+		if res.Cells != nil && *res.Cells != *receipt.Cells {
+			return fmt.Errorf("upstream cell counts conflict: header %d, receipt %d", *res.Cells, *receipt.Cells)
+		}
+		res.Cells = receipt.Cells
+	}
+	res.OutputURI = receipt.OutputURI
+	return nil
 }
 
 func (c *Client) spokeToken() string {

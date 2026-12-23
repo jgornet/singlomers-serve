@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -50,6 +51,10 @@ func TestT3QueryDerivationFairnessHandoverAndSmokeHold(t *testing.T) {
 	holdCh := make(chan struct{})
 	firstStarted := make(chan struct{}, 1)
 	swy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.Path, "/v1/tissue/") { // the contract of singlomers-serve behind Switchyard
+			http.NotFound(w, r)
+			return
+		}
 		cur := concurrent.Add(1)
 		for {
 			prev := maxConcurrent.Load()
