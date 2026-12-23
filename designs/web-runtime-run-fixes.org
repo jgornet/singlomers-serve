@@ -1,0 +1,1074 @@
+#+TITLE: singlomers-web fixes production run routing, Spot wake waits, real worker derivation, and list contracts
+#+DATE: 2026-12-23
+#+STATUS: Final, 2026-12-23: Ready for implementation.
+#+OPTIONS: toc:2 num:nil ^:nil
+#+HTML_HEAD: <link rel="stylesheet" href="file:///Users/jamesgornet/Dropbox/GitHub/orgcss/build/org.css"/>
+
+* Summary
+
+Production runs on =https://singlomers.com= fail after the cutover to the Go 1.26 runtime at commit =c28ec42= (deployed image =681e9cd8=). Live inspection of CloudNativePG (=singlomers-web/singlomers-pg-1=, database =app=) and GKE cluster logs on 2026-12-23 recorded 81 runs with =404 {"detail":"Not Found"}= and 1 run with =503 capacity_unavailable= on 2026-12-21, plus live MCP tool failures on =singlomers_status=. Earlier cutover verification checks in =designs/web-runtime.org= tested upload jobs, leader handover, manifest parity, and health probes, but did not execute end-to-end GPU inference.
+
+This design fixes 5 defects in =singlomers-serve= so single runs, batch runs, derived views, URI-form calls, Spot GPU wakes, and MCP and UI training lists work reliably:
+
+1. *Upstream call.* =upstream.Client.CallGPU= posts to =/v1/models/{model}/v1/tissue/{task}=, reads the =x-singlomers-cells= header, streams request and response bodies, and returns a typed =UpstreamError= carrying =RetryAfter= and =Code= (open question 11).
+2. *Spot wake waits.* =RunQueue= moves a run to state =waiting= on capacity =503= or =429= responses, holds the model slot under the existing lease and epoch, renews the lease during the sleep, and bounds total wait with =--gpu-wake-budget= instead of burning GPU attempts (open questions 1 and 3).
+3. *Admission, dispatch, and outputs.* Check, create, and dispatch share validation, including the 3-cell minimum for =embedding= (open question 9). Dispatch fails closed on storage errors, selects body or URI form from the object size and task (open questions 5 and 6), writes task-specific output keys and media types, records =form= and =request_bytes=, and triggers =derive_batch= transactionally once all batch members finish (open question 10).
+4. *Real worker handlers.* The 7 placeholder handlers in =worker_cli.py= call store-free scientific functions extracted from =derive.py=, =batch_derive.py=, =agent_format.py=, and =training.py=. Go builds attempt-scoped job specs with trusted row data, exact =allowed_reads=, and generation pins so workers keep zero database access.
+5. *List response contracts and training wiring.* =GET /api/training=, =GET /api/datasets=, and =GET /api/classifiers= return their named JSON envelopes (=jobs=, =datasets=, =classifiers=), MCP and UI consumers decode defensively (open question 2), and adjacent classifier registration, recipe matching, and training agent polling are brought into parity (open question 8).
+
+* Background
+
+** What exists today
+
+Production =https://singlomers.com= runs the unified Go 1.26 control plane (=server/cmd/singlomers-web/main.go=) and Python worker image (=worker/Dockerfile=) built from commit =681e9cd8= (identical in code to =main= at =c28ec42=). The reference design is =designs/web-runtime.org=.
+
+A leader-elected =RunQueue= (=server/internal/queue/runqueue.go=) claims 1 queued run per model, reads the sample request object from GCS, posts it to Switchyard through =upstream.Client.CallGPU= (=server/internal/upstream/client.go=), writes the output to Wasabi, and enqueues a =derive_run= row in =cpu_jobs=. =JobController= (=server/internal/jobs/controller.go=) uploads =spec.json= to GCS, launches an ephemeral Kubernetes Job running =singlomers-worker= (=web/src/singlomers_web/worker_cli.py=), verifies =result.json=, promotes staged outputs, and updates PostgreSQL.
+
+Live production data from 2026-12-23 shows 4 distinct failure classes in =runs=:
+
+| Error in production =runs= table                            | Count | Runs and dates                     | Observed cause                                                                       |
+|-----------------------------------------------------------+-------+------------------------------------+--------------------------------------------------------------------------------------|
+| =upstream status 404: {"detail":"Not Found"}=               | 81    | #160-#233, #235-#241 on 2026-12-21 | Go posts to =/v1/models/{model}/{task}= instead of =/v1/models/{model}/v1/tissue/{task}= |
+| =upstream status 503: ... was not ready within 720s; retry= | 1     | #234 on 2026-12-21, =attempts=2=     | Spot A100 wake exceeded =wakeTimeout: 12m= and Go ignored =Retry-After=                  |
+| =502 ... "error sending request"=                           | 2     | #157-#158 on 2026-12-17            | Transient Switchyard-to-pod refusal before Go cutover                                |
+| =the views of an embedding need 3 cells or more...=         | 1     | #80 in batch #1 on 2026-12-17      | Preprocessed sample =9410cda6e67caf2b= had 2 cells                                     |
+
+Live =singlomers-web= logs from 2026-12-21 also show repeated =WARN msg="tool failed" tool=singlomers_status err="json: cannot unmarshal array into Go value of type struct { Jobs ... }"=.
+
+** Why the design changes
+
+Tracing a run from submission through derivation at =c28ec42= exposes defects across every stage of the pipeline:
+
+1. *Routing path.* =upstream/client.go:50= omits =/v1/tissue/=. =singlomers-serve= mounts only =POST /v1/tissue/{task}= (=src/singlomers_serve/app.py:44=). Every run wakes a Spot A100 node for about 9 min and then receives FastAPI's =404= in 0.3 s.
+2. *Wake handling.* =upstream/client.go:87-89= drops =Retry-After= and returns a plain error on =503=. =runqueue.go:213-214= counts every =503= against =MaxGPUAttempts=2= with zero delay. Run #234 exhausted both attempts 2 min before the GPU pod became ready.
+3. *Silent input errors and memory buffering.* =runqueue.go:191-196= discards errors from =ReadSampleManifest= and =GetBytes=, sending an empty body on GCS failure. =objectstore.go:212= buffers full objects with =io.ReadAll= and has no =StatObject= (=HeadObject=) method.
+4. *Missing URI form, classifiers, and typed outputs.* =runqueue.go:199-221= always posts =application/x-hdf5=, never sends =input_uri=, =output_uri=, or =classifier_uri=, never writes =runs.form= or =runs.request_bytes=, and always saves outputs as =output.h5ad= with =application/x-hdf5=. =upstream/client.go:74-80= never parses the =x-singlomers-cells= response header.
+5. *Stubbed worker handlers.* =worker_cli.py:327-427= ignores GPU outputs and writes zero arrays, dummy =b"NPZ"= bytes, and placeholder =view.json= and =agent.json= files for =derive_run=, =derive_batch=, =recluster=, =batch_recluster=, =annotated=, =batch_annotated=, and =cpu_fit=. In addition, =worker_cli.py:47= defines a local =RunFailed= class that does not match =singlomers_web.client.RunFailed= raised by =derive.py=.
+6. *Missing batch completion and classifier propagation.* =httpapi/batches.go:93-139= does not persist =classifier_id= and =handleCheckBatch= returns a stub pass. No code transitions a batch to =deriving= or enqueues =derive_batch= after member runs finish.
+7. *Broken HTTP list envelopes and training gaps.* =httpapi/training.go= returns bare JSON arrays for =/api/training=, =/api/datasets=, and =/api/classifiers=, breaking both MCP tools (=mcp/tools/samples.go:72-77=, =mcp/tools/training.go:25-39,98-104=) and the Svelte UI (=web/ui/src/lib/training.svelte.ts:121-123=, =web/ui/src/views/NewRun.svelte:222=). In addition, =training/manager.go:84= matches ="cpu_classifier"= instead of ="classifier-fit"=, =jobs/controller.go= never inserts =classifiers= rows on =validate_skops= or =cpu_fit=, and =GET /api/training/{id}/agent= is unregistered.
+
+Shipping only the URL path fix without replacing the worker stubs would mark production runs =done= with zero-filled views (open question 4).
+
+* Architecture
+
+The component boundaries of =designs/web-runtime.org= stay intact. Go owns PostgreSQL state, leader election, Switchyard dispatch, object-store authorization, and Job orchestration. Python workers own scientific computation in disposable workspaces with job-scoped signed URLs and zero database credentials.
+
+** Components
+
+#+begin_src mermaid :file web-runtime-run-fixes-components.png :cmdline --scale 5
+flowchart LR
+    UI["Svelte UI and MCP tools"]
+    subgraph Web["singlomers-web Go control plane"]
+        API["httpapi<br/>admission and envelopes"]
+        RQ["RunQueue<br/>plan, wait loop, dispatch"]
+        UP["upstream.Client<br/>/v1/tissue/{task} + stream"]
+        JC["JobController<br/>spec builders + batch trigger"]
+        SIG["Internal signer :8081"]
+        OBJ["ObjectStore<br/>StatObject + stream"]
+    end
+    PG[("CloudNativePG<br/>runs, batches, cpu_jobs")]
+    GCS[("GCS hot bucket<br/>gen/ and cpu-jobs/")]
+    WAS[("Wasabi S3<br/>samples/ and runs/")]
+    SW["Switchyard +<br/>singlomers-serve GPU"]
+    WK["K8s Job worker<br/>store-free derive.py"]
+
+    UI -->|"HTTP + /mcp"| API
+    API --> PG
+    RQ --> PG
+    RQ --> OBJ
+    RQ -->|"POST /v1/models/m/v1/tissue/t"| UP
+    UP --> SW
+    SW -.->|"URI read and write"| WAS
+    JC --> PG
+    JC --> OBJ
+    JC -->|"launch Job"| WK
+    WK -->|"sign URLs"| SIG
+    SIG --> OBJ
+    WK -.->|"signed GET and PUT"| GCS
+    WK -.->|"signed GET and PUT"| WAS
+    OBJ --> GCS
+    OBJ --> WAS
+#+end_src
+
+#+ATTR_ORG: :width 100%
+#+RESULTS:
+[[file:web-runtime-run-fixes-components.png]]
+
+** End-to-end flow
+
+The sequence diagram traces 1 URI-form classification run that wakes a parked Spot GPU replica, waits on =503 Retry-After=, verifies the Wasabi =output.npz=, derives real artifacts in a worker Job, and publishes the batch cohort when the final member completes.
+
+#+begin_src mermaid :file web-runtime-run-fixes-flow.png :cmdline --scale 5
+sequenceDiagram
+    participant C as Client or MCP
+    participant A as httpapi
+    participant Q as RunQueue
+    participant P as PostgreSQL
+    participant O as ObjectStore
+    participant S as Switchyard and GPU
+    participant J as JobController
+    participant W as Worker Job
+
+    C->>A: POST /api/batches
+    A->>P: validate and insert batch + queued member runs
+    Q->>P: ClaimNextRun (epoch e, lease)
+    Q->>O: StatObject sample and manifest
+    Q->>P: record form=uri and request_bytes
+    Q->>S: POST /v1/models/m/v1/tissue/classification
+    S-->>Q: 503 capacity_unavailable Retry-After 15
+    Q->>P: SetRunWaitingCAS (running to waiting)
+    Note over Q: sleep 15 s while renewing lease
+    Q->>P: ResumeRunCAS (waiting to running, wait_seconds)
+    Q->>S: POST /v1/models/m/v1/tissue/classification
+    S->>O: read sample.h5ad + classifier.skops, write output.npz
+    S-->>Q: 200 JSON receipt with output_uri and cells
+    Q->>O: StatObject output.npz on Wasabi
+    Q->>P: CompleteGPURunAndEnqueueDeriveCAS (derive_run spec)
+    J->>W: launch K8s Job with signed spec.json
+    W->>O: signed GET sample + output.npz, PUT gen/ files + manifest.json + result.json
+    J->>P: ApplyJobResultCAS (run done + batch completion trigger)
+#+end_src
+
+#+ATTR_ORG: :width 100%
+#+RESULTS:
+[[file:web-runtime-run-fixes-flow.png]]
+
+** Types and interfaces
+
+#+begin_src mermaid :file web-runtime-run-fixes-types.png :cmdline --scale 5
+classDiagram
+    class UpstreamClient {
+        server/internal/upstream, changed
+        taskURL(base, model, task) string [new]
+        CallGPU(ctx, req, outWriter) GPUCallResult [changed]
+    }
+    class UpstreamError {
+        server/internal/upstream, new
+        StatusCode int [new]
+        RetryAfter time.Duration [new]
+        Code string [new]
+        Body string [new]
+    }
+    class DispatchPlan {
+        server/internal/queue, new
+        Form string [new]
+        RequestContentType string [new]
+        OutputKey string [new]
+        OutputContentType string [new]
+        RequestBytes int64 [new]
+        URIPayload map [new]
+    }
+    class ObjectStore {
+        server/internal/storage, changed
+        StatObject(ctx, bucket, key) ObjectInfo [new]
+        GetStream(ctx, bucket, key) ReadCloser [new]
+        PutStream(ctx, bucket, key, r, ct) error
+    }
+    class SpecBuilder {
+        server/internal/store, new
+        BuildDeriveRunSpec(run, sample) json [new]
+        BuildDeriveBatchSpec(batch, members) json [new]
+        BuildReclusterSpec(run, priorGen) json [new]
+        BuildAnnotatedSpec(run, gens) json [new]
+        BuildCPUFitSpec(tjob, inputs) json [new]
+    }
+    class WorkerCLI {
+        web/src/singlomers_web, changed
+        dispatch_kind(kind, spec, signer) [changed]
+        derive_run_from_paths(run, sample, dir) [new]
+        derive_batch_from_paths(batch, members, dir) [new]
+    }
+    UpstreamClient ..> UpstreamError : returns
+    DispatchPlan ..> ObjectStore : uses
+    SpecBuilder ..> WorkerCLI : produces spec for
+    style UpstreamClient fill:#fff2cc,stroke:#b8860b,color:#000
+    style UpstreamError fill:#d9f2d9,stroke:#2d7a2d,color:#000
+    style DispatchPlan fill:#d9f2d9,stroke:#2d7a2d,color:#000
+    style ObjectStore fill:#fff2cc,stroke:#b8860b,color:#000
+    style SpecBuilder fill:#d9f2d9,stroke:#2d7a2d,color:#000
+    style WorkerCLI fill:#fff2cc,stroke:#b8860b,color:#000
+#+end_src
+
+#+ATTR_ORG: :width 100%
+#+RESULTS:
+[[file:web-runtime-run-fixes-types.png]]
+
+Legend: green boxes mark new types or modules, yellow boxes mark changed types or modules, and tags mark =[new]= or =[changed]= members.
+
+** Schema and messages
+
+The primary design needs no PostgreSQL schema migration because =runs.state= has no =CHECK= constraint and =runs.wait_seconds=, =runs.form=, =runs.request_bytes=, and =batches.classifier_id= already exist in =001_init.sql=.
+
+#+begin_src mermaid :file web-runtime-run-fixes-schema.png :cmdline --scale 5
+erDiagram
+    runs {
+        bigint id PK "unchanged"
+        text state "CHANGED: uses waiting state"
+        jsonb form "CHANGED: populated body or uri"
+        bigint request_bytes "CHANGED: populated before GPU POST"
+        text output_key "CHANGED: output.npy, output.h5ad, or output.npz"
+        double wait_seconds "CHANGED: incremented on ResumeRunCAS"
+        text classifier_id "unchanged"
+    }
+    batches {
+        bigint id PK "unchanged"
+        text classifier_id "CHANGED: persisted on create"
+        text state "CHANGED: transitions to deriving via trigger"
+    }
+    cpu_jobs {
+        uuid id PK "unchanged"
+        text kind "unchanged"
+        jsonb spec "CHANGED: versioned trusted row snapshot + allowed_reads"
+        text state "unchanged"
+    }
+    classifiers {
+        text id PK "unchanged"
+        text s3_uri "CHANGED: populated on validate_skops and cpu_fit"
+        text sha256 "CHANGED: populated on validate_skops and cpu_fit"
+    }
+    batches ||--o{ runs : contains
+    runs ||--o{ cpu_jobs : derives
+    classifiers ||--o{ runs : classifies
+#+end_src
+
+#+ATTR_ORG: :width 100%
+#+RESULTS:
+[[file:web-runtime-run-fixes-schema.png]]
+
+** Run states
+
+#+begin_src mermaid :file web-runtime-run-fixes-states.png :cmdline --scale 5
+stateDiagram-v2
+    [*] --> queued : POST /api/runs
+    queued --> running : ClaimNextRun (epoch + 1)
+    queued --> cancelled : CancelRunTx
+    running --> waiting : 503 or 429 capacity (SetRunWaitingCAS)
+    waiting --> running : timer elapsed (ResumeRunCAS)
+    waiting --> queued : leader SIGTERM or lease expiry
+    waiting --> cancelled : CancelRunTx
+    running --> failed : wake budget exceeded
+    running --> queued : retryable 5xx or transport (attempts < max)
+    running --> failed : 4xx, terminal error, or max attempts
+    running --> cancelled : CancelRunTx
+    running --> deriving : GPU 200 + verified artifact
+    deriving --> done : derive_run ok
+    deriving --> failed : derive_run error or OOM
+    deriving --> cancelled : CancelRunTx
+    failed --> queued : POST /api/runs/id/retry (no output_key)
+    cancelled --> queued : POST /api/runs/id/retry (no output_key)
+    failed --> deriving : POST /api/runs/id/retry (has output_key)
+    cancelled --> deriving : POST /api/runs/id/retry (has output_key)
+#+end_src
+
+#+ATTR_ORG: :width 100%
+#+RESULTS:
+[[file:web-runtime-run-fixes-states.png]]
+
+* Goals and non-goals
+
+** Goals
+
+1. A run on a parked model completes with =attempts = 1= and =wait_seconds > 0= when the GPU wakes within the wake budget, and cancels promptly while waiting.
+2. No run calls Switchyard when its sample is missing, its GCS or Wasabi artifact is unreadable, its arguments are invalid, or an =embedding= sample has fewer than 3 cells.
+3. =embedding= and =simulation= succeed in body and URI forms, =classification= succeeds in URI form, and each stores task-typed outputs (=output.npy=, =output.h5ad=, =output.npz=) and records =cells=, =form=, and =request_bytes=.
+4. Payloads above =256 MiB= and classification runs use the S3 URI form with server-generated URIs and verified classifier digests.
+5. =derive_run=, =derive_batch=, =recluster=, =batch_recluster=, =annotated=, =batch_annotated=, and =cpu_fit= produce real scientific artifacts matching the legacy Python pipeline and readable by Go's column, view, and export routes.
+6. Batches transition automatically to =deriving= and =done= (or =failed= or =cancelled=) once all member runs settle, with at most 1 active =derive_batch= Job.
+7. =singlomers_status=, =singlomers_get_training=, and =singlomers_list_training_resources= succeed, and the Svelte UI Training page and =NewRun= classifier selector display rows.
+8. Every fix has a unit or integration test that fails on =c28ec42= and passes after the fix.
+9. Rollout follows a gated staging pass, an admin-only production canary, and explicit operator recovery for historical failed runs.
+
+** Non-goals
+
+- Changes to =singlomers-serve= GPU inference endpoints or Switchyard routing behavior.
+- Changes to the Kubernetes Job isolation model, signer port =:8081=, or the worker zero-database contract.
+- New model deployment, undeployment, training-job deletion routes, or GPU training recipe redesigns (open question 8).
+- Redesign of the two-level user and batch fairness ring or authentication flows.
+
+* Design
+
+** Upstream client and streaming
+
+=server/internal/upstream/client.go= adds a single helper =taskURL(base, model, task)= that builds =<base>/v1/models/<url.PathEscape(model)>/v1/tissue/<url.PathEscape(task)>= (consideration 1). =CallGPU= validates that =model= and =task= are non-empty, sends =Authorization: Bearer <key>= when configured, encodes query parameters, and streams the request body from an =io.Reader= with explicit =ContentLength= when known (open question 11).
+
+On HTTP =200=, =CallGPU= parses =x-singlomers-cells= when present and positive. For JSON URI receipts, =CallGPU= parses ={"output_uri": ..., "cells": N}= and rejects conflicting header and JSON counts. For body-form responses, =CallGPU= streams the response body directly into a caller-supplied =io.Writer= (or =ObjectStore.PutStream= pipe) instead of buffering with =io.ReadAll= (open question 11, consideration 11).
+
+On status =400= or higher, =CallGPU= reads up to =1 MiB= of the error body and returns =*UpstreamError= with fields =StatusCode=, =RetryAfter=, =Code=, and =Body=. =RetryAfter= parses integer delta-seconds or RFC 7231 HTTP dates. =Code= extracts =error.code= when the response matches Switchyard's JSON error envelope.
+
+** Admission and pre-flight validation
+
+A shared validator in =server/internal/httpapi= and =server/internal/sanity/sanity.go= serves =POST /api/runs/check=, =POST /api/runs=, =POST /api/batches/check=, =POST /api/batches=, and a final guard in =RunQueue.dispatchOne=.
+
+- For =embedding= runs, the validator requires =sample.cells >= 3= (open question 9, consideration 4). =/api/runs/check= reports a failed check item, =POST /api/runs= returns HTTP =400=, =POST /api/batches/check= flags the failing member, and =dispatchOne= fails any pre-existing queued 2-cell embedding run without calling Switchyard.
+- =POST /api/batches= accepts both =members= and =sample_ids= plus =input_policy=, rejects empty batches and duplicate sample IDs, and persists =classifier_id= on both =batches= and each inserted member row in =runs= (consideration 6).
+- =POST /api/runs= and =POST /api/batches= verify that a supplied =classifier_id= exists in =classifiers= and has a non-empty =s3_uri= and =sha256=.
+
+** Spot GPU wake wait loop
+
+The body is written for an in-process hold in =RunQueue.dispatchOne= (open question 1, consideration 2). When =CallGPU= returns an =*UpstreamError= with =StatusCode= =503= or =429=, =dispatchOne= treats the error as a capacity wait when either =RetryAfter > 0= or =Code == "capacity_unavailable"= (open question 3).
+
+1. Compute =delay = clamp(RetryAfter, 1 s, 60 s)=. When =RetryAfter == 0= and =Code == "capacity_unavailable"=, use a =15 s= default wait with jitter (open question 3).
+2. Track elapsed wake time against persisted =runs.wait_seconds + postDuration + delay= (open question 12, consideration 27). Note that =runs.wait_seconds= now records total wake wait including both Switchyard capacity POST holds and sleep delays rather than only sleep delays (consideration 31). When that total exceeds =gpuWakeBudget= (default =30 min=, flag =--gpu-wake-budget=), fail the run from =running= via =FailOrRetryRunCAS= with =retryable = false= and status =503= or =429=, keeping =attempts = 1=.
+3. Bound every =CallGPU= request context (including the initial POST after claim or leader handover when =wait_seconds > 0=) to =min(3600 s, remainingWakeBudget + 10 min)= so a slow wake cannot hang past the wake budget plus compute grace while normal GPU compute still finishes (open question 12).
+4. Call =store.SetRunWaitingCAS(ctx, run.ID, run.DispatchEpoch, postDuration.Seconds())= to transition =state= from =running= to =waiting= under the same =dispatch_epoch= and active lease while persisting the elapsed Switchyard POST hold duration into =wait_seconds= (consideration 27).
+5. Sleep on a timer selecting on =callCtx.Done()= while the lease-renewal goroutine keeps renewing =lease_until= and polling =cancel_requested=.
+6. Call =store.ResumeRunCAS(ctx, run.ID, run.DispatchEpoch, delay.Seconds())= to transition =waiting= back to =running= and add =delay= to =wait_seconds=. For body-form runs, open a fresh =ObjectStore.GetStream= with =ContentLength= from =StatObject= before repeating the GPU POST (consideration 23).
+
+All other =5xx= responses and transport errors keep bounded attempt-based retry via =FailOrRetryRunCAS= up to =--max-gpu-attempts= (default =2=). All =4xx= responses except =429= fail immediately on attempt 1.
+
+=RenewRunLease=, =RequeueRunPlannedCAS= (also flushing any unsaved wake elapsed time into =wait_seconds=), and =RecoverExpiredRunLeases= in =server/internal/store/queue.go= are extended to match =state IN ('running', 'waiting')= so leader SIGTERM handovers and lease expirations work identically during a wake (consideration 8). An unplanned hard leader crash mid-POST can lose at most 1 Switchyard hold (=<= 720 s=) from =wait_seconds= while consuming 1 GPU attempt on recovery. =CancelRunTx= already accepts =waiting= runs (=store/queue.go:432-473=).
+
+** Dispatch plan, storage streaming, and typed outputs
+
+=ObjectStore= adds =StatObject(ctx, bucket, key)= using S3 =HeadObject= and =GetStream(ctx, bucket, key)= returning an =io.ReadCloser= without loading request objects into the disk LRU (open question 11, consideration 11).
+
+A pure planner in =server/internal/queue/plan.go= builds a =DispatchPlan= from the =run=, =sample=, optional =classifier=, sample manifest, and =StatObject= size:
+
+1. Fail closed on missing sample rows, missing manifests, or unreadable objects: record a retryable failure with =status = 0= before calling Switchyard (consideration 3).
+2. Reject objects larger than =8 GiB= with a non-retryable =413= error matching =singlomers-serve='s =--max-uri-bytes= default.
+3. Select the dispatch form:
+   - =classification= always uses the URI form so output is always =output.npz= (open question 6, consideration 5).
+   - =embedding= and =simulation= use the body form when =request_bytes <= 256 MiB= and the URI form when =request_bytes > 256 MiB=.
+4. Assign task-typed output keys and content types under =runs/<id>/e<epoch>/=:
+   - =embedding=: =output.npy= (=application/x-npy=).
+   - =simulation=: =output.h5ad= (=application/x-hdf5=).
+   - =classification=: =output.npz= (=application/octet-stream=).
+5. Build URI payloads strictly from server-owned keys: =input_uri = s3://<wasabi>/samples/<sample_id>/sample.h5ad= (open question 5, consideration 10), =output_uri = s3://<wasabi>/<output_key>=, and =classifier_uri= plus =classifier_sha256= from the =classifiers= row when =classifier_id= is set. Never incorporate caller-supplied URIs or bucket names (consideration 14).
+6. Persist =runs.form= (JSON string ="body"= or ="uri"=) and =runs.request_bytes= before issuing the POST.
+7. After a =200= body-form response, stream the response directly into Wasabi at =output_key= via =PutStream= (a single S3 =PutObject= with =UNSIGNED-PAYLOAD=; a failed =PutObject= leaves no partial object and records a retryable =502= via =FailOrRetryRunCAS=; consideration 23). After a =200= URI-form response, verify that the returned =output_uri= equals the planned URI and call =StatObject= on Wasabi to verify that the object exists and has positive size before calling =CompleteGPURunAndEnqueueDeriveCAS= (consideration 9).
+
+** Job spec builders and signer authorization
+
+Pure job spec builders live in =server/internal/store/jobspec.go= (avoiding a =store= to =jobs= Go import cycle; consideration 20) and cover the 7 affected CPU job kinds: =BuildDeriveRunSpec=, =BuildReclusterSpec=, =BuildAnnotatedSpec=, =BuildDeriveBatchSpec=, =BuildBatchReclusterSpec=, =BuildBatchAnnotatedSpec=, and =BuildCPUFitSpec= (open question 15). All enqueue sites for these 7 kinds (=RunQueue=, =store.AdvanceBatchIfSettledTx=, =httpapi/runs.go=, =httpapi/batches.go=, =training/manager.go=) call these builders; =server/cmd/singlomers-web/main.go= passes =GCSBucket= and =WasabiBucket= into =training.Config= so =BuildCPUFitSpec= populates exact =allowed_reads= (consideration 32). Existing specs for =ingest=, =preprocess=, =preprocess_dry_run=, =validate_skops=, and =build_request= remain unchanged (open question 15).
+
+Each spec carries =spec_version: 1=, the trusted database rows that legacy Python code previously queried from SQLite (run arguments, input keys, sample summary and generation, ordered done batch members, classifier metadata), exact =allowed_reads= (both Wasabi object keys and GCS =gen/<gen>/= prefixes including backfill generations), and =pinned_generations=. =RunGenerationGC= in =server/internal/jobs/gc.go= resolves =ReadAnyManifestReferencedKeys= for every pinned generation on active =cpu_jobs= so inherited =umap_1.bin= and =graph.npz= keys of a recluster cannot be deleted while a job runs (consideration 12).
+
+** Transactional batch completion
+
+A shared helper =AdvanceBatchIfSettledTx(ctx, tx, batchID)= in =server/internal/store/queue.go= runs inside the same transaction whenever a batch member reaches a terminal state (=done=, =failed=, or =cancelled=) in =JobController.domainUpdater=, =FailOrRetryRunCAS= (terminal failures including wake-budget expiry), =dispatchOne= cancel, and =CancelRunTx=, as well as inside =handleRetryBatch= when all members are already settled (considerations 7 and 21). To avoid deadlocks between concurrent member completion and whole-batch cancellation, every member-settling transaction reads =batch_id= first, locks the parent =batches= row with =SELECT ... FOR UPDATE= before updating the member =runs= row, and then runs =AdvanceBatchIfSettledTx= on the already-locked batch row, with PostgreSQL deadlock (=40P01=) retry as defense in depth (considerations 29 and 33). When =handleRetryBatch= is called while any member is still active (=queued=, =running=, =waiting=, or =deriving=), it returns =409 Conflict=; otherwise its member =UPDATE= also resets =wait_seconds = 0=, =status = NULL=, and =lease_until = NULL= so wake-budget-expired members get a full fresh budget (considerations 28 and 29). Bulk lease recovery (=RecoverExpiredRunLeases=) relies on the periodic =FinishReadyBatches= sweep.
+
+1. Lock the =batches= row with =SELECT ... FOR UPDATE= and ignore rows already in =deriving=, =done=, =failed=, or =cancelled=.
+2. Count member runs by state. If any member is in =queued=, =running=, =waiting=, or =deriving=, return.
+3. If =batches.cancel_requested= is true, mark the batch =cancelled= and publish no cohort.
+4. Otherwise, if at least 1 member is =done=, transition the batch to =deriving= and enqueue 1 =derive_batch= job built with =BuildDeriveBatchSpec= using a partial-unique dedupe key (open question 10).
+5. If 0 members are =done=, transition the batch to =failed= (or =cancelled= if every member was cancelled) and set =finished_at = now()=.
+
+=POST /api/runs/{id}/retry= returns =409 Conflict= when =runs.batch_id IS NOT NULL= and directs callers to =POST /api/batches/{id}/retry= so batch cohorts never drift out of sync with retried members (open question 13).
+
+A bounded leader sweep (=FinishReadyBatches=, every =15 s=, up to 50 batches per sweep) runs in =JobController= using the same helper to repair any interrupted or bulk-recovered transition, filtered by =batches.created_at >= SmokeCutoff= whenever =SmokeCutoff= is set so pre-cutoff batches cannot bypass the =--smoke-admin-only= canary gate (consideration 29).
+
+** Real Python worker handlers
+
+=derive.py=, =agent_format.py=, =batch_derive.py=, and =training.py= (=Training.fit_classifier_cpu= extracted into a store-free =fit_classifier_cpu_from_paths= function; consideration 24) are split into store-free core functions that accept plain row dicts and local =Path= directories, while keeping thin =Store= wrapper functions so existing legacy pytest suites continue to pass (consideration 13).
+
+=worker_cli.py= replaces all 7 placeholder handlers (=derive_run=, =derive_batch=, =recluster=, =batch_recluster=, =annotated=, =batch_annotated=, =cpu_fit=):
+
+1. Stream signed inputs from GCS and Wasabi into a temporary directory matching the legacy layout using =httpx.Client.stream= so large =.h5ad= and =.npy= files do not double worker RSS.
+2. Call the store-free scientific functions (=derive_embedding=, =derive_simulation=, =derive_classification=, =clusters_again=, =annotated=, =derive_batch_*=, =fit_classifier_cpu_from_paths=).
+3. Upload every generated file below =gen/j<job_id>-a<attempt>/=, populate =manifest.json= with both relative paths (such as =columns/umap_1.bin=) and bare column aliases (such as =umap_1.bin=), and write =manifest.json= last before =result.json=.
+4. Catch both =worker_cli.RunFailed= and =singlomers_web.client.RunFailed= in =run_job=, mapping =client.RunFailed= to =status: "error"=, =http_code: 422= (or its =status= when in ={400, 413, 422, 507}=), and =retryable: false= (consideration 13).
+5. Abort in-progress multipart uploads on exception by calling the new internal signer route =POST /internal/jobs/{id}/multipart/abort= (=httpapi/signer.go= and =ObjectStore.AbortMultipart=, scoped strictly to the job's =gen/= and =cpu-jobs/= attempt prefixes) before returning an error =result.json= (consideration 30).
+
+** HTTP list envelopes, MCP tools, and training wiring
+
+- =httpapi/training.go= restores the named JSON envelopes expected by both MCP and the Svelte UI: ={"jobs": out}= on =GET /api/training=, ={"datasets": out}= on =GET /api/datasets=, and ={"classifiers": out}= on =GET /api/classifiers= (open question 2, consideration 15).
+- MCP decoders (=mcp/tools/samples.go=, =mcp/tools/training.go=) and UI stores (=web/ui/src/lib/training.svelte.ts=, =web/ui/src/views/NewRun.svelte=) accept either the named envelope or a bare array during transition and return an explicit decode error on malformed JSON (open question 2).
+- Within the scoped training parity gate (open question 8, considerations 16 and 34): =training/manager.go= dispatches =cpu_fit= for =recipe == "classifier-fit"=, =worker_cli.py='s =validate_skops= calls =validate_skops_bytes= to emit =hidden_size= and =classes=, =jobs/controller.go= inserts or updates the =classifiers= row (with =s3_uri=, =sha256=, =classes=, =hidden_size=) and persists =model_uri=, =model_sha256=, and =metrics= on =training_jobs= when =cpu_fit= succeeds, and =httpapi/training.go= sets =s3_prefix = training/<id>= and serves =singlomers.agent_training.v1= on =GET /api/training/{id}/agent= (registered in =httpapi/server.go=).
+
+** Alternatives considered
+
+This subsection summarizes the 6 candidate approaches surfaced by Stage 1 drafting (=claude-draft=, =codex-draft=) and tracks their disposition:
+
+- *A1. In-process wake hold in =RunQueue=, Go dispatch plan, spec-carried rows with
+  store-free worker functions, transactional batch completion (recommended,
+  sources: =claude-draft=, =codex-draft=):* Keeps current component boundaries and
+  needs no schema migration. A waiting run holds its model slot under one lease
+  and epoch, preventing concurrent 503 storms on a parked model, while extending
+  lease renewal, recovery, handover, and cancel to =waiting=. Trade-off: leader
+  restarts drop the remaining in-memory sleep timer, and refactoring =derive.py=
+  and =batch_derive.py= touches code shared with legacy tests (open question 1).
+- *A2. Durable waiting in PostgreSQL with due-time columns (not recommended,
+  sources: =claude-draft=, =codex-draft=):* Adds a migration with =retry_at=,
+  =wait_started_at=, and =dispatch_deadline=, refunds the attempt on capacity =503=,
+  releases the lease and model slot, and reclaims waiting rows when due.
+  Trade-off: survives leader crashes cleanly in SQL, but requires a schema
+  migration and risks a 503 storm across queued runs for the same parked model
+  unless per-model backoff is coordinated separately (open question 1).
+- *A3. Run GPU calls inside a Python Kubernetes Job reusing legacy =EndpointClient=
+  (not recommended, sources: =claude-draft=):* Adds a =gpu_call= CPU Job kind so
+  Python handles URL routing, =Retry-After=, URI form, and streaming directly.
+  Trade-off: reuses legacy Python code, but adds a pod start to every run,
+  requires handing =INFERENCE_KEY= and broad S3 write credentials to worker pods
+  in violation of the signer model, and couples GPU dispatch concurrency to the
+  CPU lane cap of 2.
+- *A4. Read-only =SpecStore= shim in Python worker instead of store-free entry
+  points (not recommended, sources: =claude-draft=):* Wraps job spec data in a fake
+  =Store= object implementing =one()= and =all()= so legacy =derive()= and
+  =derive_batch()= run with zero edits. Trade-off: avoids refactoring scientific
+  entry points, but couples the worker to raw SQL strings and call order so
+  query edits fail only at runtime.
+- *A5. Restore named list envelopes at the 3 Go HTTP list handlers with tolerant
+  decoders (recommended, sources: =codex-draft=, =claude-draft=):* Fixes =GET
+  /api/training=, =/api/datasets=, and =/api/classifiers= to emit ={"jobs": [...]}=,
+  ={"datasets": [...]}=, and ={"classifiers": [...]}=, matching legacy FastAPI and
+  fixing both MCP tools and the Svelte UI in 1 place while adding tolerant
+  decoding in consumers. Trade-off: breaks any external client built against
+  bare arrays since 2026-12-19 (open question 2).
+- *A6. Keep bare arrays in Go and update only MCP decoders (not recommended,
+  sources: =claude-draft=):* Keeps the change inside =server/internal/mcp/tools/=.
+  Trade-off: leaves the Svelte UI Training page and =NewRun= classifier selector
+  broken until patched separately and diverges permanently from the legacy
+  FastAPI contract (open question 2).
+
+** What is not covered
+
+- GPU training job deployment (=deploy=, =undeploy=), training-job deletion routes, and GPU recipe redesigns.
+- Automatic replay of failed historical runs without explicit operator approval.
+- Changes to Switchyard's 20 s connection-refused retry loop or GKE Spot node provisioning policies.
+
+* Migration
+
+The primary design requires no PostgreSQL schema migration. All columns used by the fixes (=runs.state=, =runs.wait_seconds=, =runs.form=, =runs.request_bytes=, =runs.output_key=, =batches.classifier_id=, =classifiers.s3_uri=, =classifiers.sha256=) exist in =001_init.sql=. Note that =runs.wait_seconds= now records cumulative wake time (Switchyard capacity POST holds plus sleep delays) instead of sleep delays alone; update the =Runs.svelte= wait-column tooltip and agent digest wording accordingly (consideration 31).
+
+** Rollout and rollback
+
+1. Build paired =singlomers-web= and =singlomers-web-worker= images from the same commit SHA using =deploy/gke/web.sh image=.
+2. Deploy to =singlomers-web-staging= (=deploy/gke/singlomers-web-staging.yaml=) and run staging verification =T25= before touching production.
+3. Record the active production Helm revision and image digests (=681e9cd8=).
+4. Upgrade production (=singlomers-web=) with =--smoke-admin-only= enabled, verify fresh admin canary runs across tasks and forms, then disable =--smoke-admin-only=.
+5. Rollback safety: =helm rollback= to =681e9cd8= is permitted only during the =--smoke-admin-only= canary window, after cancelling all canary =cpu_jobs= and resetting any =waiting= runs to =queued= with =lease_until = NULL= so the old stub worker cannot finish =spec_version: 1= jobs with zero-filled artifacts (open question 16, considerations 17 and 25). Once live writes open, fix forward.
+
+** Recovery of historical failed runs
+
+Live CloudNativePG verification on 2026-12-23 confirmed 0 post-cutover =done= runs or batches with stub-derived =j*-a*= generations and 0 batch members among runs #160-#241 (open question 14). Before replaying runs #160-#241, run a read-only SQL inventory confirming:
+
+- GPU-step failures with =output_key IS NULL= (runs #160-#241, all standalone).
+- Stranded active rows (runs stuck in =running=, =waiting=, or =deriving= with no active job).
+
+Extend =POST /api/runs/{id}/retry= for standalone (=batch_id IS NULL=) =failed= or =cancelled= runs with =output_key IS NULL= to reset =state = 'queued'=, =cancel_requested = FALSE=, =attempts = 0=, =wait_seconds = 0=, =error = NULL=, =status = NULL=, =finished_at = NULL=, and =lease_until = NULL= (open questions 7, 13, and 14; consideration 22). Requeue the approved inventory in small audited groups rather than all 82 runs at once. Existing =backfill-*= generations remain untouched and readable.
+
+* Edge cases
+
+- Missing =Retry-After= header on =503=. When =error.code= is =capacity_unavailable=, =RunQueue= waits =15 s= with jitter; for any other =503= without a numeric or date =Retry-After=, =RunQueue= falls back to attempt-based retry (open question 3).
+- Leader SIGTERM while a run is in =waiting=. =RequeueRunPlannedCAS= accepts =state IN ('running', 'waiting')= and moves the run to =queued= without burning an attempt (open question 1). Persisted =runs.wait_seconds= carries forward to the next claim (open question 12).
+- Leader crash while a run is in =waiting= or mid-POST. =RecoverExpiredRunLeases= recovers expired =waiting= rows just like =running= rows (open question 1). An unplanned hard crash mid-POST loses at most 1 Switchyard hold (=<= 720 s=) from =wait_seconds= while consuming 1 GPU attempt, keeping extra wake time bounded.
+- User cancels a run while =waiting=. =CancelRunTx= marks =cancel_requested = TRUE=; the sleep loop exits on the =500 ms= poll and marks the run =cancelled= without issuing another Switchyard POST (open question 1).
+- Body-form run retries after a capacity =503=. =dispatchOne= opens a fresh =ObjectStore.GetStream= with =ContentLength= from =StatObject= so no consumed reader is resent (consideration 23).
+- Body-form =200= response fails mid-upload into Wasabi. =PutStream= (single S3 =PutObject=) leaves no partial object and =dispatchOne= records a retryable =502= via =FailOrRetryRunCAS= (consideration 23).
+- Retrying a =cancelled= standalone run with =output_key IS NULL=. =POST /api/runs/{id}/retry= clears =cancel_requested = FALSE= along with =attempts=, =wait_seconds=, =status=, =error=, =finished_at=, and =lease_until= so =ClaimNextRun= dispatches it (consideration 22).
+- Calling =POST /api/runs/{id}/retry= on a batch member (=batch_id IS NOT NULL=). The handler returns =409 Conflict= and directs callers to =POST /api/batches/{id}/retry= (open question 13).
+- GCS sample manifest or request object missing at dispatch. =dispatchOne= returns a retryable error with =status = 0= before calling Switchyard so no empty body ever reaches the GPU.
+- Sample exceeds =256 MiB= or =8 GiB=. =plan.go= switches to URI form above =256 MiB= and rejects sizes above =8 GiB= with non-retryable =413=.
+- =singlomers-serve= returns a mismatched =output_uri= or fails to write Wasabi output. =dispatchOne= rejects the mismatch or missing =StatObject= and does not enqueue =derive_run=.
+- Sample with 2 cells submitted for =embedding=. =/api/runs/check= flags the check, =POST /api/runs= returns =400=, and =dispatchOne= rejects any legacy queued row before calling Switchyard (open question 9).
+- Mixed batch where some members fail or cancel individually. Once all members are terminal, =AdvanceBatchIfSettledTx= derives the cohort from =done= members and records excluded counts; if a whole-batch cancel occurred, no cohort is published (open question 10).
+- Two final batch members finish concurrently. =SELECT ... FOR UPDATE= on the =batches= row serializes completion, and the partial unique index on active =cpu_jobs= prevents a duplicate =derive_batch= job.
+- Worker raises =singlomers_web.client.RunFailed=. =worker_cli.run_job= catches both =RunFailed= types and writes a terminal =result.json= with =http_code = 422= instead of crashing and triggering OOM/crash retries.
+- =RunGenerationGC= runs during a =recluster= job. GC traverses =ReadAnyManifestReferencedKeys= on =pinned_generations= so inherited =umap_1.bin= and =graph.npz= files stay protected.
+
+* Bugs and design considerations
+
+** Review passes
+
+| Pass                           | Date       | What was read or run                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Entries         |
+|--------------------------------+------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-----------------|
+| Code of today                  | 2026-12-23 | =upstream/client.go=, =queue/runqueue.go=, =store/queue.go=, =jobs/controller.go=, =jobs/gc.go=, =httpapi/{runs,batches,training,server,signer}.go=, =mcp/tools/{samples,training,runs}.go=, =training/manager.go=, =storage/{objectstore,manifest}.go=, =worker_cli.py=, =derive.py=, =batch_derive.py=, =src/singlomers_serve/app.py=, =web/ui/src/lib/training.svelte.ts=, =web/ui/src/views/NewRun.svelte= at =c28ec42=                                                                                                                                                                                       | 1-7, 13-16      |
+| Data of today                  | 2026-12-23 | Live CloudNativePG =singlomers-pg-1= (=runs=, =batches=, =samples=, =cpu_jobs=, =training_jobs=) and live =singlomers-web=, =switchyard=, and =tokenfactory= logs on =singlomers-tf= and =singlomers-usw4=                                                                                                                                                                                                                                                                                                                                                                                              | 1, 2, 4, 15     |
+| Inputs and formats             | 2026-12-23 | Body vs URI payloads, =x-singlomers-cells=, =Retry-After=, =.npy=/=.h5ad=/=.npz=, =/api/training=, =/api/datasets=, =/api/classifiers= envelopes                                                                                                                                                                                                                                                                                                                                                                                                                                                  | 1, 4, 5, 10, 15 |
+| State and versions             | 2026-12-23 | =runs.state= transitions, =dispatch_epoch=, =batches.state=, =backfill-*= vs =j*-a*= generations, rollback with =waiting= rows                                                                                                                                                                                                                                                                                                                                                                                                                                                                | 2, 7, 8, 17     |
+| Concurrency and order          | 2026-12-23 | Concurrent batch member completions, leader handover during =waiting=, GC vs active =recluster= jobs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | 7, 8, 12        |
+| Failure and partial completion | 2026-12-23 | Missing GCS manifest, short reads, Wasabi write failure, URI receipt without Wasabi file, worker =client.RunFailed= exception                                                                                                                                                                                                                                                                                                                                                                                                                                                       | 3, 9, 13        |
+| Limits and performance         | 2026-12-23 | =256 MiB= Switchyard limit, =8 GiB= URI limit, leader pod RSS under =io.ReadAll=, =720 s= Policy =wakeTimeout= vs =30 min= wake budget                                                                                                                                                                                                                                                                                                                                                                                                                                                        | 2, 11           |
+| Security and trust             | 2026-12-23 | Job signer =:8081= scope, =allowed_reads= prefixes, server-generated S3 URIs, classifier SHA-256 verification                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | 14              |
+| Compatibility and migration    | 2026-12-23 | Legacy FastAPI envelopes, Svelte UI and MCP callers, =backfill-*= manifests, historical runs #160-#241, rollback                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | 15, 16, 17      |
+| Operation                      | 2026-12-23 | Paired image rollout via =web.sh=, staging values, =--smoke-admin-only= gate, SQL observability checks                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | 17              |
+| The human loop                 | 2026-12-23 | Operator recovery approval for runs #160-#241, open question forks Q1-Q11                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | 17              |
+| Trial                          | 2026-12-23 | Verified live cluster logs, Postgres rows, and deployed image diff (=681e9cd8..c28ec42=)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | 1, 2, 15        |
+| Agent draft                    | 2026-12-23 | =dd-draft=, round 01, =claude-draft=, =codex-draft= (=agy-draft= degraded after timeout; 63 confirmed, 4 refined, 0 rejected facts)                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Q1-Q11          |
+| Agent grill                    | 2026-12-23 | =dd-grill-peers-of-agy=, round 01, =claude-decisions+hazards=, =codex-simplicity+grounding+workplan= (16 findings verified against =c28ec42= and live Postgres)                                                                                                                                                                                                                                                                                                                                                                                                                           | Q12-Q16, 20-26  |
+| Agent review                   | 2026-12-23 | =dd-review-peers-of-agy=, rounds 01-02 (=claude-grounding+hazards=, =codex-consistency+workplan=; 12 + 13 verified defects resolved)                                                                                                                                                                                                                                                                                                                                                                                                                                                    | 27-31           |
+| Implementer's read             | 2026-12-23 | Verified all 15 steps against =c28ec42= (=cmd/singlomers-web/main.go=, =sanity/sanity.go=, =storage/{objectstore,fakes3,manifest}.go=, =store/{migrations/001_init.sql,store.go,queue.go}=, =queue/{runqueue,runqueue_test}.go=, =upstream/client.go=, =jobs/{controller,controller_test,gc}.go=, =httpapi/{server,runs,batches,training,signer,httpapi_test}.go=, =training/{manager,manager_test}.go=, =worker_cli.py=, =derive.py=, =batch_derive.py=, =agent_format.py=, =training.py=, =test_worker_cli.py=, =fake_switchyard.py=, =Runs.svelte=, =e2e/serve.py=, =e2e/tests/runtime.spec.ts=, =deploy/gke/README.md=) | 32-34           |
+
+** Bugs in what exists
+
+1. =upstream.Client.CallGPU= posts to =/v1/models/{model}/{task}= instead of =/v1/models/{model}/v1/tissue/{task}=, causing 81 production =404= failures.
+   - Evidence :: =server/internal/upstream/client.go:50=, =src/singlomers_serve/app.py:44=, and production runs #160-#233, #235-#241.
+   - Resolution :: Design, Upstream client and streaming. Step 1.
+   - Test :: T1, T16.
+   - State :: addressed.
+
+2. =upstream.Client.CallGPU= and =RunQueue.dispatchOne= drop =Retry-After= on =503=/=429= and burn =MaxGPUAttempts=2= with zero backoff, causing run #234 to fail during a Spot GPU wake.
+   - Evidence :: =server/internal/upstream/client.go:87-89=, =server/internal/queue/runqueue.go:213-214=, and production run #234.
+   - Resolution :: Design, Spot GPU wake wait loop (open questions 1 and 3). Steps 3 and 4.
+   - Test :: T3, T5, T8.
+   - State :: addressed.
+
+3. =RunQueue.dispatchOne= discards errors from =ReadSampleManifest= and =GetBytes= and can post an empty body to Switchyard.
+   - Evidence :: =server/internal/queue/runqueue.go:191-196=.
+   - Resolution :: Design, Dispatch plan, storage streaming, and typed outputs. Step 5.
+   - Test :: T7.
+   - State :: addressed.
+
+4. =RunQueue= and =httpapi= do not check the 3-cell minimum for =embedding=, allowing 2-cell samples to fail only during derivation.
+   - Evidence :: =web/src/singlomers_web/derive.py:82=, =server/internal/httpapi/runs.go:83-118=, and production run #80.
+   - Resolution :: Design, Admission and pre-flight validation (open question 9). Steps 2 and 5.
+   - Test :: T4, T19.
+   - State :: addressed.
+
+5. =RunQueue.dispatchOne= hardcodes =output.h5ad= and =application/x-hdf5=, omits URI-form and classifier dispatch, omits =form= and =request_bytes=, and =CallGPU= ignores the =x-singlomers-cells= header.
+   - Evidence :: =server/internal/queue/runqueue.go:199-231= and =server/internal/upstream/client.go:74-80=.
+   - Resolution :: Design, Dispatch plan, storage streaming, and typed outputs (open questions 5 and 6). Steps 1 and 5.
+   - Test :: T2, T9, T10.
+   - State :: addressed.
+
+6. =httpapi/batches.go= does not persist =classifier_id= on batches or members, and =handleCheckBatch= returns a stub pass.
+   - Evidence :: =server/internal/httpapi/batches.go:93-143=.
+   - Resolution :: Design, Admission and pre-flight validation. Step 2.
+   - Test :: T4.
+   - State :: addressed.
+
+7. No code transitions a batch to =deriving= or enqueues =derive_batch= when member runs reach terminal states.
+   - Evidence :: =server/internal/jobs/controller.go:336-341= and =server/internal/queue/runqueue.go:220-235=.
+   - Resolution :: Design, Transactional batch completion (open question 10). Step 7.
+   - Test :: T11.
+   - State :: addressed.
+
+13. =worker_cli.py= stubs =derive_run=, =derive_batch=, =recluster=, =batch_recluster=, =annotated=, =batch_annotated=, and =cpu_fit= with zero arrays and dummy bytes, and =run_job= does not catch =singlomers_web.client.RunFailed=.
+   - Evidence :: =web/src/singlomers_web/worker_cli.py:47,327-427,482= and =web/src/singlomers_web/derive.py:22=.
+   - Resolution :: Design, Real Python worker handlers. Steps 8, 9, and 10.
+   - Test :: T17-T23.
+   - State :: addressed.
+
+15. =GET /api/training=, =/api/datasets=, and =/api/classifiers= return bare JSON arrays while MCP tools and Svelte UI expect named envelopes, breaking =singlomers_status= and the Training page in production.
+   - Evidence :: =server/internal/httpapi/training.go:16-39,67-96,140-162=, =server/internal/mcp/tools/samples.go:72-77=, =server/internal/mcp/tools/training.go:25-39,98-104=, =web/ui/src/lib/training.svelte.ts:121-123=, =web/ui/src/views/NewRun.svelte:222=, and live =singlomers-web= logs.
+   - Resolution :: Design, HTTP list envelopes, MCP tools, and training wiring (open question 2). Step 12.
+   - Test :: T13, T14, T15.
+   - State :: addressed.
+
+16. =training/manager.go= checks =recipe == "cpu_classifier"= instead of ="classifier-fit"=, =jobs/controller.go= never inserts =classifiers= rows on =validate_skops= or =cpu_fit=, and =GET /api/training/{id}/agent= is unregistered.
+   - Evidence :: =server/internal/training/manager.go:84=, =server/internal/jobs/controller.go:305-378=, and =server/internal/httpapi/server.go=.
+   - Resolution :: Design, HTTP list envelopes, MCP tools, and training wiring (open question 8). Steps 11 and 12.
+   - Test :: T14, T22, T27.
+   - State :: addressed.
+
+** Hazards of the design
+
+8. Lease renewal, planned leader handover, and expired lease recovery currently match only =state = 'running'= and would stall or corrupt runs held in =waiting= (=CancelRunTx= already accepts =waiting=).
+   - Evidence :: =server/internal/store/queue.go:118-165=.
+   - Resolution :: Design, Spot GPU wake wait loop (open question 1). Step 3.
+   - Test :: T8.
+   - State :: addressed.
+
+9. A URI-form =200= receipt could reference a wrong or missing Wasabi key if =dispatchOne= enqueues =derive_run= without verifying the returned =output_uri= and calling =StatObject=.
+   - Evidence :: =server/internal/queue/runqueue.go:218-235=.
+   - Resolution :: Design, Dispatch plan, storage streaming, and typed outputs. Step 5.
+   - Test :: T7, T9.
+   - State :: addressed.
+
+10. =worker_cli.py= writes =gen/<gen>/request.h5ad= to GCS and =samples/<sha256>/sample.h5ad= to Wasabi. Using the Wasabi object directly as =input_uri= assumes both produce identical =singlomers-serve= outputs.
+   - Evidence :: =web/src/singlomers_web/worker_cli.py:240,295-307=.
+   - Resolution :: Design, Dispatch plan, storage streaming, and typed outputs (open question 5). Verify with 1 golden comparison before staging promotion. Step 5.
+   - Test :: T25.
+   - State :: addressed.
+
+11. Buffering a =256 MiB= request body, its disk LRU copy, and a large simulation response in memory can OOM-kill the leader pod and halt all queues.
+   - Evidence :: =server/internal/storage/objectstore.go:212-239= and =server/internal/upstream/client.go:63=.
+   - Resolution :: Design, Upstream client and streaming and Dispatch plan, storage streaming, and typed outputs (open question 11). Steps 1 and 5.
+   - Test :: T1, T10, M10.
+   - State :: addressed.
+
+12. =RunGenerationGC= preserves =gen/<pin>/= prefixes for active =cpu_jobs= without walking =ReadAnyManifestReferencedKeys= on each pinned generation, risking deletion of inherited =umap_1.bin= or =graph.npz= keys during a =recluster=.
+   - Evidence :: =server/internal/jobs/gc.go:53-57=.
+   - Resolution :: Design, Job spec builders and signer authorization. Step 6.
+   - Test :: T12.
+   - State :: addressed.
+
+14. Caller-supplied strings entering S3 URIs or job =allowed_reads= would allow cross-bucket reads or unauthorized overwrites.
+   - Evidence :: =server/internal/httpapi/signer.go:39-62= and =server/internal/storage/objectstore.go:274=.
+   - Resolution :: Design, Dispatch plan, storage streaming, and typed outputs and Job spec builders and signer authorization. Steps 5 and 6.
+   - Test :: T9, T12.
+   - State :: addressed.
+
+17. Rolling back production from the fixed binary to =681e9cd8= while runs sit in =waiting= leaves those rows permanently ignored by the old binary.
+   - Evidence :: =server/internal/store/queue.go:142-154= at =c28ec42=.
+   - Resolution :: Migration, Rollout and rollback (open question 16). Allow rollback only during the =--smoke-admin-only= canary window after cancelling canary jobs and resetting =waiting= rows. Step 14.
+   - Test :: none (operator rollback procedure documented in =deploy/gke/README.md=).
+   - State :: accepted.
+
+20. Placing pure job spec builders in =server/internal/jobs= while calling them from =server/internal/store= transactions creates a Go import cycle because =jobs= imports =store=.
+   - Evidence :: =server/internal/jobs/controller.go= imports =server/internal/store=.
+   - Resolution :: Design, Job spec builders and signer authorization. Place pure builders in =server/internal/store/jobspec.go=. Step 6.
+   - Test :: T12.
+   - State :: addressed.
+
+21. =handleRetryBatch= commits =batches.state = 'deriving'= before separately enqueueing =derive_batch= and ignores enqueue errors, while =FinishReadyBatches= skips =deriving= batches.
+   - Evidence :: =server/internal/httpapi/batches.go:279-329=.
+   - Resolution :: Design, Transactional batch completion. Route settled-member batch retries through =AdvanceBatchIfSettledTx= inside the same transaction. Step 7.
+   - Test :: T11.
+   - State :: addressed.
+
+22. Retrying a =cancelled= run with no GPU output without clearing =cancel_requested = FALSE= leaves the row permanently skipped by =ClaimNextRun=.
+   - Evidence :: =server/internal/store/queue.go:53,94,450-455=.
+   - Resolution :: Migration, Recovery of historical failed runs. Reset =state=, =cancel_requested=, =attempts=, =wait_seconds=, =error=, =status=, =finished_at=, and =lease_until= atomically. Step 12.
+   - Test :: T28.
+   - State :: addressed.
+
+23. Repeating a streamed body-form POST after a capacity =503= without reopening =ObjectStore.GetStream= would send a consumed reader.
+   - Evidence :: Design, Spot GPU wake wait loop and =server/internal/storage/objectstore.go:195-210= (=PutStream= uses single =s3.PutObject=, so failed uploads leave no partial object).
+   - Resolution :: Design, Spot GPU wake wait loop and Dispatch plan, storage streaming, and typed outputs. Reopen =GetStream= per attempt and record a retryable =502= via =FailOrRetryRunCAS= on =PutStream= error. Step 5.
+   - Test :: T5, T7, T10.
+   - State :: addressed.
+
+24. =Training.fit_classifier_cpu= in =web/src/singlomers_web/training.py:679= queries SQLite directly via =Store=, so =worker_cli.py= cannot call it without violating the zero-database worker contract.
+   - Evidence :: =web/src/singlomers_web/training.py:679=.
+   - Resolution :: Design, Real Python worker handlers. Extract =fit_classifier_cpu_from_paths= in Step 8 and call it from =worker_cli.py= in Step 10. Steps 8 and 10.
+   - Test :: T22, T23, T26.
+   - State :: addressed.
+
+25. Rolling back paired images to =681e9cd8= after live writes open restores the stub worker image, which would claim queued =derive_run= or =derive_batch= jobs and write zero-filled =done= artifacts.
+   - Evidence :: =web/src/singlomers_web/worker_cli.py:327-350= at =681e9cd8=.
+   - Resolution :: Migration, Rollout and rollback (open question 16). Permit =helm rollback= only during the =--smoke-admin-only= canary window after cancelling canary jobs; fix forward once live writes open. Steps 14 and 15.
+   - Test :: none (operator rollout gate).
+   - State :: accepted.
+
+26. Changing =CallGPU= in Step 1 without a minimal adapter in =runqueue.go= breaks compilation, and Step 5's 3-cell fail-closed check hangs =runqueue_test.go='s existing 2-cell handover fixture unless updated in the same commit.
+   - Evidence :: =server/internal/queue/runqueue.go:200= and =server/internal/queue/runqueue_test.go:42-88=.
+   - Resolution :: Work plan details, Steps 1 and 5. Include =runqueue.go= adapter in Step 1 and update =runqueue_test.go= fixture in Step 5. Steps 1 and 5.
+   - Test :: T1, T5, T7.
+   - State :: addressed.
+
+27. Persisting only the short sleep =delay= in =ResumeRunCAS= drops the ~720 s Switchyard POST hold duration across leader handovers, letting a run exceed =--gpu-wake-budget= after a restart.
+   - Evidence :: Design, Spot GPU wake wait loop and production run #234 (=720 s= Switchyard hold).
+   - Resolution :: Design, Spot GPU wake wait loop (open question 12). Persist =postDuration= into =runs.wait_seconds= inside =SetRunWaitingCAS= and flush unsaved wake time in =RequeueRunPlannedCAS=. Steps 3 and 4.
+   - Test :: T5, T8.
+   - State :: addressed.
+
+28. =handleRetryBatch= resets only =state=, =cancel_requested=, =attempts=, =derive_attempts=, =error=, and =finished_at=, leaving =wait_seconds >= 30 min= on wake-budget-expired batch members so they re-fail immediately on retry.
+   - Evidence :: =server/internal/httpapi/batches.go:300-302=.
+   - Resolution :: Design, Transactional batch completion. Reset =wait_seconds = 0=, =status = NULL=, and =lease_until = NULL= in =handleRetryBatch=. Step 7.
+   - Test :: T11.
+   - State :: addressed.
+
+29. Transactional batch completion could deadlock against =handleCancelBatch= (opposite lock order), bypass =--smoke-admin-only= via =FinishReadyBatches= on pre-cutoff batches, or race with =handleRetryBatch= while cancelled members remain active.
+   - Evidence :: =server/internal/httpapi/batches.go:257-302= and =server/internal/jobs/controller.go:94,141=.
+   - Resolution :: Design, Transactional batch completion. Enforce parent-before-child lock order (=batches= before =runs=) with =40P01= retry, filter =FinishReadyBatches= by =SmokeCutoff=, and reject =handleRetryBatch= with =409 Conflict= while any member is active. Step 7.
+   - Test :: T11.
+   - State :: addressed.
+
+30. Worker multipart-abort on failure requires an internal signer endpoint, because =server/internal/httpapi/signer.go= and =storage/objectstore.go= currently expose only =sign= and =multipart/complete=.
+   - Evidence :: =server/internal/httpapi/signer.go:30-35= and =server/internal/storage/objectstore.go:274-349=.
+   - Resolution :: Design, Real Python worker handlers. Add =POST /internal/jobs/{id}/multipart/abort= and =ObjectStore.AbortMultipart= scoped to the job's attempt prefixes. Step 9.
+   - Test :: T23.
+   - State :: addressed.
+
+31. Persisting Switchyard capacity POST hold durations inside =runs.wait_seconds= changes the column from sleep-only time to total wake time for post-rollout runs.
+   - Evidence :: =web/src/singlomers_web/runs.py:381-386= and =web/ui/src/views/Runs.svelte:143=.
+   - Resolution :: Migration and Design, Spot GPU wake wait loop. Document total-wake semantics and update the =Runs.svelte= wait-column tooltip. Step 12.
+   - Test :: T15.
+   - State :: accepted.
+
+32. =training.Manager= lacks =GCSBucket= and =WasabiBucket= configuration needed by =BuildCPUFitSpec= to populate exact =store.AllowedRead= bucket grants.
+   - Evidence :: =server/internal/training/manager.go:13-22=, =server/cmd/singlomers-web/main.go:254=, and =server/internal/store/store.go:264-281=.
+   - Resolution :: Design, Job spec builders and signer authorization. Pass =GCSBucket= and =WasabiBucket= in =training.Config= from =main.go=. Step 6.
+   - Test :: T12.
+   - State :: addressed.
+
+33. Calling =AdvanceBatchIfSettledTx= after updating a member =runs= row in =JobController.domainUpdater=, =FailOrRetryRunCAS=, or =CancelRunTx= locks =runs= before =batches=, opposite to =handleCancelBatch=.
+   - Evidence :: =server/internal/jobs/controller.go:291,336-341= and =server/internal/store/queue.go:157-167,432-473=.
+   - Resolution :: Design, Transactional batch completion. Read =batch_id= first, lock the parent =batches= row =FOR UPDATE= before updating =runs=, then advance the batch in the same transaction. Step 7.
+   - Test :: T11.
+   - State :: addressed.
+
+34. =worker_cli.py='s =validate_skops= omits =hidden_size= and =classes= required by =classifiers= (=NOT NULL=), and =handleCreateTraining= writes an empty =s3_prefix= while =jobs/controller.go= leaves =training_jobs= metadata unset on =cpu_fit=.
+   - Evidence :: =web/src/singlomers_web/worker_cli.py:394-410=, =server/internal/store/migrations/001_init.sql:65-76=, =server/internal/httpapi/training.go:180=, and =server/internal/jobs/controller.go:349-354=.
+   - Resolution :: Design, HTTP list envelopes, MCP tools, and training wiring. Call =validate_skops_bytes= in =validate_skops=, persist =model_uri=/=model_sha256=/=metrics= on =training_jobs=, set =s3_prefix = training/<id>=, and serve =singlomers.agent_training.v1= on =GET /api/training/{id}/agent=. Step 11.
+   - Test :: T22, T27.
+   - State :: addressed.
+
+** Considerations and trade-offs
+
+18. Shipping the URL path fix before the real =derive_run= worker handler is unsafe because runs would transition to =done= with zero-filled artifacts.
+   - Evidence :: =web/src/singlomers_web/worker_cli.py:327-350=.
+   - Resolution :: Plan (open question 4). Ship phases A and B together; only the list-envelope hotfix may ship independently.
+   - Test :: none (release gating rule).
+   - State :: accepted.
+
+19. Keeping the in-process wake hold avoids a schema migration and serializes wake requests per model, at the cost of losing the remaining sleep timer on a leader restart.
+   - Evidence :: =server/internal/store/migrations/001_init.sql= and =server/internal/queue/runqueue.go:129-145=.
+   - Resolution :: Design, Alternatives considered (open question 1). Revisit durable waiting if leader restarts during wakes become frequent.
+   - Test :: T5, T8.
+   - State :: accepted.
+
+* Testing
+
+Regression requirement: =T1=, =T4=, =T5=, =T7=, =T13=, and =T17= must fail on =c28ec42= and pass after the corresponding steps.
+
+| Id  | Level       | Check                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+|-----+-------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| T1  | Unit        | =upstream.Client.CallGPU= posts to exact escaped path =/v1/models/<model>/v1/tissue/<task>= with auth, query, content type, and streamed body; rejects old suffix                                                                                                                                                                                                                                                                                                            |
+| T2  | Unit        | =upstream.Client.CallGPU= parses =x-singlomers-cells= header for =.npy=/=.h5ad= and JSON =cells= for URI receipts; rejects malformed or conflicting counts                                                                                                                                                                                                                                                                                                                         |
+| T3  | Unit        | =upstream.Client.CallGPU= returns =*UpstreamError= with parsed =RetryAfter= for delta-seconds and HTTP dates, and =0= for malformed headers                                                                                                                                                                                                                                                                                                                                      |
+| T4  | Integration | Shared admission rejects 2-cell =embedding= on =/api/runs/check=, =POST /api/runs= (=400=), and =/api/batches/check=; admits 3-cell =embedding=; rejects missing samples and duplicates; persists =classifier_id= on batches and members                                                                                                                                                                                                                                               |
+| T5  | Integration | =RunQueue= handles scripted =503=, =503=, =200= with =attempts=1=, =wait_seconds>0=, and observed =waiting= state; succeeds across a =720 s= wake; fails with =503= and =attempts=1= when wake budget expires (including an initial post-handover or retry POST bounded by remaining wake budget + compute grace)                                                                                                                                                                            |
+| T6  | Integration | =RunQueue= fails =404= and =422= after 1 call and fails =500= after =MaxGPUAttempts=2= calls                                                                                                                                                                                                                                                                                                                                                                                       |
+| T7  | Integration | Missing sample generation, manifest, or request object, short read, failed Wasabi upload, or missing URI output makes 0 upstream calls or enqueues no =derive_run= job                                                                                                                                                                                                                                                                                                     |
+| T8  | Integration | Cancel, planned leader SIGTERM handover, and expired lease recovery succeed for runs in state =waiting=, preserving persisted =wait_seconds= (including prior POST hold time) across handover                                                                                                                                                                                                                                                                                |
+| T9  | Unit        | =DispatchPlan= table test across task, size (=256 MiB - 1=, =256 MiB=, =256 MiB + 1=, =8 GiB + 1=), and classifier; verifies form, content type, output key, URI payload, and mismatched returned URI rejection                                                                                                                                                                                                                                                                    |
+| T10 | Integration | =RunQueue= persists =form=, =request_bytes=, and =output_bytes=, and stores task-specific output key and content type in Wasabi                                                                                                                                                                                                                                                                                                                                                  |
+| T11 | Integration | Batch completion enqueues 1 =derive_batch= for all-done and mixed batches, marks all-failed batches =failed= and all-cancelled =cancelled=, handles concurrent final member completions and completion-vs-cancel races without deadlocks or duplicates, routes settled-member batch retries transactionally while rejecting active-member retries with =409=, resets =wait_seconds=/=status=/=lease_until= on retried members, and skips pre-=SmokeCutoff= batches in =FinishReadyBatches= |
+| T12 | Integration | Signer authorizes every key in each built job spec and returns =403= for other keys; forged grants, stale results, and bad promotions are rejected; GC keeps inherited recluster keys for pinned generations                                                                                                                                                                                                                                                               |
+| T13 | Integration | =GET /api/training=, =/api/datasets=, and =/api/classifiers= return named envelopes for empty and populated tables                                                                                                                                                                                                                                                                                                                                                             |
+| T14 | Integration | MCP =singlomers_status=, =singlomers_get_training= (list and detail if in scope), and =singlomers_list_training_resources= decode real handler envelopes and bare arrays and fail on malformed JSON                                                                                                                                                                                                                                                                            |
+| T15 | Unit        | Svelte UI =npm test= passes for training store list decoders and =NewRun= classifier selector                                                                                                                                                                                                                                                                                                                                                                                |
+| T16 | Unit        | =web/tests/fake_switchyard.py= and =runqueue_test.go= fake servers reject requests lacking =/v1/tissue/=                                                                                                                                                                                                                                                                                                                                                                       |
+| T17 | Unit        | Worker =derive_run= for =embedding= on >=30 cells produces non-zero =cluster.bin=, valid =view.json= clusters, both =umap_1.bin= and =columns/umap_1.bin= manifest keys, and matches =derive.py= directly                                                                                                                                                                                                                                                                              |
+| T18 | Unit        | Worker =derive_run= for =simulation= and =classification= works on fixture =.h5ad=, =.npz=, and legacy inline JSON outputs                                                                                                                                                                                                                                                                                                                                                         |
+| T19 | Unit        | Worker =derive_run= on a 2-cell embedding catches =client.RunFailed= and writes =status: "error"=, =http_code: 422=, =retryable: false=                                                                                                                                                                                                                                                                                                                                            |
+| T20 | Unit        | Worker =recluster= inherits prior =umap= and =graph= keys; =annotated= opens in =anndata= with =obsm["X_singlomers"]=; =batch_annotated= produces a valid tar in member order                                                                                                                                                                                                                                                                                                          |
+| T21 | Unit        | Worker =derive_batch= and =batch_recluster= on 2 members produce real cohort views including landmark mapping                                                                                                                                                                                                                                                                                                                                                                |
+| T22 | Unit        | Worker =cpu_fit= fits valid =.skops= and =metrics.json= from single and batch embeddings, rejects invalid labels or uploads, and emits classifier registration metadata (=classes=, =hidden_size=, =sha256=)                                                                                                                                                                                                                                                                         |
+| T23 | Unit        | All 12 worker job kinds run with =sqlite3.connect= blocked and abort in-progress multipart uploads via =POST /internal/jobs/{id}/multipart/abort= on failure                                                                                                                                                                                                                                                                                                                 |
+| T24 | End-to-end  | Playwright =runtime.spec.ts= with =ExecDispatcher= and strict fake Switchyard runs upload, single run to =done=, batch view, recluster, and annotated download                                                                                                                                                                                                                                                                                                                 |
+| T25 | Staging     | GKE =singlomers-web-staging= smoke pass: body and URI runs for =embedding= and =simulation= with golden body-vs-URI output equivalence (=max abs diff <= 1e-5 * max abs body= on the same sample, task, and arguments before promotion), URI =classification= with classifier, 1 batch of 2, recluster, annotated download, 1 cold Spot wake, worker interruption, and MCP tools                                                                                                   |
+| T26 | Unit        | Store-free scientific-core parity tests in =web/tests/= verify =derive.py=, =agent_format.py=, =batch_derive.py=, and =training.py= (=fit_classifier_cpu_from_paths=) produce identical outputs with no SQLite =Store=                                                                                                                                                                                                                                                                 |
+| T27 | Integration | Go training parity tests verify =training/manager.go= dispatches =cpu_fit= for =classifier-fit=, =jobs/controller.go= registers usable =classifiers= rows on both =validate_skops= and =cpu_fit=, and =GET /api/training/{id}/agent= returns job digests                                                                                                                                                                                                                                 |
+| T28 | Integration | =POST /api/runs/{id}/retry= requeues standalone =failed= and =cancelled= runs with =output_key IS NULL= resetting all 8 fields (=state=, =cancel_requested=, =attempts=, =wait_seconds=, =status=, =error=, =finished_at=, =lease_until=), preserves derive-only retry when =output_key= is set, and returns =409 Conflict= when =batch_id IS NOT NULL=                                                                                                                                                |
+
+* Measurement
+
+Measured on staging and production after rollout using SQL queries on CloudNativePG (=singlomers-pg-1=, database =app=), Prometheus =/metrics=, and Kubernetes pod logs. Record date, cluster, commit SHA, and raw samples for every check.
+
+| Id  | Target                                                                                                                                                                    | How to verify                              |
+|-----+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------+--------------------------------------------|
+| M1  | 0 runs created after rollout with =error LIKE 'upstream status 404%'=                                                                                                       | SQL on =runs=                                |
+| M2  | At least 19 of the first 20 production runs reach =done= (any failure has an unrelated cause)                                                                               | SQL on =runs=                                |
+| M3  | Cold wake on parked model reaches =done= with =attempts = 1= and =wait_seconds > 0=                                                                                             | SQL on =runs=                                |
+| M4  | Run exceeding =--gpu-wake-budget= fails once with =status = 503= and =attempts = 1=                                                                                             | Staging trial + SQL                        |
+| M5  | Refused 2-cell embedding makes 0 Switchyard requests                                                                                                                      | Switchyard logs                            |
+| M6  | =request_bytes= and =form= are non-NULL for 100% of post-rollout runs that reach GPU dispatch (=status IS NOT NULL OR output_key IS NOT NULL=); pre-dispatch refusals stay NULL | SQL on =runs=                                |
+| M7  | First 20 =derive_run= jobs: p50 and max wall time (=finished_at - container_started_at=) and =peak_rss_bytes < 8 GiB=                                                           | SQL on =cpu_jobs=                            |
+| M8  | 0 batches stay in =running= with 0 active members for more than =60 s=                                                                                                        | SQL on =batches= and =runs=                    |
+| M9  | =singlomers_status=, =singlomers_get_training=, and =singlomers_list_training_resources= return 0 errors                                                                        | MCP calls + =singlomers-web= logs            |
+| M10 | Leader pod RSS during body-form run of largest staging sample stays below pod memory limit                                                                                | =kubectl top pod= before and after streaming |
+
+* Plan
+
+Deliver in 3 sequential phases on 1 feature branch (=fix/web-runtime-runs=), keeping CI green on every commit:
+
+1. *Phase A: Upstream wire contracts and GPU dispatch (Go).* Fix =/v1/tissue/{task}= URL, =x-singlomers-cells= header, typed =UpstreamError=, strict fake Switchyard, shared admission and 3-cell pre-flight, =waiting= state loop, =StatObject= and streaming, and =DispatchPlan= with URI form and typed outputs.
+2. *Phase B: CPU job specs, batch completion, and real Python worker.* Add centralized job spec builders with =allowed_reads= and GC pin traversal, transactional batch completion plus leader sweep, store-free scientific functions, all 7 real worker handlers, =client.RunFailed= error mapping, and scoped classifier/training wiring.
+3. *Phase C: List envelopes, end-to-end verification, and GKE rollout.* Restore named envelopes on =/api/training=, =/api/datasets=, and =/api/classifiers= with tolerant MCP and UI decoders, update Playwright E2E, deploy paired images to staging (=T25=), roll production under =--smoke-admin-only=, verify =M1=-=M10=, and execute operator-approved recovery of runs #160-#241.
+
+Phase A must not deploy to production without Phase B (open question 4, consideration 18). The list-envelope fix in Phase C has no dependency on Phases A or B and can ship earlier as a standalone hotfix if desired.
+
+* Open questions
+
+1. Where does a run wait for a Spot GPU wake, and from what point is the wake budget measured?
+   - Option A :: In-process hold in =RunQueue.dispatchOne=. Transition =running= to =waiting= under the same =dispatch_epoch= and lease, keep the model slot, renew the lease during sleep, extend lease recovery, handover, and cancel to =waiting=, and measure the budget from first dispatch. Needs no schema migration.
+   - Option B :: Durable waiting in PostgreSQL. Add a migration with =retry_at=, =wait_started_at=, and =dispatch_deadline=, refund the attempt, release the lease and model slot, and reclaim due =waiting= rows in =ClaimNextRun=.
+   - Option C :: Use Option A now and move to Option B in a follow-up only if leader restarts during wakes prove frequent in production.
+   - Recommendation :: C. Option A matches legacy behavior, avoids a schema migration, and prevents concurrent 503 storms on a parked model while surviving planned handovers and crashes via extended lease recovery.
+   - The body is written for C.
+   - Decision :: C.
+   - Reflected in :: Summary; Architecture; Design, Spot GPU wake wait loop; Edge cases; Bugs and design considerations (2, 8, 19); Testing (T5, T8); Work plan steps 3 and 4. The body was written for C and matches.
+
+2. How should the list response shape mismatch on =GET /api/training=, =/api/datasets=, and =/api/classifiers= be resolved?
+   - Option A :: Restore the named envelopes (=jobs=, =datasets=, =classifiers=) in the 3 Go handlers, and make MCP and UI decoders tolerate either shape while rejecting malformed payloads.
+   - Option B :: Keep bare JSON arrays in Go and update only the MCP and Svelte UI consumers.
+   - Option C :: Restore named envelopes in Go and add an explicit query or header compatibility mode for bare arrays if an external client needs it.
+   - Recommendation :: A. Restoring the envelopes fixes both MCP tools and the Svelte UI Training and =NewRun= pages in 1 producer and matches the legacy FastAPI contract.
+   - The body is written for A.
+   - Decision :: A.
+   - Reflected in :: Summary; Design, HTTP list envelopes, MCP tools, and training wiring; Bugs and design considerations (15); Testing (T13, T14, T15); Work plan step 12. The body was written for A and matches.
+
+3. What is the wake budget for 1 run, and how does =RunQueue= handle a =503= that has no numeric =Retry-After= header?
+   - Option A :: Default wake budget =30 min= (configurable via =--gpu-wake-budget=); when =Retry-After= is absent or invalid, wait =15 s= with jitter only if =error.code= is =capacity_unavailable=, else use attempt-based retry.
+   - Option B :: Default wake budget =60 min= (matching the HTTP client timeout), with the same missing-header rule.
+   - Option C :: Default wake budget =15 min=; fail immediately when =Retry-After= is absent, matching the legacy Python client.
+   - Recommendation :: A. Production run #234 exceeded the =12 min= (=720 s=) Policy timeout on a Spot node, so =30 min= gives enough margin for 1 Spot retry without stalling a model queue for an hour, and the =capacity_unavailable= fallback protects against missing headers.
+   - The body is written for A.
+   - Decision :: A.
+   - Reflected in :: Summary; Design, Spot GPU wake wait loop; Edge cases; Bugs and design considerations (2); Testing (T3, T5); Measurement (M4); Work plan step 4. The body was written for A and matches.
+
+4. Must the =/v1/tissue/= path fix and the real worker handlers ship together in 1 production release?
+   - Option A :: Ship Phases A, B, and C together in 1 release.
+   - Option B :: Ship the 3 list-envelope fixes as an optional hotfix first, then ship Phases A and B together in 1 release.
+   - Option C :: Ship the path fix first under =--smoke-admin-only= and ship the real worker later.
+   - Recommendation :: B. Shipping the path fix while =derive_run= is still a stub would mark production runs =done= with zero-filled views, whereas the list-envelope fix is independent and immediately unblocks =singlomers_status= and the Training page.
+   - The body is written for B.
+   - Decision :: B.
+   - Reflected in :: Background; Bugs and design considerations (18); Plan; Work plan step 15. The body was written for B and matches.
+
+5. Which object is passed as =input_uri= in a URI-form GPU call?
+   - Option A :: The canonical Wasabi sample =s3://<wasabi>/samples/<sample_id>/sample.h5ad=, validated by 1 golden comparison against body form before staging promotion.
+   - Option B :: A per-run copy of GCS =gen/<gen>/request.h5ad= staged into Wasabi at =uri-staging/runs/<id>/e<epoch>/request.h5ad= and deleted after the call.
+   - Option C :: Grant =singlomers-serve= direct read access to the GCS hot bucket and pass the GCS URI.
+   - Recommendation :: A. =singlomers-serve= already holds Wasabi credentials, and avoiding an extra copy eliminates transferring up to =8 GiB= through the Go control plane on every URI-form run.
+   - The body is written for A.
+   - Decision :: A.
+   - Reflected in :: Summary; Architecture; Design, Dispatch plan, storage streaming, and typed outputs; Bugs and design considerations (5, 10); Testing (T9, T25); Work plan step 5. The body was written for A and matches.
+
+6. Should all =classification= runs use the URI form so that the saved output is always =output.npz=?
+   - Option A :: Yes: every =classification= run sends =input_uri= and =output_uri= (plus =classifier_uri= when =classifier_id= is set) and stores =output.npz=.
+   - Option B :: No: use body form when =classifier_id= is empty and size is at most =256 MiB=, and convert the JSON response to =.npz= in the worker.
+   - Option C :: No: use body form for small runs and teach =derive_classification= and =annotated= to read inline JSON directly.
+   - Recommendation :: A. Always using URI form for =classification= keeps 1 output format (=output.npz=) across =derive_classification= and =annotated= without extra conversion paths.
+   - The body is written for A.
+   - Decision :: A.
+   - Reflected in :: Summary; Architecture; Design, Dispatch plan, storage streaming, and typed outputs; Bugs and design considerations (5); Testing (T9, T18, T25); Work plan step 5. The body was written for A and matches.
+
+7. How should the 82 failed runs (#160-#241) and any post-cutover stub-derived generations be recovered?
+   - Option A :: Run a read-only SQL inventory, extend =POST /api/runs/{id}/retry= to support failed or cancelled runs with =output_key IS NULL=, and requeue approved runs in small audited groups keeping original IDs.
+   - Option B :: Requeue the listed run IDs via a one-time operator SQL statement or CLI subcommand.
+   - Option C :: Automatically replay all eligible =404= and =503= runs on startup after rollout.
+   - Option D :: Leave historical rows immutable and ask users to resubmit.
+   - Recommendation :: A. Extending =/api/runs/{id}/retry= also fixes future wake-budget failures, while operator-approved grouped replay avoids saturating Spot GPU quota or duplicating already-resubmitted work.
+   - The body is written for A.
+   - Decision :: A.
+   - Reflected in :: Architecture (Run states); Migration, Recovery of historical failed runs; Plan; Work plan steps 12 and 15. The body was written for A and matches.
+
+8. Which adjacent training defects are in scope for this release?
+   - Option A :: Include classifier row registration on =validate_skops= and =cpu_fit=, the =classifier-fit= recipe-name fix in =training/manager.go=, and =GET /api/training/{id}/agent=; defer =deploy=, =undeploy=, =delete=, and recipe redesign to a follow-up.
+   - Option B :: Include all missing training routes (=deploy=, =undeploy=, =delete=, and =agent=) in this release.
+   - Option C :: Keep only inference with existing classifiers and the 3 list envelopes; disable incomplete training endpoints and document them as known defects.
+   - Recommendation :: A. Without classifier registration and the recipe-name fix, the upload-or-fit-to-classification workflow remains broken even after URI dispatch and list envelopes are repaired.
+   - The body is written for A.
+   - Decision :: A.
+   - Reflected in :: Summary; Goals and non-goals; Design, HTTP list envelopes, MCP tools, and training wiring; Bugs and design considerations (16); Testing (T14, T22); Work plan step 11. The body was written for A and matches.
+
+9. Where is the 3-cell minimum enforced, and for which tasks?
+   - Option A :: =embedding= only, =cells >= 3=: failed check in =/api/runs/check= and =/api/batches/check=, HTTP =400= on =POST /api/runs=, and final guard in =RunQueue.dispatchOne=.
+   - Option B :: =embedding= only, at dispatch time only.
+   - Option C :: All tasks with a shared minimum cell count at creation time.
+   - Recommendation :: A. Only =derive_embedding= requires 3 or more cells; rejecting at creation gives immediate user feedback while the dispatch guard catches queued legacy rows and batch members.
+   - The body is written for A.
+   - Decision :: A.
+   - Reflected in :: Summary; Design, Admission and pre-flight validation; Edge cases; Bugs and design considerations (4); Testing (T4, T19); Measurement (M5); Work plan steps 2 and 5. The body was written for A and matches.
+
+10. When some members of a batch fail or cancel individually, should the batch still derive and publish a cohort from the =done= members?
+    - Option A :: Yes: once every member is terminal and at least 1 is =done=, derive the cohort from =done= members, show excluded counts in views and exports, and suppress publication after a whole-batch cancel.
+    - Option B :: No: any failed member fails the entire batch until the user retries it.
+    - Option C :: Derive a partial cohort only above a configurable pass threshold or after explicit confirmation.
+    - Recommendation :: A. This preserves the legacy =batch_derive.py= rule and keeps useful GPU results while making exclusions explicit in views and exports.
+    - The body is written for A.
+    - Decision :: A.
+    - Reflected in :: Summary; Design, Transactional batch completion; Edge cases; Bugs and design considerations (7); Testing (T11, T21); Work plan step 7. The body was written for A and matches.
+
+11. Should the Go control plane stream GPU request and response bodies in this release?
+    - Option A :: Yes: add =ObjectStore.StatObject= (=HeadObject=) and =GetStream=, stream GCS request bytes to Switchyard, and stream body-form responses directly into Wasabi via =PutStream=.
+    - Option B :: Keep bodies up to =256 MiB= in memory and only bypass the disk LRU for request objects.
+    - Option C :: Keep the current =io.ReadAll= buffering and raise the =singlomers-web= pod memory limit.
+    - Recommendation :: A. =StatObject= is already needed to decide body vs URI form before reading, and streaming prevents a =256 MiB= request plus response from OOM-killing the leader pod.
+    - The body is written for A.
+    - Decision :: A.
+    - Reflected in :: Summary; Architecture; Design, Upstream client and streaming and Dispatch plan, storage streaming, and typed outputs; Bugs and design considerations (11); Testing (T1, T10); Measurement (M10); Work plan steps 1 and 5. The body was written for A and matches.
+
+12. How should the =30 min= wake budget be measured across leader handovers without a =first_dispatched_at= column, and how should an outstanding upstream POST be bounded? Raised on 2026-12-23 by the grill pass (=dd-grill-peers-of-agy=: =claude-decisions+hazards=, =codex-simplicity+grounding+workplan=).
+    - Option A :: Measure against persisted =runs.wait_seconds + elapsedThisClaim + nextDelay= (no migration) and bound each retry POST context to =min(3600 s, remainingWakeBudget + 10 min)= compute grace.
+    - Option B :: Measure against persisted =runs.wait_seconds + elapsedThisClaim + nextDelay= and keep the existing =3600 s= HTTP timeout on each POST.
+    - Option C :: Use a per-claim in-memory timer only (resets on leader handover) with a remaining-budget context cap.
+    - Option D :: Add a =first_dispatched_at= column via a new PostgreSQL migration.
+    - Recommendation :: A. Reusing persisted =runs.wait_seconds= survives leader handovers without a schema migration, and capping each retry POST context prevents a slow Switchyard wake from hanging far past =--gpu-wake-budget=.
+    - Decision :: A.
+    - Reflected in :: Design, Spot GPU wake wait loop; Edge cases; Testing (T5); Work plan step 4.
+
+13. How should =POST /api/runs/{id}/retry= behave when called on a run that belongs to a batch (=batch_id IS NOT NULL=)? Raised on 2026-12-23 by the grill pass (=dd-grill-peers-of-agy=: =claude-decisions+hazards=).
+    - Option A :: Reject per-run retry with =409 Conflict= when =batch_id IS NOT NULL= and direct callers to =POST /api/batches/{id}/retry=.
+    - Option B :: Reopen the parent batch (=state = 'running'=, =finished_at = NULL=) in the same transaction so =AdvanceBatchIfSettledTx= re-derives a fresh cohort when the retried member finishes.
+    - Recommendation :: A. All 82 historical failed runs are standalone (=batch_id IS NULL=), and rejecting per-run batch-member retries prevents stale partial cohorts while keeping batch retry logic in 1 place.
+    - Decision :: A.
+    - Reflected in :: Design, Transactional batch completion; Migration, Recovery of historical failed runs; Edge cases; Work plan step 12.
+
+14. Should =POST /api/runs/{id}/retry= or an operator command support re-deriving =done= runs given that live Postgres has 0 post-cutover stub-derived =done= runs or batches? Raised on 2026-12-23 by the grill pass (=dd-grill-peers-of-agy=: =claude-decisions+hazards=).
+    - Option A :: Omit =done=-run re-derivation and limit retry recovery strictly to =failed= and =cancelled= runs.
+    - Option B :: Allow admin-gated re-derivation of =done= runs via =POST /api/runs/{id}/retry= when =output_key IS NOT NULL=.
+    - Option C :: Add a dedicated operator CLI subcommand for re-deriving approved =done= runs and batches.
+    - Recommendation :: A. Live CloudNativePG verified 0 post-cutover =done= runs or batches on 2026-12-23, so no stub-derived artifacts exist to recover.
+    - Decision :: A.
+    - Reflected in :: Migration, Recovery of historical failed runs; Work plan step 12.
+
+15. Should Step 6 centralize spec builders for all 12 CPU job kinds or only the 7 affected by this design? Raised on 2026-12-23 by the grill pass (=dd-grill-peers-of-agy=: =codex-simplicity+grounding+workplan=).
+    - Option A :: Limit centralized builders in =server/internal/store/jobspec.go= to the 7 derivation, recluster, annotated-export, and =cpu_fit= job kinds touched by this design.
+    - Option B :: Expand Step 6 to centralize all 12 CPU job kinds including =ingest=, =preprocess=, =validate_skops=, and =build_request=.
+    - Recommendation :: A. Keeping Step 6 scoped to the 7 changed job kinds avoids churning working ingest and validation enqueue paths.
+    - Decision :: A.
+    - Reflected in :: Architecture (Types and interfaces); Design, Job spec builders and signer authorization; Work plan step 6.
+
+16. What rollback contract governs production if rolling back to =681e9cd8= restores the stub worker image? Raised on 2026-12-23 by the grill pass (=dd-grill-peers-of-agy=: =claude-decisions+hazards=).
+    - Option A :: Permit =helm rollback= to =681e9cd8= only during the =--smoke-admin-only= canary window (after cancelling canary jobs and resetting =waiting= rows); once live writes open, fix forward.
+    - Option B :: Support full post-cutover =helm rollback= to =681e9cd8= by cancelling or holding all queued and launching post-upgrade =cpu_jobs= and resetting =waiting= rows before switching images.
+    - Recommendation :: A. Matching =designs/web-runtime.org='s canary-only rollback rule eliminates the risk of the old stub worker corrupting live user runs.
+    - Decision :: A.
+    - Reflected in :: Migration, Rollout and rollback; Bugs and design considerations (17, 25); Work plan steps 14 and 15.
+
+* Work plan
+
+The steps are in order. Each step is 1 commit on =fix/web-runtime-runs= in =singlomers-serve=.
+
+1. =singlomers-serve=, upstream: fix =/v1/tissue/{task}= path, =x-singlomers-cells= header, typed =UpstreamError=, streaming, and strict fake Switchyard; tests.
+2. =singlomers-serve=, admission: share run and batch validation, enforce 3-cell =embedding= pre-flight, and persist =classifier_id= on batches; tests.
+3. =singlomers-serve=, store: add =SetRunWaitingCAS= and =ResumeRunCAS= and extend lease renewal, recovery, handover, and cancel to =waiting=; tests.
+4. =singlomers-serve=, queue: implement capacity =503=/=429= wake wait loop and add =--max-gpu-attempts= and =--gpu-wake-budget= flags; tests.
+5. =singlomers-serve=, storage and dispatch: add =StatObject=, =GetStream=, =DispatchPlan=, URI-form payloads, typed output keys, and artifact verification; tests.
+6. =singlomers-serve=, jobs: add centralized job spec builders for the 7 affected kinds in =store/jobspec.go=, wire their enqueue sites, and walk pinned generation manifests in =RunGenerationGC=; tests.
+7. =singlomers-serve=, batches: add transactional batch completion trigger (including settled-member batch retry) and leader =FinishReadyBatches= sweep; tests.
+8. =singlomers-serve=, python derive: extract store-free entry points in =derive.py=, =agent_format.py=, =batch_derive.py=, and =training.py=; tests.
+9. =singlomers-serve=, worker single-run: replace =derive_run=, =recluster=, and =annotated= stubs with real handlers, streamed downloads, and =client.RunFailed= mapping; tests.
+10. =singlomers-serve=, worker batch and fit: replace =derive_batch=, =batch_recluster=, =batch_annotated=, and =cpu_fit= stubs with real handlers; tests.
+11. =singlomers-serve=, training parity: fix =classifier-fit= recipe match, register =classifiers= rows on =validate_skops= and =cpu_fit=, and add =GET /api/training/{id}/agent=; tests.
+12. =singlomers-serve=, collections: restore named envelopes on =/api/training=, =/api/datasets=, and =/api/classifiers=, add tolerant MCP and UI decoders, and extend =POST /api/runs/{id}/retry= for no-output runs; tests.
+13. =singlomers-serve=, e2e: update Playwright =runtime.spec.ts= and =web/e2e/serve.py= for strict paths, real derivations, batch cohort views, recluster, and annotated downloads; tests.
+14. =singlomers-serve=, docs and CI: document staging, rollback (=waiting= reset), and recovery in =deploy/gke/README.md= and pass full Go, Python, UI, Helm, and Playwright CI.
+15. =singlomers-serve=, release: build paired images, run staging smoke =T25=, deploy production under =--smoke-admin-only=, verify =M1=-=M10=, execute approved recovery of runs #160-#241, and record results.
+
+* Work plan details
+
+** Step 1: =singlomers-serve=, upstream
+
+- Repo :: =singlomers-serve=, branch =fix/web-runtime-runs=.
+- Depends on :: none.
+- Files :: =server/internal/upstream/client.go= (changed), =server/internal/upstream/client_test.go= (new or changed), =server/internal/queue/runqueue.go= (changed: minimal CallGPU adapter), =server/internal/queue/runqueue_test.go= (changed), =web/tests/fake_switchyard.py= (changed).
+- Tests :: T1, T2, T3, T16.
+- Verify :: =(cd server && go test -race ./internal/upstream ./internal/queue) && (cd web && uv run pytest tests/test_client.py)=. Expected: all upstream path, header, =Retry-After=, streaming, queue compile/adapter, and fake-Switchyard rejection tests pass.
+- Done when :: =CallGPU= sends =/v1/models/<escaped>/v1/tissue/<task>=, returns =*UpstreamError= and parsed =Cells=, streams responses, =runqueue.go= compiles cleanly, and fake Switchyard rejects bare =/<task>= paths.
+- Rollback :: Revert the commit.
+
+** Step 2: =singlomers-serve=, admission
+
+- Repo :: =singlomers-serve=, branch =fix/web-runtime-runs=.
+- Depends on :: step 1.
+- Files :: =server/internal/sanity/sanity.go= (changed), =server/internal/httpapi/runs.go= (changed), =server/internal/httpapi/batches.go= (changed), =server/internal/httpapi/httpapi_test.go= (changed).
+- Tests :: T4.
+- Verify :: =(cd server && go test -race ./internal/httpapi ./internal/sanity)=. Expected: 2-cell =embedding= is refused at check and create, 3-cell =embedding= passes, and batch =classifier_id= persists.
+- Done when :: Check and create routes share validation and reject malformed or invalid-cell requests before enqueueing.
+- Rollback :: Revert the commit.
+
+** Step 3: =singlomers-serve=, store
+
+- Repo :: =singlomers-serve=, branch =fix/web-runtime-runs=.
+- Depends on :: step 1.
+- Files :: =server/internal/store/queue.go= (changed), =server/internal/store/store_test.go= (changed).
+- Tests :: T8.
+- Verify :: =(cd server && go test -race ./internal/store)=. Expected: =SetRunWaitingCAS=, =ResumeRunCAS=, and =waiting= handling in renew, requeue, recover, and cancel pass.
+- Done when :: PostgreSQL store methods support =waiting= transitions and recovery under =dispatch_epoch= without schema changes.
+- Rollback :: Revert the commit.
+
+** Step 4: =singlomers-serve=, queue
+
+- Repo :: =singlomers-serve=, branch =fix/web-runtime-runs=.
+- Depends on :: steps 1 and 3.
+- Files :: =server/internal/queue/runqueue.go= (changed), =server/internal/queue/runqueue_test.go= (changed), =server/cmd/singlomers-web/main.go= (changed).
+- Tests :: T5, T6, T8.
+- Verify :: =(cd server && go test -race ./internal/queue)=. Expected: scripted =503= wakes finish with =attempts=1= and =wait_seconds>0=, budget expiry fails once with =503=, and cancel or SIGTERM during =waiting= succeeds.
+- Done when :: =RunQueue= honors =Retry-After= and =capacity_unavailable= within =--gpu-wake-budget= without burning GPU attempts.
+- Rollback :: Revert the commit.
+
+** Step 5: =singlomers-serve=, storage and dispatch
+
+- Repo :: =singlomers-serve=, branch =fix/web-runtime-runs=.
+- Depends on :: steps 2 and 4.
+- Files :: =server/internal/storage/objectstore.go= (changed), =server/internal/storage/fakes3.go= (changed), =server/internal/storage/storage_test.go= (changed), =server/internal/queue/plan.go= (new), =server/internal/queue/plan_test.go= (new), =server/internal/queue/runqueue.go= (changed), =server/internal/queue/runqueue_test.go= (changed: seed valid 3-cell sample/manifest/request fixture and bound waits).
+- Tests :: T7, T9, T10.
+- Verify :: =(cd server && go test -race ./internal/storage ./internal/queue)=. Expected: =StatObject=, streaming, form selection, typed outputs, URI verification, fresh stream reopen, =PutStream= retryable =502= handling, and input-error refusal pass.
+- Done when :: =dispatchOne= fails closed on missing inputs, chooses body vs URI form accurately, streams payloads with fresh reader per retry, stores typed outputs, and records =form= and =request_bytes=.
+- Rollback :: Revert the commit.
+
+** Step 6: =singlomers-serve=, jobs
+
+- Repo :: =singlomers-serve=, branch =fix/web-runtime-runs=.
+- Depends on :: step 5.
+- Files :: =server/internal/store/jobspec.go= (new), =server/internal/jobs/gc.go= (changed), =server/internal/jobs/controller_test.go= (changed), =server/internal/queue/runqueue.go= (changed), =server/internal/httpapi/runs.go= (changed), =server/internal/httpapi/batches.go= (changed), =server/internal/training/manager.go= (changed), =server/internal/training/manager_test.go= (changed), =server/cmd/singlomers-web/main.go= (changed: pass =GCSBucket= and =WasabiBucket= to =training.Config=).
+- Tests :: T12.
+- Verify :: =(cd server && go test -race ./internal/store ./internal/jobs ./internal/httpapi ./internal/queue ./internal/storage ./internal/training)=. Expected: signer accepts every key in the 7 built specs (including =cpu_fit=), rejects unauthorized keys, and GC retains inherited recluster keys with no import cycle.
+- Done when :: All 7 affected CPU job kinds use centralized spec builders in =store/jobspec.go= and GC walks pinned generation manifests.
+- Rollback :: Revert the commit.
+
+** Step 7: =singlomers-serve=, batches
+
+- Repo :: =singlomers-serve=, branch =fix/web-runtime-runs=.
+- Depends on :: step 6.
+- Files :: =server/internal/store/queue.go= (changed), =server/internal/store/store_test.go= (changed), =server/internal/jobs/controller.go= (changed), =server/internal/jobs/controller_test.go= (changed), =server/internal/queue/runqueue.go= (changed), =server/internal/httpapi/batches.go= (changed), =server/internal/httpapi/httpapi_test.go= (changed).
+- Tests :: T11.
+- Verify :: =(cd server && go test -race ./internal/store ./internal/jobs ./internal/queue ./internal/httpapi)=. Expected: all-done, mixed, all-failed, cancelled, concurrent-finish, settled-member batch-retry, and =wait_seconds=/=status=/=lease_until= reset tests pass with at most 1 =derive_batch= job.
+- Done when :: Batches advance to =deriving=, =done=, =failed=, or =cancelled= automatically via transactional trigger (including batch retry with full member reset) and the =15 s= leader sweep.
+- Rollback :: Revert the commit.
+
+** Step 8: =singlomers-serve=, python derive
+
+- Repo :: =singlomers-serve=, branch =fix/web-runtime-runs=.
+- Depends on :: none.
+- Files :: =web/src/singlomers_web/derive.py= (changed), =web/src/singlomers_web/agent_format.py= (changed), =web/src/singlomers_web/batch_derive.py= (changed), =web/src/singlomers_web/training.py= (changed: extract =fit_classifier_cpu_from_paths=), =web/tests/test_derive.py= (changed), =web/tests/test_batch_derive.py= (changed), =web/tests/test_training_store.py= (changed).
+- Tests :: T26.
+- Verify :: =(cd web && uv run pytest tests/test_derive.py tests/test_batch_derive.py tests/test_agent_format.py tests/test_training_store.py)=. Expected: all existing scientific tests and store-free parity tests pass with no SQLite =Store=.
+- Done when :: Single-run, batch derivation, and CPU classifier fitting run from plain row dicts and local directories without SQLite.
+- Rollback :: Revert the commit.
+
+** Step 9: =singlomers-serve=, worker single-run
+
+- Repo :: =singlomers-serve=, branch =fix/web-runtime-runs=.
+- Depends on :: steps 6 and 8.
+- Files :: =server/internal/storage/objectstore.go= (changed: =AbortMultipart=), =server/internal/storage/storage_test.go= (changed), =server/internal/httpapi/signer.go= (changed: =POST /internal/jobs/{id}/multipart/abort=), =server/internal/httpapi/httpapi_test.go= (changed), =web/src/singlomers_web/worker_cli.py= (changed), =web/tests/test_worker_cli.py= (changed).
+- Tests :: T17, T18, T19, T20, T23.
+- Verify :: =(cd server && go test -race ./internal/storage ./internal/httpapi) && (cd web && uv run ruff check . && uv run pytest tests/test_worker_cli.py)=. Expected: signer =multipart/abort=, real =derive_run=, =recluster=, and =annotated= pass with =sqlite3.connect= forbidden and 2-cell embedding returns =http_code=422=.
+- Done when :: Single-run worker jobs write real scientific artifacts, dual manifest keys, typed error results, and abort multipart uploads cleanly via the internal signer.
+- Rollback :: Revert the commit.
+
+** Step 10: =singlomers-serve=, worker batch and fit
+
+- Repo :: =singlomers-serve=, branch =fix/web-runtime-runs=.
+- Depends on :: steps 8 and 9.
+- Files :: =web/src/singlomers_web/worker_cli.py= (changed), =web/tests/test_worker_cli.py= (changed).
+- Tests :: T20, T21, T22, T23.
+- Verify :: =(cd web && uv run ruff check . && uv run pytest)=. Expected: real =derive_batch=, =batch_recluster=, =batch_annotated=, and =cpu_fit= pass with zero database access.
+- Done when :: Zero stub handlers remain in =worker_cli.py=.
+- Rollback :: Revert the commit.
+
+** Step 11: =singlomers-serve=, training parity
+
+- Repo :: =singlomers-serve=, branch =fix/web-runtime-runs=.
+- Depends on :: steps 6 and 10.
+- Files :: =server/internal/training/manager.go= (changed), =server/internal/training/manager_test.go= (changed), =server/internal/jobs/controller.go= (changed), =server/internal/jobs/controller_test.go= (changed), =server/internal/httpapi/server.go= (changed), =server/internal/httpapi/training.go= (changed), =server/internal/httpapi/httpapi_test.go= (changed), =web/src/singlomers_web/worker_cli.py= (changed), =web/tests/test_worker_cli.py= (changed).
+- Tests :: T22, T27.
+- Verify :: =(cd server && go test -race ./internal/training ./internal/jobs ./internal/httpapi) && (cd web && uv run pytest tests/test_worker_cli.py)=. Expected: =classifier-fit= enqueues =cpu_fit=, both =validate_skops= and =cpu_fit= insert usable =classifiers= rows in PostgreSQL, and =GET /api/training/{id}/agent= returns job digests.
+- Done when :: Uploaded and fitted classifiers register in PostgreSQL and are usable in classification runs.
+- Rollback :: Revert the commit.
+
+** Step 12: =singlomers-serve=, collections
+
+- Repo :: =singlomers-serve=, branch =fix/web-runtime-runs=.
+- Depends on :: step 3.
+- Files :: =server/internal/httpapi/training.go= (changed), =server/internal/httpapi/runs.go= (changed), =server/internal/store/queue.go= (changed), =server/internal/httpapi/httpapi_test.go= (changed), =server/internal/mcp/tools/samples.go= (changed), =server/internal/mcp/tools/training.go= (changed), =server/internal/mcp/tools/tools_test.go= (changed), =server/internal/mcp/webtest/fake.go= (changed), =web/ui/src/lib/training.svelte.ts= (changed), =web/ui/src/views/NewRun.svelte= (changed), =web/ui/src/views/Runs.svelte= (changed: total-wake =wait_seconds= tooltip), =web/ui/src/views/Training.test.ts= (changed), =web/ui/src/lib/api.test.ts= (changed).
+- Tests :: T13, T14, T15, T28.
+- Verify :: =(cd server && go test -race ./internal/mcp/... ./internal/httpapi ./internal/store) && (cd web/ui && npm run check && npm test)=. Expected: named envelopes, tolerant MCP and UI decoders (populated, empty, bare-array, and malformed payloads), and standalone no-output retry (=409 Conflict= on batch members, full 8-field reset) pass.
+- Done when :: =singlomers_status=, =singlomers_get_training=, =singlomers_list_training_resources=, Training UI, and standalone no-output run retry (=409 Conflict= on batch members, full field reset including =cancel_requested= and =wait_seconds=) all work.
+- Rollback :: Revert the commit.
+
+** Step 13: =singlomers-serve=, e2e
+
+- Repo :: =singlomers-serve=, branch =fix/web-runtime-runs=.
+- Depends on :: steps 7, 9, 10, 11, and 12.
+- Files :: =web/e2e/serve.py= (changed), =web/e2e/tests/runtime.spec.ts= (changed).
+- Tests :: T24.
+- Verify :: =(cd web/e2e && npx playwright test tests/runtime.spec.ts)=. Expected: Playwright E2E passes against Go, PostgreSQL, =ExecDispatcher=, real Python worker, and strict fake Switchyard.
+- Done when :: Automated E2E proves upload, single run, batch cohort, recluster, and annotated download end-to-end.
+- Rollback :: Revert the commit.
+
+** Step 14: =singlomers-serve=, docs and CI
+
+- Repo :: =singlomers-serve=, branch =fix/web-runtime-runs=.
+- Depends on :: step 13.
+- Files :: =deploy/gke/README.md= (changed).
+- Tests :: T1-T24, T26-T28.
+- Verify :: =(cd server && test -z "$(gofmt -l .)" && go vet ./... && go test -race ./...) && (cd web && uv run ruff check . && uv run ruff format --check . && uv run pytest) && (cd web/ui && npm run check && npm test && npm run build) && helm lint deploy/helm/singlomers-web && scripts/check-chart-runtime.sh && (cd web/e2e && npx playwright test tests/runtime.spec.ts)=. Expected: every CI check exits 0.
+- Done when :: Full repository CI is green and staging, rollback, and recovery steps are documented.
+- Rollback :: Revert the commit.
+
+** Step 15: =singlomers-serve=, release
+
+- Repo :: =singlomers-serve=, branch =fix/web-runtime-runs=.
+- Depends on :: step 14.
+- Files :: =designs/web-runtime-run-fixes.org= (changed: Progress and Measurement results).
+- Tests :: T25.
+- Verify :: Build paired images via =deploy/gke/web.sh image=, deploy =singlomers-web-staging= and pass =T25=, deploy production under =--smoke-admin-only=, pass admin canaries, open live writes, and verify =M1=-=M10=. Expected: all staging and production targets pass and approved recovery of runs #160-#241 completes cleanly.
+- Done when :: Production =https://singlomers.com= completes single and batch runs end-to-end and dated results are recorded in =* Measurement=.
+- Rollback :: Permitted only during the =--smoke-admin-only= canary window after cancelling all canary =cpu_jobs= and resetting any =waiting= runs in Postgres to =queued= with =lease_until = NULL=, then running =helm rollback= to the recorded =681e9cd8= revision. Once live writes open, fix forward.
