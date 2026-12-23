@@ -144,10 +144,18 @@ pg() { kubectl -n "${NAMESPACE:-singlomers-web}" exec -i singlomers-pg-1 -c post
 
 ```sh
 deploy/gke/web.sh image
-export NAMESPACE=singlomers-web-staging WEB_HOST=staging.singlomers.com \
-  S3_BUCKET=singlomers-gke-staging VALUES=deploy/gke/singlomers-web-staging.yaml
-deploy/gke/web.sh deploy
+TAG="$(git rev-parse HEAD)"   # the image is only on Artifact Registry
+helm upgrade singlomers-web deploy/helm/singlomers-web -n singlomers-web-staging \
+  -f deploy/gke/singlomers-web-staging.yaml --set gateway.enabled=false --set imagePullSecrets=null \
+  --set image.repository=us-central1-docker.pkg.dev/$PROJECT/singlomers/singlomers-web --set image.tag="$TAG" \
+  --set-string auth.adminEmails="$ADMIN_EMAILS" --set-string auth.adminGitHubLogins="$ADMIN_GITHUB_LOGINS"
+kubectl -n singlomers-web-staging rollout status deploy/singlomers-web
+kubectl -n singlomers-web-staging port-forward svc/singlomers-web 18280:8080
 ```
+
+`staging.singlomers.com` has no DNS record (2026-12-23). `web.sh deploy` waits 30 minutes for the host and then
+stops, so staging uses `helm` directly and a port-forward. Google and GitHub cannot return to a port-forward:
+the checks use a session row of the staging user `Staging Drill`, and the row is deleted after the checks.
 
 Then do test T25 of the design on staging: body and URI runs of `embedding` and `simulation`, a URI
 `classification`, a batch of 2 samples, a recluster, an annotated download, 1 cold wake of a Spot

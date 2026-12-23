@@ -44,8 +44,11 @@ auth:
   publicURL: "https://staging.singlomers.com"
   adminGitHubLogins: "jgornet"
 
+# The host is also the allowed Host header when gateway.enabled is false (no DNS record: staging has only a port-forward).
+# The MCP routes call /api with the host of auth.publicURL, so they answer 421 without it.
 ingress:
   enabled: false
+  host: staging.singlomers.com
 
 gateway:
   enabled: true
