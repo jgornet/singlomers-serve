@@ -1,6 +1,7 @@
 package sanity
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 
@@ -15,10 +16,54 @@ const (
 	StatusFail CheckStatus = "fail"
 )
 
+// CheckItem is 1 check. MarshalJSON adds code and level, the names that the UI reads.
 type CheckItem struct {
 	Name    string      `json:"name"`
 	Status  CheckStatus `json:"status"`
 	Message string      `json:"message"`
+}
+
+func (c CheckItem) MarshalJSON() ([]byte, error) {
+	level := map[CheckStatus]string{StatusFail: "error", StatusWarn: "warning"}[c.Status]
+	if level == "" {
+		level = "info"
+	}
+	return json.Marshal(map[string]string{
+		"name": c.Name, "status": string(c.Status), "message": c.Message, "code": c.Name, "level": level,
+	})
+}
+
+const (
+	// MinEmbeddingCells is the fewest cells that the PCA and the UMAP of an embedding take (derive.py).
+	MinEmbeddingCells = 3
+	// MaxBodyBytes is the largest request that Switchyard passes through (PASS_THROUGH_MAX_BODY_BYTES).
+	MaxBodyBytes = 256 << 20
+	// MaxURIBytes is the default --max-uri-bytes of singlomers-serve.
+	MaxURIBytes = 8 << 30
+)
+
+// CheckCells is the shared cell check of the run form, the batch form, the 2 create routes and the dispatcher.
+func CheckCells(task string, cells int) CheckItem {
+	if task == "embedding" && cells < MinEmbeddingCells {
+		return CheckItem{
+			Name: "embedding_cells", Status: StatusFail,
+			Message: fmt.Sprintf("an embedding needs at least %d cells, and the sample has %d", MinEmbeddingCells, cells),
+		}
+	}
+	return CheckItem{Name: "embedding_cells", Status: StatusPass, Message: fmt.Sprintf("%d cells", cells)}
+}
+
+// RequestForm is how a request of `bytes` goes to the model: "body", "uri", or "" for a file that no form takes.
+// A classification always has the URI form, so its output is always an .npz file.
+func RequestForm(task string, bytes int64) string {
+	switch {
+	case bytes > MaxURIBytes:
+		return ""
+	case task == "classification" || bytes > MaxBodyBytes:
+		return "uri"
+	default:
+		return "body"
+	}
 }
 
 type ModelInfo struct {
@@ -49,6 +94,12 @@ type SanityReport struct {
 	OverlapGenes  int           `json:"overlap_genes"`
 }
 
+// Add appends 1 check. A failed check fails the report.
+func (r *SanityReport) Add(item CheckItem) {
+	r.Checks = append(r.Checks, item)
+	r.Passed = r.Passed && item.Status != StatusFail
+}
+
 func resolveGeneKey(man storage.SampleManifest, requested string) string {
 	if requested != "" {
 		return requested
@@ -62,7 +113,8 @@ func resolveGeneKey(man storage.SampleManifest, requested string) string {
 	return "index"
 }
 
-func resolveCoordKey(man storage.SampleManifest, requested string) string {
+// ResolveCoordKey is the requested obsm key, or "spatial", or the first key of the sample.
+func ResolveCoordKey(man storage.SampleManifest, requested string) string {
 	if requested != "" {
 		return requested
 	}
@@ -82,7 +134,7 @@ func resolveCoordKey(man storage.SampleManifest, requested string) string {
 
 func CheckRun(man storage.SampleManifest, model ModelInfo, req RunCheckRequest) SanityReport {
 	geneKey := resolveGeneKey(man, req.GeneKey)
-	coordKey := resolveCoordKey(man, req.CoordinatesKey)
+	coordKey := ResolveCoordKey(man, req.CoordinatesKey)
 	var checks []CheckItem
 
 	// 1. Gene vocabulary overlap check.

@@ -72,6 +72,24 @@ func (f *FakeS3) Has(bucket, key string) bool {
 	return ok
 }
 
+// Put stores an object, for the setup of a test.
+func (f *FakeS3) Put(bucket, key string, data []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.putLocked(bucket, key, data, "application/octet-stream")
+}
+
+// Get returns the bytes and the content type of an object, for the checks of a test.
+func (f *FakeS3) Get(bucket, key string) ([]byte, string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	obj, ok := f.buckets[bucket][key]
+	if !ok {
+		return nil, "", false
+	}
+	return obj.Data, obj.ContentType, true
+}
+
 func (f *FakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/")
 	parts := strings.SplitN(path, "/", 2)

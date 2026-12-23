@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -100,6 +101,20 @@ func (s *HTTPServer) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 	if body.Input == nil {
 		body.Input = map[string]any{"gene_key": "index", "coordinates_key": "spatial"}
 	}
+	classifierID, _, err := s.checkRequest(r.Context(), body.Model, body.Task, body.ClassifierID)
+	if err != nil {
+		writeAdmissionError(w, err)
+		return
+	}
+	samples, err := s.loadAdmissionSamples(r.Context(), []string{body.SampleID})
+	if err == nil {
+		err = admitSamples(body.Task, samples)
+	}
+	if err != nil {
+		writeAdmissionError(w, err)
+		return
+	}
+	body.Input = resolveInput(samples[0], s.sampleManifest(r.Context(), samples[0]), body.Input)
 	argsJSON, _ := json.Marshal(body.Arguments)
 	inputJSON, _ := json.Marshal(body.Input)
 	var actorID *int64
@@ -107,15 +122,19 @@ func (s *HTTPServer) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 		actorID = &u.ID
 	}
 	var runID int64
-	err := s.store.Pool().QueryRow(r.Context(), `
+	err = s.store.Pool().QueryRow(r.Context(), `
 		INSERT INTO runs (sample_id, model, task, arguments, input, state, classifier_id, created_by_user_id)
 		VALUES ($1, $2, $3, $4, $5, 'queued', $6, $7)
-		RETURNING id`, body.SampleID, body.Model, body.Task, argsJSON, inputJSON, body.ClassifierID, actorID).Scan(&runID)
+		RETURNING id`, body.SampleID, body.Model, body.Task, argsJSON, inputJSON, classifierID, actorID).Scan(&runID)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	s.wake()
+	if out, err := s.queryRuns(r.Context(), `WHERE r.id = $1`, runID); err == nil && len(out) == 1 {
+		writeJSON(w, http.StatusCreated, out[0]) // the UI puts this row in its list
+		return
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{"id": runID, "state": "queued"})
 }
 
@@ -128,26 +147,32 @@ func (s *HTTPServer) handleCheckRun(w http.ResponseWriter, r *http.Request) {
 		CoordinatesKey string             `json:"coordinates_key"`
 		SampleKey      string             `json:"sample_key"`
 		Clamps         map[string]float64 `json:"clamps"`
+		Input          struct {           // the shape of POST /api/runs, which the UI and the MCP tools send
+			GeneKey        string `json:"gene_key"`
+			CoordinatesKey string `json:"coordinates_key"`
+			SampleKey      string `json:"sample_key"`
+		} `json:"input"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	var gen string
-	if err := s.store.Pool().QueryRow(r.Context(), `SELECT artifact_generation FROM samples WHERE id = $1`, body.SampleID).Scan(&gen); err != nil {
-		writeJSONError(w, http.StatusNotFound, "unknown sample")
+	samples, err := s.loadAdmissionSamples(r.Context(), []string{body.SampleID})
+	if err != nil {
+		writeAdmissionError(w, err)
 		return
 	}
-	man, err := s.obj.ReadSampleManifest(r.Context(), gen)
+	man, err := s.obj.ReadSampleManifest(r.Context(), samples[0].Generation)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "sample manifest unavailable")
 		return
 	}
-	rep := sanity.CheckRun(man, sanity.ModelInfo{Name: body.Model, Spatial: true}, sanity.RunCheckRequest{
-		Task: body.Task, GeneKey: body.GeneKey, CoordinatesKey: body.CoordinatesKey,
-		SampleKey: body.SampleKey, Clamps: body.Clamps,
-	})
-	writeJSON(w, http.StatusOK, rep)
+	writeJSON(w, http.StatusOK, checkRunInput(samples[0], man, body.Model, body.Task, sanity.RunCheckRequest{
+		GeneKey:        cmp.Or(body.GeneKey, body.Input.GeneKey),
+		CoordinatesKey: cmp.Or(body.CoordinatesKey, body.Input.CoordinatesKey),
+		SampleKey:      cmp.Or(body.SampleKey, body.Input.SampleKey),
+		Clamps:         body.Clamps,
+	}))
 }
 
 func (s *HTTPServer) handleGetRun(w http.ResponseWriter, r *http.Request) {

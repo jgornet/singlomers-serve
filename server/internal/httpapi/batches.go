@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/jgornet/singlomers-serve/server/internal/export"
+	"github.com/jgornet/singlomers-serve/server/internal/sanity"
+	"github.com/jgornet/singlomers-serve/server/internal/storage"
 	"github.com/jgornet/singlomers-serve/server/internal/store"
 )
 
@@ -78,18 +80,87 @@ func (s *HTTPServer) handleListBatches(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (s *HTTPServer) handleCreateBatch(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Name        string           `json:"name"`
-		Model       string           `json:"model"`
-		Task        string           `json:"task"`
-		Arguments   map[string]any   `json:"arguments"`
-		InputPolicy map[string]any   `json:"input_policy"`
-		Members     []map[string]any `json:"members"`
+// batchRequest is the body of POST /api/batches and POST /api/batches/check. It names its samples with members, which
+// have 1 input each, or with sample_ids and 1 input_policy for all.
+type batchRequest struct {
+	Name         string         `json:"name"`
+	Model        string         `json:"model"`
+	Task         string         `json:"task"`
+	ClassifierID *string        `json:"classifier_id"`
+	Arguments    map[string]any `json:"arguments"`
+	InputPolicy  map[string]any `json:"input_policy"`
+	SampleIDs    []string       `json:"sample_ids"`
+	Members      []struct {
+		SampleID string         `json:"sample_id"`
+		Input    map[string]any `json:"input"`
+	} `json:"members"`
+}
+
+// batchMember is 1 sample of a batch with the input keys of its run.
+type batchMember struct {
+	sample   admissionSample
+	manifest *storage.SampleManifest
+	input    map[string]any
+}
+
+// admittedBatch is a batch request whose samples and classifier are known.
+type admittedBatch struct {
+	batchRequest
+	classifierID *string
+	classes      int
+	members      []batchMember
+}
+
+func (s *HTTPServer) readBatchRequest(r *http.Request) (admittedBatch, error) {
+	var out admittedBatch
+	if err := json.NewDecoder(r.Body).Decode(&out.batchRequest); err != nil {
+		return out, refuse(http.StatusBadRequest, "invalid json")
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
+	if out.Arguments == nil {
+		out.Arguments = map[string]any{}
+	}
+	if out.InputPolicy == nil {
+		out.InputPolicy = map[string]any{}
+	}
+	var err error
+	if out.classifierID, out.classes, err = s.checkRequest(r.Context(), out.Model, out.Task, out.ClassifierID); err != nil {
+		return out, err
+	}
+	ids, inputs := out.SampleIDs, make([]map[string]any, len(out.SampleIDs))
+	if len(out.Members) > 0 {
+		if len(out.SampleIDs) > 0 {
+			return out, refuse(http.StatusBadRequest, "send members or sample_ids, not both")
+		}
+		for _, m := range out.Members {
+			ids, inputs = append(ids, m.SampleID), append(inputs, m.Input)
+		}
+	}
+	samples, err := s.loadAdmissionSamples(r.Context(), ids)
+	if err != nil {
+		return out, err
+	}
+	for i, sample := range samples {
+		input := inputs[i]
+		if input == nil {
+			input = out.InputPolicy
+		}
+		man := s.sampleManifest(r.Context(), sample)
+		out.members = append(out.members, batchMember{sample: sample, manifest: man, input: resolveInput(sample, man, input)})
+	}
+	return out, nil
+}
+
+func (s *HTTPServer) handleCreateBatch(w http.ResponseWriter, r *http.Request) {
+	body, err := s.readBatchRequest(r)
+	if err != nil {
+		writeAdmissionError(w, err)
 		return
+	}
+	for _, m := range body.members {
+		if err := admitSamples(body.Task, []admissionSample{m.sample}); err != nil {
+			writeAdmissionError(w, err)
+			return
+		}
 	}
 	tx, err := s.store.Pool().Begin(r.Context())
 	if err != nil {
@@ -105,19 +176,18 @@ func (s *HTTPServer) handleCreateBatch(w http.ResponseWriter, r *http.Request) {
 	}
 	var batchID int64
 	if err := tx.QueryRow(r.Context(), `
-		INSERT INTO batches (name, model, task, arguments, input_policy, state, total_runs, turn, created_by_user_id)
-		VALUES ($1, $2, $3, $4, $5, 'queued', $6, 0, $7) RETURNING id`,
-		body.Name, body.Model, body.Task, argsJSON, polJSON, len(body.Members), actorID).Scan(&batchID); err != nil {
+		INSERT INTO batches (name, model, task, classifier_id, arguments, input_policy, state, total_runs, turn, created_by_user_id)
+		VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7, 0, $8) RETURNING id`,
+		body.Name, body.Model, body.Task, body.classifierID, argsJSON, polJSON, len(body.members), actorID).Scan(&batchID); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	for i, m := range body.Members {
-		sid, _ := m["sample_id"].(string)
-		inJSON, _ := json.Marshal(m["input"])
+	for i, m := range body.members {
+		inJSON, _ := json.Marshal(m.input)
 		if _, err := tx.Exec(r.Context(), `
-			INSERT INTO runs (sample_id, batch_id, batch_order, model, task, arguments, input, state, created_by_user_id)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, 'queued', $8)`,
-			sid, batchID, i, body.Model, body.Task, argsJSON, inJSON, actorID); err != nil {
+			INSERT INTO runs (sample_id, batch_id, batch_order, model, task, classifier_id, arguments, input, state, created_by_user_id)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9)`,
+			m.sample.ID, batchID, i, body.Model, body.Task, body.classifierID, argsJSON, inJSON, actorID); err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -127,11 +197,102 @@ func (s *HTTPServer) handleCreateBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.wake()
+	if out, err := s.queryBatches(r.Context(), `WHERE id = $1`, batchID); err == nil && len(out) == 1 {
+		writeJSON(w, http.StatusCreated, out[0]) // the UI puts this row in its list
+		return
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{"id": batchID, "state": "queued"})
 }
 
+// checkBatchMember is 1 item of the batch check. It reads the sample row and the manifest, and no part of X.
+func checkBatchMember(body admittedBatch, m batchMember, steps int) (map[string]any, bool) {
+	text := func(key string) string { value, _ := m.input[key].(string); return value }
+	report := sanity.SanityReport{Passed: true}
+	if m.manifest != nil {
+		report = checkRunInput(m.sample, *m.manifest, body.Model, body.Task, sanity.RunCheckRequest{
+			GeneKey: text("gene_key"), CoordinatesKey: text("coordinates_key"), SampleKey: text("sample_key"),
+		})
+	} else {
+		report.Add(sanity.CheckItem{Name: "sample_manifest", Status: sanity.StatusFail, Message: "sample manifest unavailable"})
+		report.Add(sanity.CheckCells(body.Task, m.sample.Cells))
+	}
+	form := sanity.RequestForm(body.Task, m.sample.Bytes)
+	if form == "" {
+		report.Add(sanity.CheckItem{
+			Name: "no_request_form", Status: sanity.StatusFail,
+			Message: fmt.Sprintf("the sample has %d bytes, and the limit of a request is %d", m.sample.Bytes, int64(sanity.MaxURIBytes)),
+		})
+	}
+	findings := []sanity.CheckItem{} // the form of a batch lists only what needs an action
+	for _, item := range report.Checks {
+		if item.Status != sanity.StatusPass {
+			findings = append(findings, item)
+		}
+	}
+	item := map[string]any{
+		"sample_id": m.sample.ID, "sample_name": m.sample.Name, "cells": m.sample.Cells, "genes": m.sample.Genes,
+		"resolved_input": m.input, "form": nil, "estimated_bytes": m.sample.Bytes,
+		"estimated_output_bytes": estimatedOutputBytes(body.Task, m.sample, body.classes, steps),
+		"clamps":                 nil, "action": nil, "passed": report.Passed, "checks": findings,
+	}
+	if form != "" {
+		item["form"] = form
+	}
+	return item, report.Passed
+}
+
 func (s *HTTPServer) handleCheckBatch(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"passed": true, "items": []any{}})
+	body, err := s.readBatchRequest(r)
+	if err != nil {
+		writeAdmissionError(w, err)
+		return
+	}
+	steps, _ := strconv.Atoi(fmt.Sprint(body.Arguments["num_steps"]))
+	items := make([]map[string]any, 0, len(body.members))
+	var cells, bodyRuns, uriRuns, blocked, warned int
+	var requestBytes, outputBytes int64
+	for _, m := range body.members {
+		item, passed := checkBatchMember(body, m, steps)
+		items = append(items, item)
+		cells += m.sample.Cells
+		requestBytes += m.sample.Bytes
+		outputBytes += item["estimated_output_bytes"].(int64)
+		switch item["form"] {
+		case "body":
+			bodyRuns++
+		case "uri":
+			uriRuns++
+		}
+		if !passed {
+			blocked++
+		} else if len(item["checks"].([]sanity.CheckItem)) > 0 {
+			warned++
+		}
+	}
+	used, err := s.store.TotalStorageBytes(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	checks := []sanity.CheckItem{}
+	if used+outputBytes > s.cfg.MaxDataBytes {
+		checks = append(checks, sanity.CheckItem{
+			Name: "data_dir_too_small", Status: sanity.StatusFail,
+			Message: fmt.Sprintf("the batch writes about %d bytes, and the storage budget has %d bytes free",
+				outputBytes, max(0, s.cfg.MaxDataBytes-used)),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"passed": blocked == 0 && len(checks) == 0,
+		"items":  items,
+		"totals": map[string]any{
+			"samples": len(items), "cells": cells,
+			"estimated_request_bytes": requestBytes, "estimated_output_bytes": outputBytes,
+			"used_bytes": used, "max_data_bytes": s.cfg.MaxDataBytes,
+			"body_runs": bodyRuns, "uri_runs": uriRuns,
+			"blocked_samples": blocked, "warning_samples": warned, "checks": checks,
+		},
+	})
 }
 
 func (s *HTTPServer) handleGetBatch(w http.ResponseWriter, r *http.Request) {
