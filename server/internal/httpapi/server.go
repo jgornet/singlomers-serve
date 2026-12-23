@@ -169,13 +169,17 @@ func (s *HTTPServer) AccessGuard(next http.Handler) http.Handler {
 				return
 			}
 			u, err := s.store.ResolveActiveUser(r.Context(), uid, "")
-			if errors.Is(err, store.ErrUserRevoked) {
-				w.Header().Set("X-Singlomers-Revoked", "1")
-				writeJSONError(w, http.StatusForbidden, "your account access has been revoked")
+			if errors.Is(err, store.ErrUserRevoked) || errors.Is(err, store.ErrNotFound) {
+				w.Header().Set("X-Singlomers-User", "revoked") // the agent server deletes all grants of the user
+				message := "your account access has been revoked"
+				if errors.Is(err, store.ErrNotFound) {
+					message = "the user of this agent does not exist"
+				}
+				writeJSONError(w, http.StatusForbidden, message)
 				return
 			}
-			if err != nil {
-				writeJSONError(w, http.StatusForbidden, "the user of this agent does not exist")
+			if err != nil { // no header: a short fault of the database must not delete a grant
+				writeJSONError(w, http.StatusServiceUnavailable, "the user of this agent cannot be read, try again")
 				return
 			}
 			resolved = &u
