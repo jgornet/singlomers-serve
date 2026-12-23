@@ -1,8 +1,104 @@
 #+TITLE: singlomers-web fixes production run routing, Spot wake waits, real worker derivation, and list contracts
 #+DATE: 2026-12-23
-#+STATUS: Final, 2026-12-23: Ready for implementation.
+#+STATUS: Implementing, 2026-12-23: steps 1-14 are done on =fix/web-runtime-runs=. Step 15 (release) waits for approval.
 #+OPTIONS: toc:2 num:nil ^:nil
 #+HTML_HEAD: <link rel="stylesheet" href="file:///Users/jamesgornet/Dropbox/GitHub/orgcss/build/org.css"/>
+
+* Progress
+
+As of 2026-12-23. Step numbers are those of the Work plan. The branch is =fix/web-runtime-runs= of =singlomers-serve=, from =c28ec42=. There is no pull request. Commit =b28c38c= is not in the work plan: it makes the Go exports read the columns that the worker writes.
+
+| Step | What                                                     | State                     |
+|------+----------------------------------------------------------+---------------------------|
+| 1    | Upstream path, streamed bodies, typed errors             | Done, =75c7bac=             |
+| 2    | Shared admission of runs and batches                     | Done, =dcffc97=             |
+| 3    | State =waiting= under lease and epoch                      | Done, =25d4e5c=             |
+| 4    | Wake waits inside =--gpu-wake-budget=                      | Done, =6b1f605=             |
+| 5    | Dispatch plan, streamed storage, URI form                | Done, =557c144=             |
+| 6    | Job specs from trusted rows, exact reads                 | Done, =353886c=             |
+| 7    | Batch completion in 1 transaction, and the sweep         | Done, =87a773e=             |
+| 8    | Store-free scientific functions                          | Done, =b098c4c=             |
+| 9    | Worker: =derive_run=, =recluster=, =annotated=                 | Done, =93eaf03=             |
+| 10   | Worker: batches, =cpu_fit=, =validate_skops=                 | Done, =e1352cf=             |
+| 11   | Classifier registration, CPU fit checks, training digest | Done, =f4e7598=             |
+| 12   | List envelopes, strict decoders, run retry               | Done, =e58cc8a=             |
+| 13   | End-to-end test on the Go server                         | Done, =e216a57=             |
+| 14   | Staging, rollback and recovery steps, full checks        | Done, =6c4cd87=             |
+| 15   | Images, staging T25, production, M1-M10, recovery        | To do: waits for approval |
+
+** What has been verified
+
+All checks ran on 2026-12-23 on the local Linux workstation. The full checks ran at =6c4cd87= or at the same code.
+
+| Check                                                                                            | Result                                                                                         |
+|--------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------------------------|
+| =gofmt=, =go vet ./...=, =go test -race ./...=                                                         | Pass: 19 packages with tests                                                                   |
+| =ruff check=, =ruff format --check=, =pytest= in =web/=                                                  | Pass: 148 tests                                                                                |
+| =npm run check=, =npm test=, =npm run build= in =node:22-slim=                                           | Pass: 0 errors, 61 tests, build exits 0                                                        |
+| =helm lint=, =check-chart.sh= (2 value files), =check-chart-runtime.sh=, =check-chart-limits.sh=         | Pass                                                                                           |
+| T24: =runtime.spec.ts= in the Playwright 1.52.0 image, with =ExecDispatcher= and the fake Switchyard | Pass: 5 of 5 in 1.3 min. The first model call gets =503=, and the run ends with =wait_seconds > 0= |
+| T24 against the server and the worker of =c28ec42=                                                 | Fails, as it must: the upload job ends in =failed=, so the run is not reached                    |
+| T17 and the other new tests of =test_worker_cli.py= against the worker of =c28ec42=                  | Fail, as they must: 14 fail, and the 3 older tests pass                                        |
+| The rollback and recovery SQL of =deploy/gke/README.md=                                            | Runs with no error on an empty PostgreSQL 16 with the migrations                               |
+
+Not verified:
+
+- T25, M1-M10 and the recovery of runs #160-#241. No image is built, and nothing is deployed. All results above use a fake Switchyard and a fake S3, with samples of 48 cells.
+- T1, T4, T5, T7 and T13 do not fail on =c28ec42= with an assertion. The test files do not compile there, because the signatures and the test helpers are new. The regression requirement holds for T17 only.
+- The GitHub workflow =web=. The branch has no run of it.
+- =web/e2e/app.spec.ts=, which the workflow does not start. It fails on the Go server for causes that this design does not include. Refer to the findings below.
+
+** Where the code differs from the design
+
+Dispatch and queue:
+
+- =CallGPU= takes a function that gives the output sink, not an =io.Writer=. An answer with no length goes through a temporary file.
+- A planned handover during a =POST= adds at most 720 s to =wait_seconds=.
+- =request_bytes= of a URI run is the size of the canonical =sample.h5ad=, and the 8 GiB limit applies to it.
+- A broken contract after a =200= is a =502= with a retry. The dispatch guard for a 2-cell =embedding= records status 400.
+- The dispatch condition for =classifier-fit= is in step 6, not in step 11.
+
+Routes:
+
+- An unknown sample gives 404 at a create. An empty list and duplicates give 400. The create routes return the full row.
+- =runs/check= also accepts the fields inside =input=. The batch check returns real =totals=.
+- A cancel of a batch or a training job that has ended gives 409. A batch cancel also cancels the =derive_run= jobs of its members.
+- The recluster routes accept only =resolution= from 0.1 to 5, and give 409 for a target that is not =done= or is not an =embedding=. An annotated download of such a run also gives 409 when it is not =done=.
+- =POST /api/runs/{id}/retry= gives 200 for a run with no output, 202 for a run that needs only its derive job, and 409 for a run of a batch.
+- A training create also checks the recipe, the name and the source of a CPU fit.
+
+Specs and store:
+
+- The bucket names are in the store (=UseBuckets=), not in =training.Config=. The launch adds the inherited keys to =allowed_reads=. The transaction that completes the GPU step builds the derive spec.
+- The batch functions are in =server/internal/store/batch.go=.
+
+Worker:
+
+- The scientific handlers are in the new module =worker_jobs.py=, not in =worker_cli.py=.
+- A failed part aborts the multipart upload and ends the Job with a crash, so the controller starts it again. The design gave an error =result.json=.
+- A missing input object gives a typed 422. A run from before the rollout with =normalize= in its input also gives 422, and the user makes a new run.
+- A fault while the worker writes =agent.json= goes to the log and does not fail the derive.
+- =ingest= now stores the summary and the preview of =summarize()=.
+
+Tests, UI and CI:
+
+- The Go export read side is an extra commit. It reads =uint16= cluster codes, and the =obs=, gene and step columns.
+- The decoders are in =mcp/tools/lists.go=. =webtest/fake.go= has no change, because T14 uses the real handlers.
+- The T26 tests are all in =test_batch_derive.py=.
+- The UI shows Retry only for a run with an output. The other runs have Run again.
+- =scripts/check-chart.sh= does not use a pipe to =grep -q= for its patterns. With =pipefail= the pipe failed at random with a =missing expected manifest entry= message.
+
+** Findings outside this design
+
+These faults are in the code of =c28ec42= and stay open. The first 3 break functions that a user can start:
+
+1. =GET /api/samples/{id}/genes= returns a list of strings, and the UI reads objects with =id= and =symbol=. The gene perturbation part of the simulation form stops with an =each_key_duplicate= error. T24 does not include this.
+2. The =preprocess= jobs have no =staging_key= in their spec, so the worker cannot read the sample. The =ingest= handler also does not preprocess.
+3. The =build_request= specs have no =allowed_reads=, so the signer refuses the inputs of a GPU training job.
+4. =summary.csv= and =table.csv= of a batch have the same 5 columns, and =cells= shows a memory address in place of a number. The archive kinds other than =annotated=, the =compare= routes, and the CSV of =classification= and =simulation= runs give less than the FastAPI application.
+5. The batch create has no default of 100 for =min_cells_per_sample=.
+6. The sample column route gives only the raw =obs= names and the gene indices.
+7. The MCP client reads the header =X-Singlomers-User: revoked=, and =httpapi= sends =X-Singlomers-Revoked: 1=. This is from the code only, with no test.
 
 * Summary
 
