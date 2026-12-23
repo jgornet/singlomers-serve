@@ -1,30 +1,30 @@
 #+TITLE: singlomers-web fixes production run routing, Spot wake waits, real worker derivation, and list contracts
 #+DATE: 2026-12-23
-#+STATUS: Implementing, 2026-12-23: steps 1-14 are done on =fix/web-runtime-runs=. Step 15: staging T25 ran, 1 fault is open, and production waits for approval.
+#+STATUS: Implementing, 2026-12-23: steps 1-14 are done on =fix/web-runtime-runs=. Step 15: staging T25 ran with 1 open fault. Production runs =e0d9f9a= in admin-only mode, and the canary runs are not done.
 #+OPTIONS: toc:2 num:nil ^:nil
 #+HTML_HEAD: <link rel="stylesheet" href="file:///Users/jamesgornet/Dropbox/GitHub/orgcss/build/org.css"/>
 
 * Progress
 
-As of 2026-12-23. Step numbers are those of the Work plan. The branch is =fix/web-runtime-runs= of =singlomers-serve=, from =c28ec42=. There is no pull request. Commit =b28c38c= is not in the work plan: it makes the Go exports read the columns that the worker writes.
+As of 2026-12-23. Step numbers are those of the Work plan. The branch is =fix/web-runtime-runs= of =singlomers-serve=, from =c28ec42=. There is no pull request. 2 commits are not in the work plan. =b28c38c= makes the Go exports read the columns that the worker writes. =45a8354= corrects finding 11.
 
-| Step | What                                                     | State                                                                     |
-|------+----------------------------------------------------------+---------------------------------------------------------------------------|
-| 1    | Upstream path, streamed bodies, typed errors             | Done, =75c7bac=                                                             |
-| 2    | Shared admission of runs and batches                     | Done, =dcffc97=                                                             |
-| 3    | State =waiting= under lease and epoch                      | Done, =25d4e5c=                                                             |
-| 4    | Wake waits inside =--gpu-wake-budget=                      | Done, =6b1f605=                                                             |
-| 5    | Dispatch plan, streamed storage, URI form                | Done, =557c144=                                                             |
-| 6    | Job specs from trusted rows, exact reads                 | Done, =353886c=                                                             |
-| 7    | Batch completion in 1 transaction, and the sweep         | Done, =87a773e=                                                             |
-| 8    | Store-free scientific functions                          | Done, =b098c4c=                                                             |
-| 9    | Worker: =derive_run=, =recluster=, =annotated=                 | Done, =93eaf03=                                                             |
-| 10   | Worker: batches, =cpu_fit=, =validate_skops=                 | Done, =e1352cf=                                                             |
-| 11   | Classifier registration, CPU fit checks, training digest | Done, =f4e7598=                                                             |
-| 12   | List envelopes, strict decoders, run retry               | Done, =e58cc8a=                                                             |
-| 13   | End-to-end test on the Go server                         | Done, =e216a57=                                                             |
-| 14   | Staging, rollback and recovery steps, full checks        | Done, =6c4cd87=                                                             |
-| 15   | Images, staging T25, production, M1-M10, recovery        | Staging done with 1 open fault. Production and recovery wait for approval |
+| Step | What                                                     | State                                                            |
+|------+----------------------------------------------------------+------------------------------------------------------------------|
+| 1    | Upstream path, streamed bodies, typed errors             | Done, =75c7bac=                                                    |
+| 2    | Shared admission of runs and batches                     | Done, =dcffc97=                                                    |
+| 3    | State =waiting= under lease and epoch                      | Done, =25d4e5c=                                                    |
+| 4    | Wake waits inside =--gpu-wake-budget=                      | Done, =6b1f605=                                                    |
+| 5    | Dispatch plan, streamed storage, URI form                | Done, =557c144=                                                    |
+| 6    | Job specs from trusted rows, exact reads                 | Done, =353886c=                                                    |
+| 7    | Batch completion in 1 transaction, and the sweep         | Done, =87a773e=                                                    |
+| 8    | Store-free scientific functions                          | Done, =b098c4c=                                                    |
+| 9    | Worker: =derive_run=, =recluster=, =annotated=                 | Done, =93eaf03=                                                    |
+| 10   | Worker: batches, =cpu_fit=, =validate_skops=                 | Done, =e1352cf=                                                    |
+| 11   | Classifier registration, CPU fit checks, training digest | Done, =f4e7598=                                                    |
+| 12   | List envelopes, strict decoders, run retry               | Done, =e58cc8a=                                                    |
+| 13   | End-to-end test on the Go server                         | Done, =e216a57=                                                    |
+| 14   | Staging, rollback and recovery steps, full checks        | Done, =6c4cd87=                                                    |
+| 15   | Images, staging T25, production, M1-M10, recovery        | Staging done with 1 open fault. Production is in admin-only mode |
 
 ** What has been verified
 
@@ -43,7 +43,7 @@ All checks ran on 2026-12-23 on the local Linux workstation. The full checks ran
 
 Not verified:
 
-- Production: the deploy, M1-M10 on production, and the recovery of runs #160-#241. Production still runs =681e9cd8=.
+- Production: the canary runs, M1-M10, the end of the admin-only mode, and the recovery of runs #160-#241. Helm revision 15 runs =e0d9f9a= since 2026-12-23 20:50 UTC. =45a8354= is not deployed.
 - M4 on staging, and M10 during a large body run. The local results above use a fake Switchyard and a fake S3, with samples of 48 cells. The staging results are in Measurement.
 - T1, T4, T5, T7 and T13 do not fail on =c28ec42= with an assertion. The test files do not compile there, because the signatures and the test helpers are new. The regression requirement holds for T17 only.
 - The GitHub workflow =web=. The branch has no run of it.
@@ -104,6 +104,7 @@ These faults are in the code of =c28ec42= and stay open. The first 3 break funct
 8. A Xenium archive cannot be ingested. The =ingest= handler reads each upload as =.h5ad=, and it ignores =content_type= and =min_counts=. The FastAPI application calls =add_xenium=. This is from the code only, with no test.
 9. The first URI runs after the first Spot wake on staging failed. Refer to Measurement, Staging results. A =5xx= from the model is retried with no delay, so a short fault uses all the attempts of a run.
 10. =records.jsonl= of a run ignores its query parameters, and =report.md= has no result table. This is from the code only, with no test.
+11. =GET /api/samples= decoded the previews of all samples into Go values. Production has 422 samples with 41 MB of previews, and the pages Samples, New Run and Training call this route. The kernel stopped a server pod for its memory limit of 512 MiB at 18:10 UTC with =681e9cd8= and at 20:53 UTC with =e0d9f9a=. Corrected in =45a8354=: =TestListSamplesPreviews= makes 4 lists at the same time, and the peak heap is 32 MiB. The older code uses 774 MiB in the same test. The link between the 2 stops and this route is an inference: a browser session was active 5 s before the second stop, and the server does not log requests of the UI.
 
 The staging trial of 2026-12-23 showed faults 1 to 4 on real data. =designs/web-runtime-parity.org= has a draft design for faults 1 to 8 and 10, and for the retry delay of fault 9.
 
