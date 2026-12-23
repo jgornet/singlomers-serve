@@ -508,11 +508,21 @@ def enforce_digest_budget(digest: dict) -> dict:
     return {**{key: digest[key] for key in keep}, "truncated": True}
 
 
-def build_run_agent_digest(settings: Settings, store: Store, run_id: int) -> dict:
+def _digest_rows(store: Store, run_id: int) -> tuple[dict, dict, dict | None]:
     run = store.one("SELECT * FROM runs WHERE id = ?", run_id)
     sample = store.one("SELECT * FROM samples WHERE id = ?", run["sample_id"]) if run else None
     if run is None or sample is None:
         raise FileNotFoundError(f"missing run {run_id} or sample")
+    return run, sample, store.get_classifier(run["classifier_id"]) if run.get("classifier_id") else None
+
+
+def build_run_agent_digest(settings: Settings, store: Store, run_id: int) -> dict:
+    return build_run_digest(settings.data_dir, *_digest_rows(store, run_id))
+
+
+def build_run_digest(data_dir: Path, run: dict, sample: dict, classifier: dict | None) -> dict:
+    """agent.json from the rows of a run and from the files of `data_dir`, with no Store."""
+    settings, run_id = Settings(data_dir=data_dir), run["id"]
     folder = settings.data_dir / "runs" / str(run_id)
     sample_h5 = settings.data_dir / "samples" / sample["id"] / "sample.h5ad"
     view = json.loads((folder / "view.json").read_text())
@@ -533,8 +543,7 @@ def build_run_agent_digest(settings: Settings, store: Store, run_id: int) -> dic
             folder, gene_ids, symbols, obs_df, view, float(args.get("radius", 20.0)), sample_key
         )
     else:
-        clf_row = store.get_classifier(run["classifier_id"]) if run.get("classifier_id") else None
-        payload, anomalies = classification_payload(settings, run, sample, folder, xy, obs_df, sections, clf_row)
+        payload, anomalies = classification_payload(settings, run, sample, folder, xy, obs_df, sections, classifier)
     ext = {"embedding": "npy", "classification": "npz", "simulation": "h5ad"}[run["task"]]
     raw_file = folder / f"output.{ext}"
     sanity = json.loads(run["sanity_report"]) if run.get("sanity_report") else {"passed": True, "checks": []}
@@ -589,8 +598,12 @@ def build_run_agent_digest(settings: Settings, store: Store, run_id: int) -> dic
 
 
 def write_run_agent_digest(settings: Settings, store: Store, run_id: int) -> dict:
-    digest = build_run_agent_digest(settings, store, run_id)
-    target = settings.data_dir / "runs" / str(run_id) / "agent.json"
+    return write_run_digest(settings.data_dir, *_digest_rows(store, run_id))
+
+
+def write_run_digest(data_dir: Path, run: dict, sample: dict, classifier: dict | None) -> dict:
+    digest = build_run_digest(data_dir, run, sample, classifier)
+    target = data_dir / "runs" / str(run["id"]) / "agent.json"
     tmp = target.with_name(f"agent.json.tmp.{secrets.token_hex(6)}")
     tmp.write_text(json.dumps(digest), encoding="utf-8")
     os.chmod(tmp, 0o600)

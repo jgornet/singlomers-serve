@@ -86,10 +86,22 @@ def derive_batch(settings: Settings, store: Store, batch_id: int) -> None:
     """Write data/batches/{id}. It runs in a worker thread. RunFailed fails the batch."""
     batch = store.one("SELECT * FROM batches WHERE id = ?", batch_id)
     assert batch is not None
-    members = batch_members(store, batch_id)
+    derive_batch_from_paths(
+        settings.data_dir, batch, batch_members(store, batch_id), max_cells=settings.max_batch_embedding_cells
+    )
+
+
+def derive_batch_from_paths(
+    data_dir: Path, batch: dict, members: list[dict], *, max_cells: int = Settings.max_batch_embedding_cells
+) -> None:
+    """The cohort derivation from the rows of batch_members() and from files, with no Store.
+
+    `data_dir` has the samples, and `runs/{id}` with the outputs and the views of the members.
+    """
     if not members:
         raise RunFailed(None, "the batch has no member run in the state done")
-    root = settings.data_dir / "batches"
+    settings, batch_id = Settings(data_dir=data_dir, max_batch_embedding_cells=max_cells), batch["id"]
+    root = data_dir / "batches"
     root.mkdir(mode=0o700, exist_ok=True)
     stage = root / f"{batch_id}.stage-{uuid.uuid4().hex}"  # the startup of the app removes a stage that is left
     stage.mkdir(mode=0o700)

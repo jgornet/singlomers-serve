@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import warnings
 from pathlib import Path
 
@@ -21,13 +22,15 @@ from singlomers_web.batch_derive import (
     batch_members,
     compare_batch_classification_obs,
     derive_batch,
+    derive_batch_from_paths,
     gene_leaderboard,
     nearest_landmarks,
 )
-from singlomers_web.derive import derive
+from singlomers_web.derive import clusters_again, derive, derive_run_from_paths, recluster_run_from_paths
 from singlomers_web.samples import store_sample_file
 from singlomers_web.settings import Settings
 from singlomers_web.store import Store
+from singlomers_web.training import TrainingManager, fit_classifier_cpu_from_paths, validate_skops_bytes
 from tests.conftest import make_h5ad
 
 INPUT = {"coordinates_key": "spatial", "gene_key": "index", "sample_key": None, "normalize": False}
@@ -323,3 +326,74 @@ def test_derive_batch_errors(cohort) -> None:
     with pytest.raises(RunFailed, match="shape"):
         derive_batch(settings, store, batch_id)
     assert list((data / "batches").iterdir()) == []
+
+
+def _tree(folder: Path) -> dict:
+    """Each file below `folder`, with the arrays of an .npz (its bytes have a time in them)."""
+    out = {}
+    for path in sorted(p for p in folder.rglob("*") if p.is_file()):
+        name = path.relative_to(folder).as_posix()
+        if path.suffix == ".npz":
+            with np.load(path) as data:
+                out[name] = {key: data[key].tolist() for key in data.files}
+        else:
+            out[name] = path.read_bytes()
+    return out
+
+
+@pytest.mark.parametrize("task", ["embedding", "classification", "simulation"])
+def test_t26_derivation_from_rows_and_paths_equals_the_store_path(cohort, task: str) -> None:
+    """T26: the store-free functions give the same files as derive() and derive_batch() with only rows and files."""
+    tmp_path, data, store = cohort
+    settings = Settings(data_dir=data)
+    ids = [add_sample(settings, store, tmp_path, f"s{i}", cells=n, seed=i) for i, n in enumerate((30, 24))]
+    batch_id, runs = make_batch(store, task, ids, {"radius": "400.0"})
+    bare = tmp_path / "bare"
+    for i, run in enumerate(runs):
+        if task == "embedding":
+            np.save(run_dir(data, run) / "output.npy", embedding_output((30, 24)[i], i))
+        elif task == "classification":
+            write_classification(data, run, (30, 24)[i], i)
+        else:
+            write_simulation(data, run, settings)
+        for part in (f"samples/{run['sample_id']}/sample.h5ad", f"runs/{run['id']}"):
+            source, target = data / part, bare / part
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(source, target) if source.is_dir() else shutil.copy(source, target)
+
+    rows = [(run, store.one("SELECT * FROM samples WHERE id = ?", run["sample_id"])) for run in runs]
+    batch = store.one("SELECT * FROM batches WHERE id = ?", batch_id)
+    members = batch_members(store, batch_id)
+    for run, sample in rows:
+        derive(settings, store, run["id"])
+        derive_run_from_paths(bare, run, sample)
+        got = _tree(bare / "runs" / str(run["id"]))
+        assert got == _tree(data / "runs" / str(run["id"]))
+        assert {"view.json", "agent.json"} <= set(got)
+    derive_batch(settings, store, batch_id)
+    derive_batch_from_paths(bare, batch, members)
+    assert _tree(bare / "batches") == _tree(data / "batches")
+
+    if task == "embedding":
+        run, sample = rows[0]
+        clusters_again(data / "runs" / str(run["id"]), 2.0, settings, store, run["id"])
+        clusters = recluster_run_from_paths(bare, run, sample, None, 2.0)
+        assert clusters["resolution"] == 2.0
+        assert _tree(bare / "runs" / str(run["id"])) == _tree(data / "runs" / str(run["id"]))
+
+
+def test_t26_cpu_fit_from_paths_equals_the_store_path(cohort) -> None:
+    settings, store, batch_id, runs = embedding_batch(cohort, [30, 24, 27])
+    hyper = {"embedding_batch_id": batch_id, "label_key": "cell_type"}
+    job = store.run(
+        "INSERT INTO training_jobs (name, recipe, base_model, base_image, sample_ids, hyperparams, state, s3_prefix, "
+        "created_at) VALUES ('t', 'classifier-fit', 'm', 'i', '[]', ?, 'queued', 'training/1', 'now')",
+        json.dumps(hyper),
+    )
+    stored = TrainingManager(settings, store, None, None).fit_classifier_cpu(job)
+    names = {r["id"]: r["sample_name"] for r in batch_members(store, batch_id)}
+    rows = [{"id": r["id"], "sample_id": r["sample_id"], "name": names[r["id"]]} for r in runs]
+    raw, metrics = fit_classifier_cpu_from_paths(settings.data_dir, rows, hyper)
+    assert {**metrics, "classifier_sha256": ""} == {**stored, "classifier_sha256": ""}
+    assert metrics["val_split_mode"] == "slide_grouped" and metrics["accuracy"] > 0.9
+    assert validate_skops_bytes(raw)[:2] == (16, ["type_0", "type_1", "type_2"])

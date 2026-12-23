@@ -136,6 +136,25 @@ def write_digest_or_log(settings: Settings, store: Store, run_id: int) -> None:
         (settings.data_dir / "runs" / str(run_id) / "agent.json").unlink(missing_ok=True)  # no stale digest stays
 
 
+def _write_digest_of_rows(data_dir: Path, run: dict, sample: dict, classifier: dict | None) -> None:
+    from singlomers_web.agent_format import write_run_digest
+
+    try:
+        write_run_digest(data_dir, run, sample, classifier)
+    except Exception:
+        logging.getLogger(__name__).exception("agent.json of run %s is not written", run["id"])
+        (data_dir / "runs" / str(run["id"]) / "agent.json").unlink(missing_ok=True)  # no stale digest stays
+
+
+def recluster_run_from_paths(
+    data_dir: Path, run: dict, sample: dict, classifier: dict | None, resolution: float
+) -> dict:
+    """clusters_again() with the rows of the caller in place of a Store. Return the cluster part of view.json."""
+    clusters = clusters_again(data_dir / "runs" / str(run["id"]), resolution)
+    _write_digest_of_rows(data_dir, run, sample, classifier)
+    return clusters
+
+
 def clusters_again(
     folder: Path,
     resolution: float,
@@ -549,7 +568,18 @@ def derive(settings: Settings, store: Store, run_id: int) -> None:
     assert run is not None
     sample = store.one("SELECT * FROM samples WHERE id = ?", run["sample_id"])
     assert sample is not None
-    folder = settings.data_dir / "runs" / str(run_id)
+    classifier = store.get_classifier(run["classifier_id"]) if run.get("classifier_id") else None
+    derive_run_from_paths(settings.data_dir, run, sample, classifier)
+
+
+def derive_run_from_paths(data_dir: Path, run: dict, sample: dict, classifier: dict | None = None) -> None:
+    """The derive step of a run from its rows and from files, with no Store.
+
+    `data_dir` has `samples/{id}/sample.h5ad` and `runs/{id}/output.*`. The JSON columns of the rows are text, as in
+    SQLite. The views, view.json and agent.json go into `runs/{id}`.
+    """
+    settings = Settings(data_dir=data_dir)
+    folder = data_dir / "runs" / str(run["id"])
     inputs = derive_inputs(settings, run, sample)  # no per-run X.csc when normalize is False (open question 13)
     ids = inputs.ids
     summary = json.loads(sample["summary"])
@@ -588,7 +618,7 @@ def derive(settings: Settings, store: Store, run_id: int) -> None:
         },
     }
     write_json(folder / "view.json", view)
-    write_digest_or_log(settings, store, run_id)
+    _write_digest_of_rows(data_dir, run, sample, classifier)
 
 
 def run_column(settings: Settings, run: dict, name: str) -> bytes:
