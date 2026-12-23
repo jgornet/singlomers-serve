@@ -42,7 +42,7 @@ async def resolve_model_vocabulary(deps, model_name: str | None) -> list[list[st
         try:
             response = await deps.client.http.get(f"{base_url}/v1/vocabulary", timeout=5.0)
             if response.status_code == 200:
-                return _channels(response.json().get("gene_vocabulary"))
+                return channels(response.json().get("gene_vocabulary"))
         except (httpx.HTTPError, ValueError, AttributeError):
             return None
     return None
@@ -94,7 +94,7 @@ async def resolve_model_hidden_size(deps, model_name: str | None) -> int | None:
     return None
 
 
-def _channels(raw) -> list[list[str]] | None:
+def channels(raw) -> list[list[str]] | None:
     if not isinstance(raw, list) or not raw:
         return None
     return [[str(g) for g in entry] if isinstance(entry, list) else [str(entry)] for entry in raw]
@@ -105,14 +105,14 @@ def _read_cached_s3_vocab(settings, objects, model_uri: str) -> list[list[str]] 
     cache = Path(settings.data_dir) / "cache" / "vocabs" / f"{hashlib.sha256(model_uri.encode()).hexdigest()}.json"
     if cache.is_file():
         try:
-            return _channels(json.loads(cache.read_text(encoding="utf-8")))
+            return channels(json.loads(cache.read_text(encoding="utf-8")))
         except ValueError:
             cache.unlink(missing_ok=True)
     prefix = f"s3://{settings.s3_bucket}/"
     if not model_uri.startswith(prefix):
         return None
     config = objects.read_json_optional(f"{model_uri[len(prefix) :].rstrip('/')}/config.json")
-    vocabulary = _channels((config or {}).get("gene_vocabulary") or (config or {}).get("gene_ids"))
+    vocabulary = channels((config or {}).get("gene_vocabulary") or (config or {}).get("gene_ids"))
     if vocabulary is None:
         return None
     cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

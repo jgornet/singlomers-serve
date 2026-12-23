@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import sqlite3
@@ -16,12 +17,16 @@ import numpy as np
 import pandas as pd
 import pytest
 import scipy.sparse
+from singlomers.data.vocabularies import resolve_known_vocabulary
 
 from singlomers_web import batch_derive, derive, worker_cli
 from singlomers_web.agent_format import RecordQuery, collect_gene_records
-from singlomers_web.samples import write_csc
+from singlomers_web.samples import preprocess_file, summarize, write_csc
 from singlomers_web.training import validate_skops_bytes
+from singlomers_web.xenium import convert_archive
 from tests.conftest import make_h5ad
+from tests.test_preprocess_api import MODEL, raw_sample
+from tests.xenium_fixture import pack_tar, pack_zip, write_xenium_dir
 
 HOT, COLD = "singlomers-gke-hot", "singlomers-gke"
 
@@ -40,6 +45,13 @@ class FakeSignerTransport(httpx.BaseTransport):
         self.multipart_aborted = 0
         self.fail_part = 0  # the number of a part that gets an HTTP 500
 
+    def may_read(self, bucket: str, key: str) -> bool:
+        """SignJobKey() of the server. The spec of an older test has no allowed_reads, and all its reads are good."""
+        reads = json.loads(self.objects[("spec", "spec.json")]).get("allowed_reads")
+        return reads is None or any(
+            r["bucket"] == bucket and (key.startswith(r["key"]) if r.get("prefix") else key == r["key"]) for r in reads
+        )
+
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         request.read()  # a file body is a stream
         path = request.url.path
@@ -52,6 +64,8 @@ class FakeSignerTransport(httpx.BaseTransport):
             bucket, op, key = body["bucket"], body["op"], body["key"]
             gen_prefix = f"gen/j{self.job_id}-a{self.attempt}/"
             job_prefix = f"cpu-jobs/{self.job_id}/a{self.attempt}/"
+            if op == "GET" and not key.startswith((gen_prefix, job_prefix)) and not self.may_read(bucket, key):
+                return httpx.Response(403, json={"error": f"not in allowed_reads: {key}"})
             if op in ("PUT", "MP_INIT", "MP_PART"):
                 if not (key.startswith(gen_prefix) or key.startswith(job_prefix)):
                     return httpx.Response(403, json={"error": f"out of scope: {key}"})
@@ -500,26 +514,147 @@ def test_t23_a_test_covers_each_kind() -> None:
     assert len(worker_cli.RUNTIME_JOB_KINDS) == 12
 
 
-def test_t14_ingest_kinds_and_multipart(lab: Lab, tmp_path: Path) -> None:
-    """The kinds that read no run: ingest, preprocess, the dry run and the request files of a training job."""
+def cold_reads(*keys: str) -> dict:
+    return {"allowed_reads": [{"bucket": COLD, "key": key} for key in keys]}
+
+
+def ingest_spec(key: str, content_type: str, min_counts: int = 20) -> dict:
+    upload = {"name": "up", "staging_key": key, "content_type": content_type, "min_counts": min_counts}
+    return {"kind": "ingest", **upload, **cold_reads(key)}
+
+
+def test_t14_ingest_and_multipart(lab: Lab, tmp_path: Path) -> None:
     raw = _sample_h5ad_bytes(tmp_path)
-    lab.tr.objects[(COLD, "uri-staging/up1")] = lab.tr.objects[(COLD, "samples/s1/sample.h5ad")] = raw
-    for spec in (
-        {"kind": "ingest", "staging_key": "uri-staging/up1"},
-        {"kind": "preprocess", "staging_key": "samples/s1/sample.h5ad"},
-    ):
-        result, generation = lab.job(spec, multipart_threshold=100, multipart_part_size=5000)
-        assert result["status"] == "ok" and result["promotions"][0]["target_key"].startswith("samples/")
-        columns = json.loads(lab.tr.objects[(HOT, f"gen/{generation}/columns/manifest.json")])
-        assert columns["obs"]["cell type with spaces"]["key"].endswith(".bin")
-        summary = result["result"]["summary"]  # the run form reads the checks, and the views read the obs columns
-        assert summary["coordinates"] == ["spatial"] and len(summary["preview"]) == 2 and summary["checks"]
-        assert [c["name"] for c in summary["obs"]] == ["cell type with spaces", "score"]
+    lab.tr.objects[(COLD, "uri-staging/up1")] = raw
+    spec = ingest_spec("uri-staging/up1", "application/x-hdf5")
+    result, generation = lab.job(spec, multipart_threshold=100, multipart_part_size=5000)
+    sha = hashlib.sha256(raw).hexdigest()
+    assert result["status"] == "ok" and result["promotions"][0]["target_key"] == f"samples/{sha}/sample.h5ad"
+    assert lab.tr.objects[(COLD, result["promotions"][0]["staging_key"])] == raw
+    columns = json.loads(lab.tr.objects[(HOT, f"gen/{generation}/columns/manifest.json")])
+    assert columns["obs"]["cell type with spaces"]["key"].endswith(".bin")
+    payload = result["result"]
+    summary = payload["summary"]  # the run form reads the checks, and the views read the obs columns
+    assert summary["coordinates"] == ["spatial"] and len(summary["preview"]) == 2 and summary["checks"]
+    assert [c["name"] for c in summary["obs"]] == ["cell type with spaces", "score"]
+    assert (payload["sample_id"], payload["name"], payload["source"]) == (sha, "up", "h5ad")
+    assert payload["conversion"] is None and payload["preprocessing"] is None
     assert lab.tr.multipart_completed >= 2
-    payload, _ = lab.ok({"kind": "preprocess_dry_run", "input_key": "samples/s1/sample.h5ad"})
-    assert payload == {"dry_run": True, "cells_before": 2, "genes_before": 3}
-    payload, _ = lab.ok({"kind": "build_request", "training_job_id": 7, "sample_ids": ["s1"]})
+    payload, _ = lab.ok({"kind": "build_request", "training_job_id": 7, "sample_ids": ["s1"]} | lab_sample(lab, raw))
     assert payload["prepared_samples"] == 1
+
+
+def lab_sample(lab: Lab, raw: bytes) -> dict:
+    lab.tr.objects[(COLD, "samples/s1/sample.h5ad")] = raw
+    return cold_reads("samples/s1/sample.h5ad")
+
+
+def test_t5_ingest_a_xenium_archive(lab: Lab, tmp_path: Path) -> None:
+    """T5: an archive gives the ID, the file and the conversion of convert_archive(), in each format."""
+    source = write_xenium_dir(tmp_path / "src")
+    archives = {
+        "application/zip": pack_zip(source, tmp_path / "x.zip"),
+        "application/x-tar": pack_tar(source, tmp_path / "x.tar", gz=False),
+        "application/gzip": pack_tar(source, tmp_path / "x.tgz", gz=True),
+    }
+    (tmp_path / "work").mkdir()
+    sha, converted, conversion = convert_archive(archives["application/zip"], tmp_path / "work", 10**9, 20)
+    for content_type, path in archives.items():
+        lab.tr.objects[(COLD, "uri-staging/x")] = path.read_bytes()
+        payload, _ = lab.ok(ingest_spec("uri-staging/x", content_type))
+        assert (payload["sample_id"], payload["source"], payload["conversion"]) == (sha, "xenium", conversion)
+        assert (payload["cells"], payload["summary"]["detected_scale"]) == (conversion["cells"], "raw_counts")
+        ours = lab.tr.objects[(COLD, f"cpu-jobs/{lab.tr.job_id}/a1/out/sample.h5ad")]
+        np.testing.assert_array_equal(
+            anndata.read_h5ad(io.BytesIO(ours)).X.toarray(), anndata.read_h5ad(converted).X.toarray()
+        )
+    payload, _ = lab.ok(ingest_spec("uri-staging/x", "application/gzip", min_counts=0))
+    assert payload["sample_id"] != sha and payload["conversion"]["min_counts"] == 0
+    for content_type, message in (("application/zip", "not a zip or tar"), ("application/x-hdf5", "")):
+        lab.tr.objects[(COLD, "uri-staging/x")] = b"no archive"
+        result, _ = lab.job(ingest_spec("uri-staging/x", content_type))
+        assert (result["status"], result["http_code"], result["promotions"]) == ("error", 400, [])
+        assert message in result["error"]
+
+
+def preprocess_spec(lab: Lab, path: Path, payload: dict, *, limit: int = 10**6, vocabulary_key: str = "") -> dict:
+    """The shape of BuildPreprocessSpec(). The kind follows dry_run, as in the server."""
+    lab.tr.objects[(COLD, "samples/p1/sample.h5ad")] = path.read_bytes()
+    parent = {"id": "p1", "name": "raw.h5ad", "source": "h5ad", "summary": summarize(path)}
+    reads = cold_reads("samples/p1/sample.h5ad", *([vocabulary_key] if vocabulary_key else []))
+    spec = {"parent": parent, "payload": payload, "max_nnz": limit, "vocabulary_key": vocabulary_key, **reads}
+    return {"kind": "preprocess_dry_run" if payload.get("dry_run") else "preprocess", **spec}
+
+
+def test_t5_preprocess_equals_preprocess_file(lab: Lab, tmp_path: Path) -> None:
+    """T5: the report, the file and the provenance of preprocess_file(). A dry run writes only result.json."""
+    path, out = raw_sample(tmp_path / "raw.h5ad"), tmp_path / "out.h5ad"
+    payload = {"preset": "minimal", "sample_key": "sample", "target_model": MODEL}
+    vocabulary = resolve_known_vocabulary(MODEL)
+
+    before = set(lab.tr.objects)
+    report, _ = lab.ok(preprocess_spec(lab, path, payload | {"dry_run": True}))
+    want = preprocess_file(path, "raw.h5ad", [], payload | {"dry_run": True}, vocabulary, max_nnz=10**6, out=out)
+    assert report == json.loads(json.dumps(want))
+    new = set(lab.tr.objects) - before - {("spec", "spec.json"), (COLD, "samples/p1/sample.h5ad")}
+    assert new == {(HOT, f"cpu-jobs/{lab.tr.job_id}/a1/result.json")}
+
+    result, generation = lab.job(preprocess_spec(lab, path, payload))
+    want = preprocess_file(path, "raw.h5ad", [], payload, vocabulary, max_nnz=10**6, out=out)
+    derived = result["result"]
+    assert (derived["name"], derived["source"], derived["genes"]) == ("raw (minimal)", "preprocessed", 10)
+    assert derived["preprocessing"] == json.loads(json.dumps(want["preprocessing"]))
+    assert derived["summary"]["detected_scale"] == "log1p_cp10k"
+    raw = lab.tr.objects[(COLD, result["promotions"][0]["staging_key"])]
+    assert derived["sample_id"] == hashlib.sha256(raw).hexdigest() and derived["bytes"] == len(raw)
+    ours, theirs = anndata.read_h5ad(io.BytesIO(raw)), anndata.read_h5ad(out)
+    np.testing.assert_array_equal(ours.X.toarray(), theirs.X.toarray())
+    assert ours.var.equals(theirs.var) and (HOT, f"gen/{generation}/columns/manifest.json") in lab.tr.objects
+
+    # The upload of a file that preprocess_adata() wrote is a preprocessed sample.
+    lab.tr.objects[(COLD, "uri-staging/d")] = raw
+    again, _ = lab.ok(ingest_spec("uri-staging/d", "application/x-hdf5"))
+    assert (again["source"], again["sample_id"]) == ("preprocessed", derived["sample_id"]) and again["preprocessing"]
+
+
+def test_t5_preprocess_vocabulary_of_a_trained_model(lab: Lab, tmp_path: Path) -> None:
+    path, key = raw_sample(tmp_path / "raw.h5ad"), "training/4/model/config.json"
+    genes = list(anndata.read_h5ad(path, backed="r").var_names[:3])
+    payload = {"preset": "minimal", "target_model": "ft-mine", "dry_run": True}
+    for field in ("gene_vocabulary", "gene_ids"):
+        lab.tr.objects[(COLD, key)] = json.dumps({field: genes}).encode()
+        report, _ = lab.ok(preprocess_spec(lab, path, payload, vocabulary_key=key))
+        assert report["report"]["matched_genes"] == 3
+    lab.tr.objects[(COLD, key)] = b"{}"
+    for vocabulary_key in (key, ""):  # a model with no vocabulary, and a name that nobody knows
+        result, _ = lab.job(preprocess_spec(lab, path, payload, vocabulary_key=vocabulary_key))
+        assert result["http_code"] == 400 and "the gene vocabulary of 'ft-mine' is not known" in result["error"]
+
+
+def test_t5_preprocess_errors_are_typed(lab: Lab, tmp_path: Path) -> None:
+    path = raw_sample(tmp_path / "raw.h5ad")
+    adata = anndata.read_h5ad(path)
+    adata.layers["counts"] = adata.X.copy()
+    adata.X.data[adata.X.data > 2] = 0
+    adata.X.eliminate_zeros()
+    adata.write_h5ad(path)
+    small, large = adata.X.nnz, adata.layers["counts"].nnz
+
+    def code(limit: int = large, dry_run: bool = True, **payload) -> int:
+        spec = preprocess_spec(lab, path, {"preset": "minimal", "dry_run": dry_run, **payload}, limit=limit)
+        spec["parent"]["summary"]["raw_layers"] = ["counts"]
+        return lab.job(spec)[0]["http_code"]
+
+    counts = {"qc": {"layer": "counts"}}
+    assert (code(small, **counts), code(small), code(large, **counts)) == (413, 200, 200)
+    for payload in ({"preset": "nope"}, {"qc": {"nope": 1}}, {"qc": {"min_counts": 10**9}}, {"coordinates_key": "no"}):
+        assert code(dry_run=False, **payload) == 400, payload
+
+    old = [{"kind": "ingest", "staging_key": "uri-staging/a", "content_type": "application/x-hdf5"}]
+    old += [{"kind": "preprocess", "sample_id": "p1"}, {"kind": "preprocess_dry_run", "sample_id": "p1"}]
+    for spec in old:  # a spec of the server before spec_version
+        result, _ = lab.job(spec | {"spec_version": None})
+        assert (result["http_code"], result["retryable"]) == (422, False) and "older release" in result["error"]
 
 
 def test_t14_derive_simulation_accepts_superset_and_precutover_outputs(tmp_path: Path) -> None:

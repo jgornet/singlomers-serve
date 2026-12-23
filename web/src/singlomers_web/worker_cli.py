@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import io
 import json
 import logging
 import os
 import resource
 import sqlite3
-import struct
 import sys
 import tempfile
 from pathlib import Path
@@ -20,13 +18,12 @@ import anndata
 import boto3
 import httpx
 import numpy as np
-import pandas as pd
-import scipy.sparse
 
 from . import worker_jobs
 from .client import RunFailed
-from .samples import BadSample, TooLarge, summarize
+from .samples import BadSample, TooLarge
 from .training import TrainingError, validate_skops_bytes
+from .worker_jobs import build_sample_artifacts
 
 RUNTIME_JOB_KINDS = frozenset(
     {
@@ -170,116 +167,6 @@ class JobSignerClient:
         return size
 
 
-def _npy_header_len(raw: bytes) -> int:
-    if len(raw) < 10 or raw[:6] != b"\x93NUMPY":
-        raise ValueError("invalid npy bytes")
-    major = raw[6]
-    if major == 1:
-        return 10 + struct.unpack("<H", raw[8:10])[0]
-    return 12 + struct.unpack("<I", raw[8:12])[0]
-
-
-def build_sample_artifacts(adata: anndata.AnnData, gen_prefix: str) -> tuple[dict[str, Any], dict[str, bytes]]:
-    """Build columns/manifest.json (v1), numbered col_NNNN.bin files, X.csc/*.npy, and superset request.h5ad."""
-    files: dict[str, bytes] = {}
-    prefix = gen_prefix.rstrip("/")
-
-    # 1. Ordered cell_ids.
-    cell_id_key = f"{prefix}/columns/cell_ids.json"
-    files[cell_id_key] = json.dumps([str(x) for x in adata.obs_names]).encode("utf-8")
-
-    # 2. All obsm coordinate pairs.
-    obsm_meta: dict[str, Any] = {}
-    col_idx = 1
-    for name, arr in adata.obsm.items():
-        mat = np.asarray(arr, dtype=np.float32)
-        if mat.ndim != 2 or mat.shape[1] < 2:
-            continue
-        x_key = f"{prefix}/columns/col_{col_idx:04d}.bin"
-        col_idx += 1
-        y_key = f"{prefix}/columns/col_{col_idx:04d}.bin"
-        col_idx += 1
-        files[x_key] = np.ascontiguousarray(mat[:, 0], dtype="<f4").tobytes()
-        files[y_key] = np.ascontiguousarray(mat[:, 1], dtype="<f4").tobytes()
-        entry: dict[str, Any] = {
-            "dims": int(mat.shape[1]),
-            "x_key": x_key,
-            "y_key": y_key,
-            "finite": bool(np.isfinite(mat[:, :2]).all()),
-        }
-        if mat.shape[1] >= 3:
-            z_key = f"{prefix}/columns/col_{col_idx:04d}.bin"
-            col_idx += 1
-            files[z_key] = np.ascontiguousarray(mat[:, 2], dtype="<f4").tobytes()
-            entry["z_key"] = z_key
-        obsm_meta[str(name)] = entry
-
-    # 3. All obs columns mapped to safe numbered keys (handles /, spaces, >200 chars, >65,535 categories).
-    obs_meta: dict[str, Any] = {}
-    for col_name in adata.obs.columns:
-        ser = adata.obs[col_name]
-        key = f"{prefix}/columns/col_{col_idx:04d}.bin"
-        col_idx += 1
-        if pd.api.types.is_numeric_dtype(ser) and not pd.api.types.is_bool_dtype(ser):  # as obs_column()
-            files[key] = np.ascontiguousarray(ser.to_numpy(dtype=np.float32), dtype="<f4").tobytes()
-            obs_meta[str(col_name)] = {"key": key, "dtype": "float32"}
-        else:
-            cats = [str(v) for v in ser.tolist()]  # astype(str) of pandas 3 keeps a missing value as a float
-            uniq = sorted(set(cats))
-            lut = {v: i for i, v in enumerate(uniq)}
-            codes = np.array([lut[v] for v in cats], dtype="<i4")
-            files[key] = codes.tobytes()
-            obs_meta[str(col_name)] = {"key": key, "dtype": "category", "categories": uniq}
-
-    # 4. All var string/categorical columns + var.index.
-    var_meta: dict[str, list[str]] = {"index": [str(v) for v in adata.var_names]}
-    for col_name in adata.var.columns:
-        var_meta[str(col_name)] = [str(v) for v in adata.var[col_name].tolist()]
-
-    # 5. Sparse CSC matrix as .npy files for HTTP Range reads.
-    csc = scipy.sparse.csc_matrix(adata.X, dtype=np.float32)
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        data_p = tmp_path / "data.npy"
-        idx_p = tmp_path / "indices.npy"
-        req_p = tmp_path / "request.h5ad"
-        np.save(data_p, np.asarray(csc.data, dtype="<f4"))
-        np.save(idx_p, np.asarray(csc.indices, dtype="<i4"))
-        adata.write_h5ad(req_p)
-        data_raw = data_p.read_bytes()
-        idx_raw = idx_p.read_bytes()
-        req_raw = req_p.read_bytes()
-
-    data_key = f"{prefix}/X.csc/data.npy"
-    idx_key = f"{prefix}/X.csc/indices.npy"
-    req_key = f"{prefix}/request.h5ad"
-    files[data_key] = data_raw
-    files[idx_key] = idx_raw
-    files[req_key] = req_raw
-
-    manifest = {
-        "version": 1,
-        "cells": int(adata.n_obs),
-        "genes": int(adata.n_vars),
-        "cell_id_key": cell_id_key,
-        "request_key": req_key,
-        "obsm": obsm_meta,
-        "obs": obs_meta,
-        "var": var_meta,
-        "csc": {
-            "data_key": data_key,
-            "data_header_bytes": _npy_header_len(data_raw),
-            "data_item_size": 4,
-            "indices_key": idx_key,
-            "indices_header_bytes": _npy_header_len(idx_raw),
-            "indices_item_size": 4,
-            "indptr": [int(v) for v in csc.indptr.tolist()],
-        },
-    }
-    files[f"{prefix}/columns/manifest.json"] = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
-    return manifest, files
-
-
 def dispatch_kind(
     kind: str, spec: dict[str, Any], signer: JobSignerClient
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -289,60 +176,14 @@ def dispatch_kind(
 
     job_id = str(spec["job_id"])
     attempt = int(spec["attempt"])
-    gcs_bucket = str(spec.get("gcs_bucket", "singlomers-gke-hot"))
     wasabi_bucket = str(spec.get("wasabi_bucket", "singlomers-gke"))
-    gen_id = f"j{job_id}-a{attempt}"
-    gen_prefix = f"gen/{gen_id}"
     out_prefix = f"cpu-jobs/{job_id}/a{attempt}/out"
     promotions: list[dict[str, Any]] = []
-
-    if kind in ("ingest", "preprocess"):
-        src_bucket = str(spec.get("input_bucket", wasabi_bucket))
-        src_key = str(spec["staging_key"])
-        raw_h5ad = signer.get_bytes(src_bucket, src_key)
-        with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp) / "in.h5ad"
-            p.write_bytes(raw_h5ad)
-            summary = summarize(p)  # BadSample for a file that is not a sample
-            adata = anndata.read_h5ad(p)
-        manifest, files = build_sample_artifacts(adata, gen_prefix)
-        total_bytes = 0
-        for k, b in files.items():
-            total_bytes += signer.put_bytes(gcs_bucket, k, b)
-        sample_sha = hashlib.sha256(raw_h5ad).hexdigest()
-        staged_key = f"{out_prefix}/sample.h5ad"
-        total_bytes += signer.put_bytes(wasabi_bucket, staged_key, raw_h5ad)
-        promotions.append(
-            {
-                "bucket": wasabi_bucket,
-                "staging_key": staged_key,
-                "target_key": f"samples/{sample_sha}/sample.h5ad",
-                "sha256": sample_sha,
-                "bytes": len(raw_h5ad),
-            }
-        )
-        return {
-            "sample_id": sample_sha,
-            "artifact_generation": gen_id,
-            "cells": manifest["cells"],
-            "genes": manifest["genes"],
-            "bytes": len(raw_h5ad),
-            "storage_bytes": total_bytes,
-            "summary": summary,
-        }, promotions
-
-    if kind == "preprocess_dry_run":
-        raw_h5ad = signer.get_bytes(wasabi_bucket, str(spec["input_key"]))
-        with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp) / "in.h5ad"
-            p.write_bytes(raw_h5ad)
-            adata = anndata.read_h5ad(p)
-        return {"dry_run": True, "cells_before": int(adata.n_obs), "genes_before": int(adata.n_vars)}, promotions
 
     if kind in worker_jobs.HANDLERS:
         with tempfile.TemporaryDirectory(prefix="singlomers-job-") as tmp:
             ws = worker_jobs.Workspace(spec, signer, Path(tmp))
-            return worker_jobs.HANDLERS[kind](ws), promotions
+            return worker_jobs.HANDLERS[kind](ws), ws.promotions
 
     if kind == "validate_skops":
         raw = signer.get_bytes(wasabi_bucket, str(spec["staging_key"]))
