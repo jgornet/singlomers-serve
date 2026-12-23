@@ -3,6 +3,7 @@ package training
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"time"
 
@@ -80,11 +81,20 @@ func (m *Manager) SubmitOrAdvance(ctx context.Context, j store.TrainingJob) erro
 	}
 	refID := strconv.FormatInt(j.ID, 10)
 
-	// CPU classifier recipe runs as a bulk cpu_fit Kubernetes Job.
-	if j.Recipe == "cpu_classifier" {
+	// A classifier fit on the embeddings of a done run or batch is a CPU job. Without a source it is a GPU recipe.
+	if j.Recipe == "classifier-fit" && store.EmbeddingSourceOf(j.Hyperparams) != (store.EmbeddingSource{}) {
 		if j.State == "queued" {
-			specBytes, _ := json.Marshal(map[string]any{"training_job_id": j.ID, "sample_ids": j.SampleIDs})
-			_, _, err := m.store.EnqueueCPUJob(ctx, store.EnqueueCPUJobParams{
+			specBytes, err := m.store.CPUFitSpec(ctx, j.ID)
+			if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrNotFound) {
+				_, err = m.store.Pool().Exec(ctx, `
+					UPDATE training_jobs SET state = 'failed', error = $2, finished_at = now() WHERE id = $1 AND state = 'queued'`,
+					j.ID, err.Error())
+				return err
+			}
+			if err != nil {
+				return err
+			}
+			_, _, err = m.store.EnqueueCPUJob(ctx, store.EnqueueCPUJobParams{
 				Kind: "cpu_fit", Lane: "bulk", RefType: "training_job", RefID: refID, Spec: specBytes,
 			})
 			if err != nil {

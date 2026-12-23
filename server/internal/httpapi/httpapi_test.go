@@ -21,6 +21,7 @@ func newTestServer(t *testing.T, cfg httpapi.Config) (*httpapi.HTTPServer, *stor
 	t.Helper()
 	pool, _ := pgtest.StartPool(t)
 	st := store.New(pool, "")
+	st.UseBuckets(store.Buckets{GCS: "singlomers-gke-hot", Wasabi: "singlomers-gke"})
 	if err := st.Migrate(context.Background()); err != nil {
 		t.Fatal(err)
 	}

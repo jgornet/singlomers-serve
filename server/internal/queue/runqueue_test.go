@@ -20,6 +20,7 @@ func TestT3QueryDerivationFairnessHandoverAndSmokeHold(t *testing.T) {
 	ctx := context.Background()
 	pool, _ := pgtest.StartPool(t)
 	st := store.New(pool, "")
+	st.UseBuckets(store.Buckets{GCS: "singlomers-gke-hot", Wasabi: "singlomers-gke"})
 	if err := st.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}

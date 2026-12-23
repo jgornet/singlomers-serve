@@ -502,6 +502,8 @@ func writeStoreError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, store.ErrConflict):
 		writeJSONError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, store.ErrInvalid):
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, store.ErrUserRevoked):
 		writeJSONError(w, http.StatusForbidden, err.Error())
 	default:

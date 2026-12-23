@@ -36,6 +36,7 @@ func (c *JobController) RunGenerationGC(ctx context.Context, now time.Time) (int
 	if err != nil {
 		return 0, err
 	}
+	pinned := make(map[string]struct{})
 	for rows.Next() {
 		var jid string
 		var attempt int
@@ -55,11 +56,25 @@ func (c *JobController) RunGenerationGC(ctx context.Context, now time.Time) (int
 		_ = json.Unmarshal(specRaw, &env)
 		for _, p := range env.PinnedGenerations {
 			if p != "" {
-				keepPrefixes["gen/"+p+"/"] = struct{}{}
+				pinned[p] = struct{}{}
 			}
 		}
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	// A pinned generation can inherit files from an older one. A recluster of the run can replace it while the job runs.
+	for gen := range pinned {
+		keepPrefixes["gen/"+gen+"/"] = struct{}{}
+		refs, err := c.obj.ReadAnyManifestReferencedKeys(ctx, gen)
+		if err != nil {
+			return 0, fmt.Errorf("gc fail-closed reading pinned manifest for %s: %w", gen, err)
+		}
+		for _, k := range refs {
+			keepKeys[k] = struct{}{}
+		}
+	}
 
 	return c.obj.DeleteUnreachableOlderThan(ctx, now.Add(-24*time.Hour), keepKeys, keepPrefixes)
 }

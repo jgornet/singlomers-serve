@@ -43,6 +43,7 @@ func newQueueEnv(t *testing.T, handler http.HandlerFunc) *queueEnv {
 	if err := e.st.Migrate(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	e.st.UseBuckets(store.Buckets{GCS: "singlomers-gke-hot", Wasabi: "singlomers-gke"})
 	e.s3 = storage.NewFakeS3("singlomers-gke-hot", "singlomers-gke")
 	t.Cleanup(e.s3.Close)
 	var err error

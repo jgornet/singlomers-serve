@@ -54,8 +54,6 @@ type DispatchPlan struct {
 	OutputContentType  string // body form: the content type of the stored output
 }
 
-func sampleKey(sampleID string) string { return "samples/" + sampleID + "/sample.h5ad" }
-
 // planDispatch is a pure function of its input. Each URI of a payload comes from the server, never from a caller.
 func planDispatch(in planInput) (DispatchPlan, error) {
 	if item := sanity.CheckCells(in.Run.Task, in.SampleCells); item.Status == sanity.StatusFail {
@@ -95,7 +93,7 @@ func planDispatch(in planInput) (DispatchPlan, error) {
 	}
 	plan.OutputURI = "s3://" + in.WasabiBucket + "/" + plan.OutputKey
 	payload := map[string]string{
-		"input_uri":  "s3://" + in.WasabiBucket + "/" + sampleKey(in.Run.SampleID),
+		"input_uri":  "s3://" + in.WasabiBucket + "/" + store.SampleObjectKey(in.Run.SampleID),
 		"output_uri": plan.OutputURI,
 	}
 	if in.Run.Task == "classification" && in.Classifier != nil {

@@ -228,8 +228,7 @@ func (s *HTTPServer) handleRetryRun(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid run id")
 		return
 	}
-	specBytes, _ := json.Marshal(map[string]any{"run_id": id})
-	job, err := s.store.RetryRunDeriveTx(r.Context(), id, specBytes)
+	job, err := s.store.RetryRunDeriveTx(r.Context(), id)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -238,26 +237,33 @@ func (s *HTTPServer) handleRetryRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"id": id, "state": "deriving", "job_id": job.ID.String()})
 }
 
+// readResolution reads the body {"resolution": <number>} of a recluster request. No other field enters a job spec.
+func readResolution(w http.ResponseWriter, r *http.Request) (float64, bool) {
+	var body struct {
+		Resolution *float64 `json:"resolution"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Resolution == nil {
+		writeJSONError(w, http.StatusBadRequest, `the body is {"resolution": <number>}`)
+		return 0, false
+	}
+	return *body.Resolution, true
+}
+
 func (s *HTTPServer) handleReclusterRun(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid run id")
 		return
 	}
-	var body map[string]any
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
+	resolution, ok := readResolution(w, r)
+	if !ok {
 		return
 	}
-	var priorGen string
-	if err := s.store.Pool().QueryRow(r.Context(), `SELECT artifact_generation FROM runs WHERE id = $1`, id).Scan(&priorGen); err != nil {
-		writeJSONError(w, http.StatusNotFound, "unknown run")
+	specBytes, err := s.store.ReclusterSpec(r.Context(), id, resolution)
+	if err != nil {
+		writeStoreError(w, err)
 		return
 	}
-	body["run_id"] = id
-	body["prior_generation"] = priorGen
-	body["pinned_generations"] = []string{priorGen}
-	specBytes, _ := json.Marshal(body)
 	job, _, err := s.store.EnqueueCPUJob(r.Context(), store.EnqueueCPUJobParams{
 		Kind: "recluster", Lane: "interactive", RefType: "run", RefID: strconv.FormatInt(id, 10), Spec: specBytes,
 	})
@@ -295,10 +301,11 @@ func (s *HTTPServer) handleDownloadRunAnnotated(w http.ResponseWriter, r *http.R
 		writeJSON(w, http.StatusOK, map[string]any{"download_url": u, "ready": true})
 		return
 	}
-	specBytes, _ := json.Marshal(map[string]any{
-		"run_id": id, "run_generation": runGen, "batch_generation": batchGen, "dedupe_key": dedupe,
-		"pinned_generations": []string{runGen, batchGen},
-	})
+	specBytes, err := s.store.AnnotatedSpec(r.Context(), id, batchGen, dedupe)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
 	job, _, err := s.store.EnqueueCPUJob(r.Context(), store.EnqueueCPUJobParams{
 		Kind: "annotated", Lane: "interactive", RefType: "run", RefID: strconv.FormatInt(id, 10),
 		DedupeKey: &dedupe, Spec: specBytes,
@@ -407,16 +414,7 @@ func (s *HTTPServer) handleDownloadRunOutput(w http.ResponseWriter, r *http.Requ
 		writeJSONError(w, http.StatusNotFound, "unknown run")
 		return
 	}
-	if outKey == "" {
-		switch task {
-		case "embedding":
-			outKey = fmt.Sprintf("runs/%d/output.npy", id)
-		case "classification":
-			outKey = fmt.Sprintf("runs/%d/output.npz", id)
-		default:
-			outKey = fmt.Sprintf("runs/%d/output.h5ad", id)
-		}
-	}
+	outKey = store.OutputObjectKey(id, task, &outKey)
 	u, err := s.obj.PresignDownload(r.Context(), outKey, 15*time.Minute)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())

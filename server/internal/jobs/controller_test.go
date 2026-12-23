@@ -26,6 +26,7 @@ func setupJobsEnv(t *testing.T) (*store.Store, *storage.ObjectStore, *storage.Fa
 	t.Helper()
 	pool, _ := pgtest.StartPool(t)
 	st := store.New(pool, "")
+	st.UseBuckets(store.Buckets{GCS: "singlomers-gke-hot", Wasabi: "singlomers-gke"})
 	if err := st.Migrate(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +140,7 @@ func TestT4T7T8T9T13ControllerLanesErrorsDeadlinesStockoutsTTLAndRetry(t *testin
 		t.Fatalf("expected derive_run deadline failure to mark run failed, got %s", derState)
 	}
 	// T13: RetryRunDeriveTx accepts failed run and resets derive_attempts=0, cancel_requested=false.
-	if _, err := st.RetryRunDeriveTx(ctx, runDeriving, json.RawMessage(`{}`)); err != nil {
+	if _, err := st.RetryRunDeriveTx(ctx, runDeriving); err != nil {
 		t.Fatalf("RetryRunDeriveTx on failed run failed: %v", err)
 	}
 	var da int

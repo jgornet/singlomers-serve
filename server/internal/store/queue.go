@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func nextTurnTx(ctx context.Context, tx pgx.Tx) (int64, error) {
@@ -209,8 +210,9 @@ func (s *Store) MarkRunCancelledCAS(ctx context.Context, runID, epoch int64) (bo
 	return tag.RowsAffected() == 1, err
 }
 
+// CompleteGPURunAndEnqueueDeriveCAS moves a run to deriving and enqueues its derive_run job in 1 transaction.
 func (s *Store) CompleteGPURunAndEnqueueDeriveCAS(
-	ctx context.Context, runID, epoch int64, outputKey string, outputBytes int64, cells *int, reqSeconds float64, deriveSpec json.RawMessage,
+	ctx context.Context, runID, epoch int64, outputKey string, outputBytes int64, cells *int, reqSeconds float64,
 ) (uuid.UUID, bool, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -225,6 +227,10 @@ func (s *Store) CompleteGPURunAndEnqueueDeriveCAS(
 		WHERE id = $1 AND state = 'running' AND dispatch_epoch = $2 AND cancel_requested = FALSE`,
 		runID, epoch, outputKey, outputBytes, cells, reqSeconds)
 	if err != nil || tag.RowsAffected() == 0 {
+		return uuid.Nil, false, err
+	}
+	deriveSpec, err := s.deriveRunSpec(ctx, tx, runID)
+	if err != nil {
 		return uuid.Nil, false, err
 	}
 	jobID := uuid.New()
@@ -289,6 +295,10 @@ func (s *Store) EnqueueCPUJob(ctx context.Context, p EnqueueCPUJobParams) (CPUJo
 		&j.Error, &j.PeakRSSBytes, &j.CreatedAt, &j.LaunchedAt,
 		&j.ContainerStartedAt, &j.FinishedAt,
 	)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" { // another request won the race for the same target
+		return CPUJob{}, false, fmt.Errorf("%w: a %s job of %s %s is active", ErrConflict, p.Kind, p.RefType, p.RefID)
+	}
 	if err != nil {
 		return CPUJob{}, false, err
 	}
@@ -415,7 +425,7 @@ func (s *Store) ClaimCPUJobs(ctx context.Context, caps LaneCaps, minCreatedAt *t
 // RetryRunDeriveTx accepts cancelled or failed runs with an existing GPU output,
 // atomically resets cancel_requested=false and derive_attempts=0, moves state to 'deriving',
 // and enqueues a fresh derive_run Job.
-func (s *Store) RetryRunDeriveTx(ctx context.Context, runID int64, deriveSpec json.RawMessage) (CPUJob, error) {
+func (s *Store) RetryRunDeriveTx(ctx context.Context, runID int64) (CPUJob, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return CPUJob{}, err
@@ -441,6 +451,10 @@ func (s *Store) RetryRunDeriveTx(ctx context.Context, runID int64, deriveSpec js
 		UPDATE runs
 		SET state = 'deriving', cancel_requested = FALSE, derive_attempts = 0, error = NULL, finished_at = NULL
 		WHERE id = $1`, runID); err != nil {
+		return CPUJob{}, err
+	}
+	deriveSpec, err := s.deriveRunSpec(ctx, tx, runID)
+	if err != nil {
 		return CPUJob{}, err
 	}
 	jobID := uuid.New()

@@ -1,11 +1,14 @@
 package jobs
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -100,6 +103,12 @@ func (c *JobController) claimAndLaunch(ctx context.Context) error {
 		specKey := fmt.Sprintf("cpu-jobs/%s/a%d/spec.json", j.ID.String(), j.Attempt)
 		resultKey := fmt.Sprintf("cpu-jobs/%s/a%d/result.json", j.ID.String(), j.Attempt)
 
+		j, err := c.allowInheritedKeys(ctx, j)
+		if err != nil {
+			slog.Error("cpu_job read authorization failed", "job_id", j.ID, "attempt", j.Attempt, "err", err)
+			_ = c.handleCrashOrOOM(ctx, j, "read the pinned generations: "+err.Error())
+			continue
+		}
 		specMap := map[string]any{}
 		_ = json.Unmarshal(j.Spec, &specMap)
 		specMap["job_id"] = j.ID.String()
@@ -128,6 +137,43 @@ func (c *JobController) claimAndLaunch(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// allowInheritedKeys adds to the allowed reads of a job the keys that its pinned generations inherit from older ones: a
+// recluster keeps umap_1.bin and graph.npz below the prefix of the first derivation. Only keys below gen/ are added, so
+// a manifest cannot open a sample or an output. The signer reads the spec of the database, so the row changes too.
+func (c *JobController) allowInheritedKeys(ctx context.Context, j store.CPUJob) (store.CPUJob, error) {
+	var env store.JobSpecEnvelope
+	_ = json.Unmarshal(j.Spec, &env)
+	reads := env.AllowedReads
+	for _, gen := range env.PinnedGenerations {
+		keys, err := c.obj.ReadAnyManifestReferencedKeys(ctx, gen)
+		if err != nil {
+			return j, err
+		}
+		for _, key := range keys {
+			if strings.HasPrefix(key, "gen/") && !strings.HasPrefix(key, "gen/"+gen+"/") {
+				reads = append(reads, store.AllowedRead{Bucket: c.obj.GCSBucket(), Key: key})
+			}
+		}
+	}
+	if len(reads) == len(env.AllowedReads) {
+		return j, nil
+	}
+	spec := map[string]json.RawMessage{}
+	if err := json.Unmarshal(j.Spec, &spec); err != nil {
+		return j, err
+	}
+	slices.SortFunc(reads, func(a, b store.AllowedRead) int {
+		return cmp.Or(cmp.Compare(a.Bucket, b.Bucket), cmp.Compare(a.Key, b.Key))
+	})
+	spec["allowed_reads"], _ = json.Marshal(slices.Compact(reads)) // a second attempt adds the same keys again
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		return j, err
+	}
+	j.Spec = raw
+	return j, c.store.SetJobSpec(ctx, j, raw)
 }
 
 func (c *JobController) listActiveJobs(ctx context.Context) ([]store.CPUJob, error) {

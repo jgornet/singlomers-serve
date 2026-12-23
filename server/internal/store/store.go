@@ -28,11 +28,13 @@ var (
 	ErrConflict    = errors.New("conflict")
 	ErrUserRevoked = errors.New("user account is revoked")
 	ErrInvalidAuth = errors.New("invalid or inactive job signer token")
+	ErrInvalid     = errors.New("invalid request")
 )
 
 type Store struct {
 	pool         *pgxpool.Pool
 	revokedUsers map[string]struct{}
+	buckets      Buckets
 }
 
 func New(pool *pgxpool.Pool, revokedCSV string) *Store {

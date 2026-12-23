@@ -22,6 +22,7 @@ func TestT3LeaderWiringDispatchesEnqueuedRun(t *testing.T) {
 	defer cancel()
 
 	st := store.New(pool, "")
+	st.UseBuckets(store.Buckets{GCS: "hot", Wasabi: "cold"})
 	if err := st.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}

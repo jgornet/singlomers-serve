@@ -3,7 +3,6 @@ package queue
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -281,20 +280,14 @@ func (q *RunQueue) dispatchOne(leaderCtx context.Context, run store.Run) {
 	if !ok {
 		return
 	}
-	deriveSpec, _ := json.Marshal(map[string]any{
-		"run_id":     run.ID,
-		"sample_id":  run.SampleID,
-		"output_key": plan.OutputKey,
-		"task":       run.Task,
-		"model":      run.Model,
-		"allowed_reads": []store.AllowedRead{
-			{Bucket: q.wasabiBucket(), Key: plan.OutputKey},
-			{Bucket: q.wasabiBucket(), Key: sampleKey(run.SampleID)},
-		},
-	})
-	_, _, _ = q.store.CompleteGPURunAndEnqueueDeriveCAS(
-		context.Background(), run.ID, run.DispatchEpoch, plan.OutputKey, res.OutputBytes, res.Cells, res.Elapsed.Seconds(), deriveSpec,
+	_, moved, err := q.store.CompleteGPURunAndEnqueueDeriveCAS(
+		context.Background(), run.ID, run.DispatchEpoch, plan.OutputKey, res.OutputBytes, res.Cells, res.Elapsed.Seconds(),
 	)
+	if err != nil {
+		q.failRun(run, 0, fmt.Sprintf("enqueue the derivation: %v", err), true)
+	} else if !moved { // a cancel request came after the answer of the GPU
+		q.stopRun(leaderCtx, run, 0)
+	}
 }
 
 // callUntilAwake repeats post while the model has no GPU capacity, up to the wake budget of the run. The run keeps its
@@ -387,7 +380,7 @@ func (q *RunQueue) planRun(ctx context.Context, run store.Run) (DispatchPlan, er
 	}
 	in.RequestKey, in.RequestBytes = man.RequestKey, request.Size
 	if sanity.RequestForm(run.Task, request.Size) == formURI {
-		sample, err := q.obj.StatObject(ctx, q.obj.WasabiBucket(), sampleKey(run.SampleID))
+		sample, err := q.obj.StatObject(ctx, q.obj.WasabiBucket(), store.SampleObjectKey(run.SampleID))
 		if err != nil {
 			return DispatchPlan{}, &planError{0, fmt.Sprintf("read the file of sample %s: %v", run.SampleID, err)}
 		}
@@ -471,11 +464,4 @@ func (q *RunQueue) storeOutput(ctx context.Context, plan DispatchPlan, output io
 		return 0, fmt.Errorf("failed writing output to Wasabi: %w", err)
 	}
 	return size, nil
-}
-
-func (q *RunQueue) wasabiBucket() string {
-	if q.obj == nil {
-		return "singlomers-gke"
-	}
-	return q.obj.WasabiBucket()
 }

@@ -19,6 +19,7 @@ func setupStore(t *testing.T, revokedCSV string) *store.Store {
 	t.Helper()
 	pool, _ := pgtest.StartPool(t)
 	s := store.New(pool, revokedCSV)
+	s.UseBuckets(store.Buckets{GCS: "hot", Wasabi: "cold"})
 	if err := s.Migrate(context.Background()); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}

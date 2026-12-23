@@ -480,7 +480,11 @@ func (s *HTTPServer) handleRetryBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if nextState == "deriving" {
-		specBytes, _ := json.Marshal(map[string]any{"batch_id": id})
+		specBytes, err := s.store.DeriveBatchSpec(r.Context(), s.store.Pool(), id)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
 		_, _, _ = s.store.EnqueueCPUJob(r.Context(), store.EnqueueCPUJobParams{
 			Kind: "derive_batch", Lane: "bulk", RefType: "batch", RefID: strconv.FormatInt(id, 10), Spec: specBytes,
 		})
@@ -499,13 +503,15 @@ func (s *HTTPServer) handleReclusterBatch(w http.ResponseWriter, r *http.Request
 		writeStoreError(w, err)
 		return
 	}
-	var body map[string]any
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
+	resolution, ok := readResolution(w, r)
+	if !ok {
 		return
 	}
-	body["batch_id"] = id
-	specBytes, _ := json.Marshal(body)
+	specBytes, err := s.store.BatchReclusterSpec(r.Context(), id, resolution)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
 	job, _, err := s.store.EnqueueCPUJob(r.Context(), store.EnqueueCPUJobParams{
 		Kind: "batch_recluster", Lane: "interactive", RefType: "batch", RefID: strconv.FormatInt(id, 10), Spec: specBytes,
 	})
@@ -528,7 +534,11 @@ func (s *HTTPServer) handleBatchArchiveTar(w http.ResponseWriter, r *http.Reques
 		var batchGen string
 		_ = s.store.Pool().QueryRow(r.Context(), `SELECT artifact_generation FROM batches WHERE id = $1`, id).Scan(&batchGen)
 		dedupe := fmt.Sprintf("batch:%d:%s", id, batchGen)
-		specBytes, _ := json.Marshal(map[string]any{"batch_id": id, "batch_generation": batchGen, "dedupe_key": dedupe})
+		specBytes, err := s.store.BatchAnnotatedSpec(r.Context(), id, dedupe)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
 		job, _, err := s.store.EnqueueCPUJob(r.Context(), store.EnqueueCPUJobParams{
 			Kind: "batch_annotated", Lane: "bulk", RefType: "batch", RefID: strconv.FormatInt(id, 10),
 			DedupeKey: &dedupe, Spec: specBytes,

@@ -140,6 +140,7 @@ func runServe(args []string, getenv func(string) string, stderr io.Writer) error
 	if err != nil {
 		return fmt.Errorf("init object store: %w", err)
 	}
+	st.UseBuckets(store.Buckets{GCS: obj.GCSBucket(), Wasabi: obj.WasabiBucket()})
 
 	up := upstream.New(upstream.Config{
 		SwitchyardURL:  *switchyardURL,
