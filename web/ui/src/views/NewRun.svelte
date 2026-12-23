@@ -225,7 +225,7 @@
       .catch((cause) => {
         clfUploadError = `The classifiers did not load: ${cause instanceof Error ? cause.message : String(cause)}`
       })
-    getJson<Sample[]>('/samples')
+    getJson<Sample[]>('/samples?compact=1')
       .then((list) => {
         samples = list
         const valid = list.filter((s) => !s.summary.checks.some((c) => c.level === 'error'))

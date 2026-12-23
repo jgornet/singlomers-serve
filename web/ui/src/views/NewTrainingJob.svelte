@@ -74,7 +74,7 @@
 
   $effect(() => {
     void refreshTraining()
-    void getJson<Sample[]>('/samples')
+    void getJson<Sample[]>('/samples?compact=1')
       .then((rows) => {
         samples = rows
       })

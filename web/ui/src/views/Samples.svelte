@@ -26,6 +26,8 @@
   let preprocessing = $state<Sample | null>(null) // the raw sample of an open Preprocess & QC dialog
 
   let samples = $state<Sample[]>([])
+  let loading = $state(true)
+  let previews = $state<Record<string, { points: [number, number][]; error?: string }>>({})
   let selected = $state<Sample | null>(null)
   let error = $state('')
   let minCounts = $state(20)
@@ -188,12 +190,26 @@
   }
 
   $effect(() => {
-    getJson<Sample[]>('/samples')
+    getJson<Sample[]>('/samples?compact=1') // the previews of all samples can have 40 MB or more
       .then((list) => {
-        samples = list
+        samples = [...samples.filter((own) => !list.some((s) => s.id === own.id)), ...list]
         if (!selected && list.length) selected = list[0]
       })
-      .catch((cause) => (error = cause instanceof Error ? cause.message : String(cause)))
+      .catch((cause) => (error = `The samples did not load: ${cause instanceof Error ? cause.message : String(cause)}`))
+      .finally(() => (loading = false))
+  })
+
+  // The preview of 1 sample, when the user selects it.
+  $effect(() => {
+    const id = selected?.id
+    if (!id || selected?.summary.preview || previews[id]) return
+    const abort = new AbortController()
+    getJson<Sample>(`/samples/${encodeURIComponent(id)}`, abort.signal)
+      .then((sample) => (previews[id] = { points: sample.summary.preview ?? [] }))
+      .catch((cause) => {
+        if (!abort.signal.aborted) previews[id] = { points: [], error: cause instanceof Error ? cause.message : String(cause) }
+      })
+    return () => abort.abort()
   })
 </script>
 
@@ -333,7 +349,9 @@
         </div>
       {/if}
       {#if samples.length === 0}
-        <p class="px-4 py-6 text-sm text-muted-foreground">No samples uploaded yet.</p>
+        <p class="px-4 py-6 text-sm text-muted-foreground">
+          {loading ? 'Loading the samples…' : error ? 'The list of samples is not available.' : 'No samples uploaded yet.'}
+        </p>
       {:else}
         <div class="overflow-x-auto">
           <table class="w-full border-collapse">
@@ -426,7 +444,8 @@
   <div class="lg:col-span-5">
     {#if selected}
       {@const s = selected}
-      {@const bounds = previewBounds(s.summary.preview)}
+      {@const points = s.summary.preview ?? previews[s.id]?.points}
+      {@const bounds = previewBounds(points ?? [])}
       <div class="card space-y-4">
         <div>
           <h2 class="text-base font-semibold">{s.name}</h2>
@@ -505,7 +524,7 @@
           </span>
           {#if bounds}
             <svg viewBox="0 0 400 240" class="h-full w-full">
-              {#each s.summary.preview.slice(0, 4000) as pt, idx (idx)}
+              {#each (points ?? []).slice(0, 4000) as pt, idx (idx)}
                 <circle
                   cx={16 + ((pt[0] - bounds.minX) / bounds.dx) * 368}
                   cy={16 + ((pt[1] - bounds.minY) / bounds.dy) * 208}
@@ -517,7 +536,11 @@
             </svg>
           {:else}
             <div class="flex h-full items-center justify-center text-xs text-muted-foreground">
-              No valid coordinates to preview
+              {previews[s.id]?.error
+                ? `The preview did not load: ${previews[s.id].error}`
+                : points
+                  ? 'No valid coordinates to preview'
+                  : 'Loading the preview…'}
             </div>
           {/if}
         </div>

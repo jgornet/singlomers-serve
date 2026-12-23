@@ -43,6 +43,39 @@ test.describe('Go runtime 202 async jobs, health probes, and cancel/retry (T18, 
   })
 })
 
+test('the list of samples shows that it loads, has no previews, and reads 1 preview for the selected sample', async ({ page }) => {
+  let release = () => {}
+  const held = new Promise<void>((resolve) => (release = resolve))
+  const row = (id: string) => ({
+    id, name: `${id}.h5ad`, source: 'h5ad', bytes: 1, cells: 3, genes: 2, storage_bytes: 1, run_count: 0,
+    created_at: '2026-12-17T00:00:00Z',
+    summary: { cells: 3, genes: 2, nnz: 6, coordinates: ['spatial'], obs: [], var: [], gene_key: 'index', checks: [] },
+  })
+  const listed: string[] = []
+  const single: string[] = []
+  await page.route(/\/api\/samples(\?|$)/, async (route) => {
+    listed.push(new URL(route.request().url()).search)
+    await held
+    await route.fulfill({ json: [row('one'), row('two')] })
+  })
+  await page.route(/\/api\/samples\/(one|two)$/, async (route) => {
+    const id = route.request().url().split('/').pop() as string
+    single.push(id)
+    const full = row(id)
+    await route.fulfill({ json: { ...full, summary: { ...full.summary, preview: [[0, 0], [1, 1], [2, 0]] } } })
+  })
+  await page.goto('/')
+  await expect(page.getByText('Loading the samples…')).toBeVisible()
+  await expect(page.getByText('No samples uploaded yet.')).toHaveCount(0)
+  release()
+  await expect(page.getByRole('cell', { name: 'two.h5ad', exact: true })).toBeVisible()
+  await expect(page.locator('svg[viewBox="0 0 400 240"] circle')).toHaveCount(3)
+  await page.getByRole('cell', { name: 'two.h5ad', exact: true }).click()
+  await expect(page.locator('svg[viewBox="0 0 400 240"] circle')).toHaveCount(3)
+  expect(listed.every((query) => query === '?compact=1')).toBe(true)
+  expect(single).toEqual(['one', 'two'])
+})
+
 const HEADERS = { 'X-Singlomers-Web': '1' }
 const MODEL = 'cifm-v1-100m-data-v1-23m'
 const CELLS = 48

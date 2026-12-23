@@ -76,7 +76,7 @@ export interface SampleSummary {
   obs: ObsSummary[]
   var: VarSummary[]
   gene_key: string | null
-  preview: [number, number][]
+  preview?: [number, number][] // absent in the list with compact=1
   checks: SampleCheck[]
   stats?: SampleStats
   detected_scale?: ScaleState
