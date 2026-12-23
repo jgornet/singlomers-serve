@@ -354,7 +354,7 @@ func (s *HTTPServer) handleRunTableCSV(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	streamExport(w, "text/csv; charset=utf-8", downloadName(in.SampleName, in.Task, in.RunID, "csv"), func(out io.Writer) error {
+	streamExport(w, "text/csv; charset=utf-8", export.DownloadName(in.SampleName, in.Task, in.RunID, "csv"), func(out io.Writer) error {
 		return export.StreamRunTableCSV(r.Context(), out, s.store, s.obj, in, step)
 	})
 }

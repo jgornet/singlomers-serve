@@ -1,13 +1,15 @@
 package export
 
 import (
-	"archive/tar"
-	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
 
 	"github.com/jgornet/singlomers-serve/server/internal/storage"
 )
@@ -108,20 +110,17 @@ func WriteRunReportMD(ctx context.Context, w io.Writer, obj *storage.ObjectStore
 	return err
 }
 
-func StreamBatchTar(ctx context.Context, w io.Writer, files map[string][]byte) error {
-	tw := tar.NewWriter(w)
-	for name, data := range files {
-		hdr := &tar.Header{
-			Name: name,
-			Mode: 0o644,
-			Size: int64(len(data)),
-		}
-		if err := tw.WriteHeader(hdr); err != nil {
-			return err
-		}
-		if _, err := io.Copy(tw, bytes.NewReader(data)); err != nil {
-			return err
-		}
+var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]`)
+
+// DownloadName is download_name() of batches.py: only letters, digits, `.`, `-` and `_` of a name stay.
+func DownloadName(name, task string, id int64, suffix string) string {
+	stem := path.Base(name)
+	if dot := strings.LastIndexByte(stem, '.'); dot > 0 && dot < len(stem)-1 {
+		stem = stem[:dot]
 	}
-	return tw.Close()
+	stem = unsafeName.ReplaceAllString(stem, "_")
+	if name == "" {
+		stem = "sample"
+	}
+	return stem[:min(len(stem), 80)] + "-" + task + "-" + strconv.FormatInt(id, 10) + "." + suffix
 }

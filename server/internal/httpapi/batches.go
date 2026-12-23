@@ -9,8 +9,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"github.com/jgornet/singlomers-serve/server/internal/export"
 	"github.com/jgornet/singlomers-serve/server/internal/sanity"
 	"github.com/jgornet/singlomers-serve/server/internal/storage"
@@ -388,15 +386,9 @@ func (s *HTTPServer) handleBatchColumn(w http.ResponseWriter, r *http.Request) {
 	writeColumn(w, raw, err)
 }
 
-// batchExport is a batch in the state done, and what a download needs of its row.
-type batchExport struct {
-	export.BatchExportInput
-	name string
-}
-
-// loadBatchExport reads a batch and its done members. A batch that is not done has its answer already: 409.
-func (s *HTTPServer) loadBatchExport(w http.ResponseWriter, r *http.Request) (batchExport, bool) {
-	var out batchExport
+// loadBatchExport reads a batch and its members. A batch that is not done has its answer already: 409.
+func (s *HTTPServer) loadBatchExport(w http.ResponseWriter, r *http.Request) (export.BatchExportInput, bool) {
+	var out export.BatchExportInput
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid batch id")
@@ -404,8 +396,9 @@ func (s *HTTPServer) loadBatchExport(w http.ResponseWriter, r *http.Request) (ba
 	}
 	var state string
 	out.ID = id
-	if err := s.store.Pool().QueryRow(r.Context(), `SELECT name, task, state, artifact_generation FROM batches WHERE id = $1`, id).
-		Scan(&out.name, &out.Task, &state, &out.ArtifactGeneration); err != nil {
+	if err := s.store.Pool().QueryRow(r.Context(), `
+		SELECT name, model, task, arguments::text, state, artifact_generation FROM batches WHERE id = $1`, id).
+		Scan(&out.Name, &out.Model, &out.Task, &out.Arguments, &state, &out.ArtifactGeneration); err != nil {
 		writeJSONError(w, http.StatusNotFound, "unknown batch")
 		return out, false
 	}
@@ -415,17 +408,28 @@ func (s *HTTPServer) loadBatchExport(w http.ResponseWriter, r *http.Request) (ba
 	}
 	rows, err := s.store.Pool().Query(r.Context(), `
 		SELECT r.id, r.state, r.model, r.task, r.artifact_generation, s.id, s.name, s.artifact_generation,
-		       COALESCE(r.input->>'coordinates_key', '')
-		FROM runs r JOIN samples s ON s.id = r.sample_id
-		WHERE r.batch_id = $1 AND r.state = 'done' ORDER BY r.batch_order`, id)
-	if err == nil {
-		out.Members, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (m export.BatchMember, err error) {
-			err = row.Scan(&m.RunID, &m.State, &m.Model, &m.Task, &m.ArtifactGeneration, &m.SampleID, &m.SampleName,
-				&m.SampleArtifactGeneration, &m.CoordinatesKey)
-			return m, err
-		})
-	}
+		       COALESCE(r.input->>'coordinates_key', ''), COALESCE(r.output_key, ''), COALESCE(r.error, '')
+		FROM runs r JOIN samples s ON s.id = r.sample_id WHERE r.batch_id = $1 ORDER BY r.batch_order`, id)
 	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return out, false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var m export.BatchMember
+		if err := rows.Scan(&m.RunID, &m.State, &m.Model, &m.Task, &m.ArtifactGeneration, &m.SampleID, &m.SampleName,
+			&m.SampleArtifactGeneration, &m.CoordinatesKey, &m.OutputKey, &m.Error); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return out, false
+		}
+		m.OutputKey = store.OutputObjectKey(m.RunID, m.Task, &m.OutputKey)
+		if m.State == "done" {
+			out.Members = append(out.Members, m)
+		} else {
+			out.Excluded = append(out.Excluded, m)
+		}
+	}
+	if err := rows.Err(); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return out, false
 	}
@@ -437,8 +441,8 @@ func (s *HTTPServer) handleBatchSummaryCSV(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	streamExport(w, "text/csv; charset=utf-8", downloadName(batch.name, batch.Task, batch.ID, "summary.csv"), func(out io.Writer) error {
-		return export.StreamBatchSummaryCSV(r.Context(), out, s.store, s.obj, batch.BatchExportInput)
+	streamExport(w, "text/csv; charset=utf-8", export.DownloadName(batch.Name, batch.Task, batch.ID, "summary.csv"), func(out io.Writer) error {
+		return export.StreamBatchSummaryCSV(r.Context(), out, s.store, s.obj, batch)
 	})
 }
 
@@ -451,8 +455,8 @@ func (s *HTTPServer) handleBatchTableCSV(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	streamExport(w, "text/csv; charset=utf-8", downloadName(batch.name, batch.Task, batch.ID, "csv"), func(out io.Writer) error {
-		return export.StreamBatchTableCSV(r.Context(), out, s.store, s.obj, batch.BatchExportInput, step)
+	streamExport(w, "text/csv; charset=utf-8", export.DownloadName(batch.Name, batch.Task, batch.ID, "csv"), func(out io.Writer) error {
+		return export.StreamBatchTableCSV(r.Context(), out, s.store, s.obj, batch, step)
 	})
 }
 
@@ -537,6 +541,10 @@ func (s *HTTPServer) handleBatchArchiveTar(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	kind := r.URL.Query().Get("kind")
+	if kind != "" && kind != "output" && kind != "annotated" {
+		writeJSONError(w, http.StatusBadRequest, "kind is output or annotated")
+		return
+	}
 	if kind == "annotated" {
 		var batchGen string
 		_ = s.store.Pool().QueryRow(r.Context(), `SELECT artifact_generation FROM batches WHERE id = $1`, id).Scan(&batchGen)
@@ -558,6 +566,11 @@ func (s *HTTPServer) handleBatchArchiveTar(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": job.ID.String(), "state": job.State})
 		return
 	}
-	w.Header().Set("Content-Type", "application/x-tar")
-	_ = export.StreamBatchTar(r.Context(), w, map[string][]byte{"README.txt": []byte("batch archive\n")})
+	batch, ok := s.loadBatchExport(w, r)
+	if !ok {
+		return
+	}
+	streamExport(w, "application/x-tar", export.DownloadName(batch.Name, batch.Task, batch.ID, "tar"), func(out io.Writer) error {
+		return export.StreamBatchOutputTar(r.Context(), out, s.store, s.obj, batch)
+	})
 }

@@ -1,6 +1,8 @@
 package export
 
 import (
+	"archive/tar"
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -8,26 +10,36 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/jgornet/singlomers-serve/server/internal/storage"
 	"github.com/jgornet/singlomers-serve/server/internal/store"
 )
 
-// BatchMember is a done run of a batch.
+// BatchMember is a run of a batch. OutputKey is its GPU output on Wasabi.
 type BatchMember struct {
 	RunExportInput
-	SampleID string
+	SampleID  string
+	OutputKey string
+	Error     string
 }
 
-// BatchExportInput is a batch in the state done, with its done members in batch order.
+// BatchExportInput is a batch in the state done, with its done members in batch order. Excluded has the other members.
 type BatchExportInput struct {
 	ID                 int64
+	Name               string
+	Model              string
 	Task               string
+	Arguments          string // JSON text
 	ArtifactGeneration string
 	Members            []BatchMember
+	Excluded           []BatchMember
 }
 
 func (b BatchExportInput) member(run int64) (BatchMember, error) {
@@ -392,4 +404,94 @@ func floatText(value float64) string {
 		text += ".0"
 	}
 	return text
+}
+
+// StreamBatchOutputTar writes manifest.json, summary.csv and the GPU output of each done member, as iter_batch_tar() of
+// batches.py. manifest.json also lists the members that are not done, in `excluded`. No output is in memory.
+func StreamBatchOutputTar(
+	ctx context.Context, w io.Writer, st *store.Store, obj *storage.ObjectStore, batch BatchExportInput,
+) error {
+	return withLease(ctx, st, "batch", batch.ID, batch.ArtifactGeneration, func(ctx context.Context) error {
+		sizes := make([]int64, len(batch.Members)) // the header of a file has its size
+		group, sizing := errgroup.WithContext(ctx)
+		group.SetLimit(8)
+		for i, m := range batch.Members {
+			group.Go(func() error {
+				info, err := obj.StatObject(sizing, obj.WasabiBucket(), m.OutputKey)
+				if err != nil {
+					return fmt.Errorf("the output of run %d: %w", m.RunID, err)
+				}
+				sizes[i] = info.Size
+				return nil
+			})
+		}
+		if err := group.Wait(); err != nil {
+			return err
+		}
+		var summary bytes.Buffer
+		if err := StreamBatchSummaryCSV(ctx, &summary, nil, obj, batch); err != nil {
+			return err
+		}
+		manifest, err := archiveManifest(batch)
+		if err != nil {
+			return err
+		}
+		out, now := tar.NewWriter(w), time.Now().Truncate(time.Second)
+		entry := func(name string, size int64, body io.Reader) error {
+			if err := out.WriteHeader(&tar.Header{Name: name, Mode: 0o600, Size: size, ModTime: now}); err != nil {
+				return err
+			}
+			n, err := io.Copy(out, body)
+			if err == nil && n != size {
+				err = fmt.Errorf("%s has %d of %d bytes", name, n, size)
+			}
+			return err
+		}
+		if err := entry("manifest.json", int64(len(manifest)), bytes.NewReader(manifest)); err != nil {
+			return err
+		}
+		if err := entry("summary.csv", int64(summary.Len()), &summary); err != nil {
+			return err
+		}
+		for i, m := range batch.Members {
+			body, err := obj.GetStream(ctx, obj.WasabiBucket(), m.OutputKey)
+			if err != nil {
+				return err
+			}
+			suffix := strings.TrimPrefix(path.Ext(m.OutputKey), ".")
+			err = entry(DownloadName(m.SampleName, batch.Task, m.RunID, suffix), sizes[i], body)
+			body.Close()
+			if err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		return out.Close()
+	})
+}
+
+func archiveManifest(batch BatchExportInput) ([]byte, error) {
+	names := func(m BatchMember) map[string]any {
+		return map[string]any{"run_id": m.RunID, "sample_id": m.SampleID, "sample_name": m.SampleName}
+	}
+	members, excluded := make([]any, len(batch.Members)), make([]any, len(batch.Excluded))
+	for i, m := range batch.Members {
+		members[i] = names(m)
+	}
+	for i, m := range batch.Excluded {
+		item := names(m)
+		item["state"], item["error"] = m.State, nil
+		if m.Error != "" {
+			item["error"] = m.Error
+		}
+		excluded[i] = item
+	}
+	return json.Marshal(map[string]any{
+		"batch": map[string]any{
+			"id": batch.ID, "name": batch.Name, "model": batch.Model, "task": batch.Task, "arguments": batch.Arguments,
+		},
+		"members": members, "excluded": excluded, "kind": "output",
+	})
 }

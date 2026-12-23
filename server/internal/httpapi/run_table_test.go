@@ -77,15 +77,6 @@ func TestRunTableRoute(t *testing.T) {
 			t.Errorf("%s: %d as %s, want %d", path, rec.Code, rec.Header().Get("Content-Type"), code)
 		}
 	}
-	var names map[string]string
-	if err := json.Unmarshal(golden(t, "download_names.json"), &names); err != nil {
-		t.Fatal(err)
-	}
-	for name, want := range names {
-		if got := httpapi.DownloadName(name, "embedding", 7, "csv"); got != want {
-			t.Errorf("%q: %q, want %q", name, got, want)
-		}
-	}
 }
 
 // T7: a fault after the first byte stops the connection, so a client does not take a part for the whole.

@@ -4,10 +4,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"path"
-	"regexp"
 	"strconv"
-	"strings"
 
 	"github.com/jgornet/singlomers-serve/server/internal/export"
 	"github.com/jgornet/singlomers-serve/server/internal/storage"
@@ -68,19 +65,4 @@ func readStep(w http.ResponseWriter, r *http.Request) (int, bool) {
 		return 0, false
 	}
 	return step, true
-}
-
-var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]`)
-
-// downloadName is download_name() of batches.py: only letters, digits, `.`, `-` and `_` of a name stay.
-func downloadName(name, task string, id int64, suffix string) string {
-	stem := path.Base(name)
-	if dot := strings.LastIndexByte(stem, '.'); dot > 0 && dot < len(stem)-1 {
-		stem = stem[:dot]
-	}
-	stem = unsafeName.ReplaceAllString(stem, "_")
-	if name == "" {
-		stem = "sample"
-	}
-	return stem[:min(len(stem), 80)] + "-" + task + "-" + strconv.FormatInt(id, 10) + "." + suffix
 }
