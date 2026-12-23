@@ -75,6 +75,14 @@ func (m *Manager) PollOnce(ctx context.Context) error {
 	return nil
 }
 
+// failQueued ends a queued training job with the message of an error that a later poll cannot correct.
+func (m *Manager) failQueued(ctx context.Context, id int64, cause error) error {
+	_, err := m.store.Pool().Exec(ctx, `
+		UPDATE training_jobs SET state = 'failed', error = $2, finished_at = now() WHERE id = $1 AND state = 'queued'`,
+		id, cause.Error())
+	return err
+}
+
 func (m *Manager) SubmitOrAdvance(ctx context.Context, j store.TrainingJob) error {
 	if m.cfg.SmokeCutoff != nil && j.CreatedAt.Before(*m.cfg.SmokeCutoff) {
 		return nil
@@ -86,10 +94,7 @@ func (m *Manager) SubmitOrAdvance(ctx context.Context, j store.TrainingJob) erro
 		if j.State == "queued" {
 			specBytes, err := m.store.CPUFitSpec(ctx, j.ID)
 			if errors.Is(err, store.ErrConflict) || errors.Is(err, store.ErrNotFound) {
-				_, err = m.store.Pool().Exec(ctx, `
-					UPDATE training_jobs SET state = 'failed', error = $2, finished_at = now() WHERE id = $1 AND state = 'queued'`,
-					j.ID, err.Error())
-				return err
+				return m.failQueued(ctx, j.ID, err)
 			}
 			if err != nil {
 				return err
@@ -108,10 +113,13 @@ func (m *Manager) SubmitOrAdvance(ctx context.Context, j store.TrainingJob) erro
 
 	// GPU training recipes first run a build_request CPU Job to stage training/<job>/inputs/<sid>.h5ad.
 	if j.State == "queued" && j.InputsPreparedAt == nil && len(j.SampleIDs) > 0 {
-		specBytes, _ := json.Marshal(map[string]any{"training_job_id": j.ID, "sample_ids": j.SampleIDs})
-		_, _, err := m.store.EnqueueCPUJob(ctx, store.EnqueueCPUJobParams{
-			Kind: "build_request", Lane: "run", RefType: "training_job", RefID: refID, Spec: specBytes,
-		})
+		err := m.store.EnqueueTrainingInputs(ctx, j.ID, j.SampleIDs)
+		if errors.Is(err, store.ErrNotFound) {
+			return m.failQueued(ctx, j.ID, err)
+		}
+		if errors.Is(err, store.ErrConflict) { // the job of an earlier poll is active
+			return nil
+		}
 		return err
 	}
 

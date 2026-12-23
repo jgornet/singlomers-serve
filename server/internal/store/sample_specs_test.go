@@ -39,6 +39,16 @@ func TestSampleSpecs(t *testing.T) {
 	wantReads(t, "preprocess for a trained model", readSpec(t, raw, err), "cold/samples/s1/sample.h5ad", "cold/training/4/model/config.json")
 }
 
+// T3: the reads and the fields of the training inputs are exact.
+func TestTrainingInputsSpec(t *testing.T) {
+	b := store.Buckets{GCS: "hot", Wasabi: "cold"}
+	raw, err := store.BuildTrainingInputsSpec(b, store.JobTraining{ID: 4, Recipe: "lora"}, []store.JobSample{{ID: "s2"}, {ID: "s1"}})
+	wantReads(t, "build_request", readSpec(t, raw, err), "cold/samples/s1/sample.h5ad", "cold/samples/s2/sample.h5ad")
+	if got := specFields(t, raw); !slices.Equal(got, []string{"allowed_reads", "sample_ids", "samples", "spec_version", "training", "training_job_id"}) {
+		t.Errorf("build_request fields %q", got)
+	}
+}
+
 // T3: the vocabulary key of a target model comes from the training row, never from the client.
 func TestSpecVocabularyKey(t *testing.T) {
 	ctx := context.Background()

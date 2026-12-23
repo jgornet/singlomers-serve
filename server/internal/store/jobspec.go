@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -105,7 +106,7 @@ type JobMember struct {
 	Classifier *JobClassifier `json:"classifier"`
 }
 
-// JobTraining is the part of a training_jobs row that a CPU fit needs.
+// JobTraining is the part of a training_jobs row that the worker needs.
 type JobTraining struct {
 	ID          int64           `json:"id"`
 	Name        string          `json:"name"`
@@ -143,6 +144,9 @@ type jobSpec struct {
 	Payload       any        `json:"payload,omitempty"`
 	VocabularyKey string     `json:"vocabulary_key,omitempty"`
 	MaxNnz        int64      `json:"max_nnz,omitempty"`
+
+	Samples   []JobSample `json:"samples,omitempty"`
+	SampleIDs []string    `json:"sample_ids,omitempty"` // checkSampleDeleteConflicts reads it
 }
 
 func (b Buckets) read(s *jobSpec, key string) {
@@ -278,6 +282,16 @@ func BuildPreprocessSpec(b Buckets, parent JobSample, payload any, vocabularyKey
 	return b.finish(s)
 }
 
+// BuildTrainingInputsSpec reads the file of each sample of a GPU training job.
+func BuildTrainingInputsSpec(b Buckets, job JobTraining, samples []JobSample) (json.RawMessage, error) {
+	s := jobSpec{TrainingJobID: job.ID, Training: &job, Samples: samples}
+	for _, sample := range samples {
+		s.SampleIDs = append(s.SampleIDs, sample.ID)
+		b.read(&s, SampleObjectKey(sample.ID))
+	}
+	return b.finish(s)
+}
+
 const jobMemberSQL = `
 	SELECT to_jsonb(r), to_jsonb(s), to_jsonb(c)
 	FROM runs r JOIN samples s ON s.id = r.sample_id LEFT JOIN classifiers c ON c.id = r.classifier_id `
@@ -306,18 +320,39 @@ func LoadJobMember(ctx context.Context, q Querier, runID int64) (JobMember, erro
 	return m, err
 }
 
-// lockJobSample reads 1 sample with no preview and locks its row to the end of the transaction, so a delete waits.
-func lockJobSample(ctx context.Context, tx pgx.Tx, id string) (JobSample, error) {
-	var sample JobSample
-	var raw []byte
-	err := tx.QueryRow(ctx, `SELECT to_jsonb(s) - 'preview' FROM samples s WHERE id = $1 FOR NO KEY UPDATE`, id).Scan(&raw)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return sample, fmt.Errorf("%w: sample %s", ErrNotFound, id)
-	}
+// lockJobSamples reads samples with no preview, each 1 time in the order of ids. It locks the rows to the end of the
+// transaction, so a delete waits. ErrNotFound for an unknown sample.
+func lockJobSamples(ctx context.Context, tx pgx.Tx, ids ...string) ([]JobSample, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT to_jsonb(s) - 'preview' FROM samples s WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE`, ids)
 	if err != nil {
-		return sample, err
+		return nil, err
 	}
-	return sample, json.Unmarshal(raw, &sample)
+	found, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (JobSample, error) {
+		var raw []byte
+		var sample JobSample
+		return sample, errors.Join(row.Scan(&raw), json.Unmarshal(raw, &sample))
+	})
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]JobSample, len(found))
+	for _, sample := range found {
+		byID[sample.ID] = sample
+	}
+	out := make([]JobSample, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		sample, ok := byID[id]
+		if !ok {
+			return nil, fmt.Errorf("%w: sample %s", ErrNotFound, id)
+		}
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, sample)
+		}
+	}
+	return out, nil
 }
 
 // LoadDoneMembers reads the done runs of a batch in batch order.
@@ -440,19 +475,52 @@ func (s *Store) BatchAnnotatedSpec(ctx context.Context, batchID int64, dedupeKey
 	return BuildBatchAnnotatedSpec(s.buckets, batch, members, dedupeKey)
 }
 
+func loadJobTraining(ctx context.Context, q Querier, id int64) (JobTraining, error) {
+	var job JobTraining
+	var raw []byte
+	err := q.QueryRow(ctx, `SELECT to_jsonb(t) FROM training_jobs t WHERE id = $1`, id).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return job, fmt.Errorf("%w: training job %d", ErrNotFound, id)
+	}
+	if err != nil {
+		return job, err
+	}
+	return job, json.Unmarshal(raw, &job)
+}
+
+// EnqueueTrainingInputs starts the build_request job of a GPU training job. It locks the samples and inserts the job in
+// 1 transaction, so a delete of a sample gives ErrConflict, or this call gives ErrNotFound for the sample.
+func (s *Store) EnqueueTrainingInputs(ctx context.Context, trainingID int64, sampleIDs []string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	job, err := loadJobTraining(ctx, tx, trainingID)
+	if err != nil {
+		return err
+	}
+	samples, err := lockJobSamples(ctx, tx, sampleIDs...)
+	if err != nil {
+		return err
+	}
+	spec, err := BuildTrainingInputsSpec(s.buckets, job, samples)
+	if err != nil {
+		return err
+	}
+	if _, _, err := s.EnqueueCPUJobTx(ctx, tx, EnqueueCPUJobParams{
+		Kind: "build_request", Lane: "run", RefType: "training_job", RefID: strconv.FormatInt(trainingID, 10), Spec: spec,
+	}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 // CPUFitSpec builds the spec of a CPU classifier fit from the source in the hyperparameters of the training job:
 // embedding_batch_id for a batch, or embedding_run_id for a run.
 func (s *Store) CPUFitSpec(ctx context.Context, trainingID int64) (json.RawMessage, error) {
-	var raw []byte
-	err := s.pool.QueryRow(ctx, `SELECT to_jsonb(t) FROM training_jobs t WHERE id = $1`, trainingID).Scan(&raw)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, fmt.Errorf("%w: training job %d", ErrNotFound, trainingID)
-	}
+	job, err := loadJobTraining(ctx, s.pool, trainingID)
 	if err != nil {
-		return nil, err
-	}
-	var job JobTraining
-	if err := json.Unmarshal(raw, &job); err != nil {
 		return nil, err
 	}
 	source := EmbeddingSourceOf(job.Hyperparams)
@@ -605,10 +673,11 @@ func (s *Store) EnqueuePreprocess(ctx context.Context, p PreprocessParams) (CPUJ
 		return CPUJob{}, err
 	}
 	defer tx.Rollback(ctx)
-	parent, err := lockJobSample(ctx, tx, p.SampleID)
+	samples, err := lockJobSamples(ctx, tx, p.SampleID)
 	if err != nil {
 		return CPUJob{}, err
 	}
+	parent := samples[0]
 	if err := p.Check(parent); err != nil {
 		return CPUJob{}, err
 	}

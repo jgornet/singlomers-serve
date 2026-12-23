@@ -46,6 +46,7 @@ MULTIPART_THRESHOLD = 5 * 1024 * 1024 * 1024  # 5 GiB
 MULTIPART_PART_SIZE = 128 * 1024 * 1024  # 128 MiB
 
 
+OUT_OF_SCOPE = "object key outside job scope"  # ErrKeyOutOfScope of the server
 RESULT_CODES = frozenset({400, 413, 422, 507})  # the CHECK of cpu_jobs.http_code
 
 
@@ -103,6 +104,9 @@ class JobSignerClient:
         if upload_id:
             payload["upload_id"] = upload_id
         resp = self.client.post(f"{self.base}/internal/jobs/{self.job_id}/sign", headers=self._headers(), json=payload)
+        # A key that the spec does not allow stays refused, so a retry has no use. A bad job token is also a 403.
+        if resp.status_code == 403 and op == "GET" and OUT_OF_SCOPE in resp.text:
+            raise RunFailed(422, f"this job may not read the stored object {key}")
         resp.raise_for_status()
         return resp.json()
 
@@ -211,23 +215,6 @@ def dispatch_kind(
             "hidden_size": hidden_size,
             "classes": classes,
         }, promotions
-
-    if kind == "build_request":
-        tjob = int(spec["training_job_id"])
-        sids = list(spec.get("sample_ids", []))
-        for sid in sids:
-            raw = signer.get_bytes(wasabi_bucket, f"samples/{sid}/sample.h5ad")
-            staged_key = f"{out_prefix}/inputs/{sid}.h5ad"
-            signer.put_bytes(wasabi_bucket, staged_key, raw)
-            promotions.append(
-                {
-                    "bucket": wasabi_bucket,
-                    "staging_key": staged_key,
-                    "target_key": f"training/{tjob}/inputs/{sid}.h5ad",
-                    "bytes": len(raw),
-                }
-            )
-        return {"training_job_id": tjob, "prepared_samples": len(sids)}, promotions
 
     if kind == "cpu_fit":
         with tempfile.TemporaryDirectory(prefix="singlomers-job-") as tmp:

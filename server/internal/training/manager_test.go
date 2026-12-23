@@ -45,6 +45,9 @@ func TestT3TrainingBuildRequestAndScavengerRecovery(t *testing.T) {
 	mgr := training.New(training.Config{}, st, up)
 
 	// 1. Queued GPU training job with sample_ids enqueues build_request Job first (does NOT launch scavenger yet).
+	if _, err := pool.Exec(ctx, `INSERT INTO samples (id, name, source, bytes, cells, genes, summary) VALUES ('s1','one','h5ad',1,1,1,'{}')`); err != nil {
+		t.Fatal(err)
+	}
 	var jobID int64
 	if err := pool.QueryRow(ctx, `
 		INSERT INTO training_jobs (name, recipe, base_model, base_image, sample_ids, hyperparams, state, s3_prefix)

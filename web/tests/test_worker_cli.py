@@ -21,7 +21,7 @@ from singlomers.data.vocabularies import resolve_known_vocabulary
 
 from singlomers_web import batch_derive, derive, worker_cli
 from singlomers_web.agent_format import RecordQuery, collect_gene_records
-from singlomers_web.samples import preprocess_file, summarize, write_csc
+from singlomers_web.samples import preprocess_file, request_body, summarize, write_csc
 from singlomers_web.training import validate_skops_bytes
 from singlomers_web.xenium import convert_archive
 from tests.conftest import make_h5ad
@@ -65,7 +65,7 @@ class FakeSignerTransport(httpx.BaseTransport):
             gen_prefix = f"gen/j{self.job_id}-a{self.attempt}/"
             job_prefix = f"cpu-jobs/{self.job_id}/a{self.attempt}/"
             if op == "GET" and not key.startswith((gen_prefix, job_prefix)) and not self.may_read(bucket, key):
-                return httpx.Response(403, json={"error": f"not in allowed_reads: {key}"})
+                return httpx.Response(403, json={"error": "object key outside job scope"})
             if op in ("PUT", "MP_INIT", "MP_PART"):
                 if not (key.startswith(gen_prefix) or key.startswith(job_prefix)):
                     return httpx.Response(403, json={"error": f"out of scope: {key}"})
@@ -540,13 +540,6 @@ def test_t14_ingest_and_multipart(lab: Lab, tmp_path: Path) -> None:
     assert (payload["sample_id"], payload["name"], payload["source"]) == (sha, "up", "h5ad")
     assert payload["conversion"] is None and payload["preprocessing"] is None
     assert lab.tr.multipart_completed >= 2
-    payload, _ = lab.ok({"kind": "build_request", "training_job_id": 7, "sample_ids": ["s1"]} | lab_sample(lab, raw))
-    assert payload["prepared_samples"] == 1
-
-
-def lab_sample(lab: Lab, raw: bytes) -> dict:
-    lab.tr.objects[(COLD, "samples/s1/sample.h5ad")] = raw
-    return cold_reads("samples/s1/sample.h5ad")
 
 
 def test_t5_ingest_a_xenium_archive(lab: Lab, tmp_path: Path) -> None:
@@ -655,6 +648,66 @@ def test_t5_preprocess_errors_are_typed(lab: Lab, tmp_path: Path) -> None:
     for spec in old:  # a spec of the server before spec_version
         result, _ = lab.job(spec | {"spec_version": None})
         assert (result["http_code"], result["retryable"]) == (422, False) and "older release" in result["error"]
+
+
+def training_spec(lab: Lab, recipe: str, hyper: dict, *samples: dict) -> dict:
+    """The shape of BuildTrainingInputsSpec()."""
+    ids = [sample["id"] for sample in samples]
+    job = {"id": 7, "name": "t", "recipe": recipe, "base_model": "m", "hyperparams": hyper, "s3_prefix": "training/7"}
+    reads = cold_reads(*(f"samples/{sid}/sample.h5ad" for sid in ids))
+    return {
+        "kind": "build_request",
+        "training_job_id": 7,
+        "training": job,
+        "samples": samples,
+        "sample_ids": ids,
+        **reads,
+    }
+
+
+def test_t10_build_request_equals_request_body(lab: Lab, tmp_path: Path) -> None:
+    """T10: the staged files equal request_body() with the arguments of _upload_inputs()."""
+    first = lab.sample("a", summary={"coordinates": ["spatial"], "gene_key": "symbol"})
+    second = lab.sample("b", cells=9)  # a row with no summary
+    cases = [
+        ("lora", {"label_key": "cell_type"}, "symbol", None, None),
+        ("classifier-fit", {"label_key": "cell_type", "sample_key": "tissue"}, "symbol", "tissue", ["cell_type"]),
+        ("lora", {"gene_key": "index", "coordinates_key": "spatial"}, "index", None, None),
+    ]
+    for recipe, hyper, gene_key, sample_key, labels in cases:
+        result, _ = lab.job(training_spec(lab, recipe, hyper, first, second))
+        assert result["status"] == "ok", result["error"]
+        assert result["result"] == {"training_job_id": 7, "prepared_samples": 2}
+        keys = {p["target_key"]: p["staging_key"] for p in result["promotions"]}
+        assert list(keys) == ["training/7/inputs/a.h5ad", "training/7/inputs/b.h5ad"]
+        for name, gene in (("a", gene_key), ("b", "index")):
+            want = tmp_path / "want.h5ad"
+            request_body(tmp_path / f"{name}.h5ad", want, "spatial", gene, sample_key, keep_obs_keys=labels)
+            ours = anndata.read_h5ad(io.BytesIO(lab.tr.objects[(COLD, keys[f"training/7/inputs/{name}.h5ad"])]))
+            theirs = anndata.read_h5ad(want)
+            assert ours.obs.equals(theirs.obs) and ours.var.equals(theirs.var)
+            np.testing.assert_array_equal(ours.X.toarray(), theirs.X.toarray())
+            np.testing.assert_array_equal(ours.obsm["spatial"], theirs.obsm["spatial"])
+            assert ("cell_type" in ours.obs) == (labels is not None)
+
+
+def test_t10_build_request_errors_are_typed(lab: Lab) -> None:
+    sample = lab.sample("a")
+
+    def outcome(spec: dict) -> tuple[int, str]:
+        result, _ = lab.job(spec)
+        assert (result["status"], result["promotions"], result["retryable"]) == ("error", [], False)
+        return result["http_code"], result["error"]
+
+    assert outcome(training_spec(lab, "lora", {"gene_key": "nope"}, sample))[0] == 400
+    refused = training_spec(lab, "lora", {}, sample) | cold_reads("samples/b/sample.h5ad")
+    code, error = outcome(refused)
+    assert code == 422 and "may not read the stored object samples/a/sample.h5ad" in error
+    code, error = outcome({"kind": "build_request", "training_job_id": 7, "sample_ids": ["a"], "spec_version": None})
+    assert code == 422 and "older release" in error
+    lab.tr.token = "another"  # a bad token is not a fault of the key: the job crashes, and the server tries again
+    with pytest.raises(httpx.HTTPStatusError):
+        lab.job(training_spec(lab, "lora", {}, sample))
 
 
 def test_t14_derive_simulation_accepts_superset_and_precutover_outputs(tmp_path: Path) -> None:

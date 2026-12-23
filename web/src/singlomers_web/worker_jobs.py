@@ -27,7 +27,7 @@ from singlomers.data.vocabularies import resolve_known_vocabulary
 from singlomers_web import batch_derive, derive, training
 from singlomers_web.batches import iter_batch_tar
 from singlomers_web.client import RunFailed
-from singlomers_web.samples import BadSample, preprocess_file, summarize
+from singlomers_web.samples import BadSample, preprocess_file, request_body, summarize
 from singlomers_web.settings import Settings
 from singlomers_web.vocab import channels
 from singlomers_web.xenium import convert_archive
@@ -482,7 +482,32 @@ def cpu_fit(ws: Workspace) -> tuple[dict[str, Any], dict[str, bytes]]:
     return result, {"classifier.skops": raw, "metrics.json": json.dumps(metrics).encode()}
 
 
+def build_request(ws: Workspace) -> dict[str, Any]:
+    """The request body of each sample of a GPU training job, as _upload_inputs() of training.py writes them."""
+    require_version(ws, "make the training job")
+    job = ws.spec["training"]
+    hyper, total = dict(job.get("hyperparams") or {}), 0
+    labels = [hyper["label_key"]] if job["recipe"] == "classifier-fit" and hyper.get("label_key") else None
+    for sample in ws.spec["samples"]:
+        summary = sample.get("summary") or {}
+        path, body = ws.root / "tmp" / "sample.h5ad", ws.root / "tmp" / "body.h5ad"
+        ws.signer.download(ws.wasabi, f"samples/{sample['id']}/sample.h5ad", path)
+        total += request_body(
+            path,
+            body,
+            hyper.get("coordinates_key") or (summary.get("coordinates") or ["spatial"])[0],
+            hyper.get("gene_key") or summary.get("gene_key") or "index",
+            hyper.get("sample_key") or None,
+            keep_obs_keys=labels,
+        )
+        if total > Settings.max_uri_bytes:
+            raise training.TrainingError(413, "total training input exceeds max_uri_bytes")
+        ws.stage(body, f"inputs/{sample['id']}.h5ad", f"training/{job['id']}/inputs/{sample['id']}.h5ad")
+    return {"training_job_id": int(job["id"]), "prepared_samples": len(ws.spec["samples"])}
+
+
 HANDLERS = {
+    "build_request": build_request,
     "ingest": ingest,
     "preprocess": preprocess,
     "preprocess_dry_run": preprocess_dry_run,
