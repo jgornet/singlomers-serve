@@ -1,0 +1,1 @@
+{"cells": 6, "task": "simulation", "genes": [{"id": "g1", "symbol": "TP53"}, {"id": "g2", "symbol": "MALAT1"}, {"id": "g3", "symbol": "MALAT1"}, {"id": "g/4", "symbol": null}, {"id": "g:5", "symbol": null}], "gene_r": {"model": [1.0, 1e-05, 0.1234, -0.05, 0.7501], "baseline": [0.33335, 1.0, 1e-05, 0.1234, -0.05]}}

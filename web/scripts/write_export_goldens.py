@@ -3,7 +3,8 @@
     uv run python scripts/write_export_goldens.py
 
 The Python functions are the reference, and the Go tests compare with their bytes. `hot/` has the objects of the hot
-bucket, by key. `expected/` has the answers. tests/test_export_goldens.py fails when this script gives other bytes.
+bucket, by key. `rows.json` has the rows of the database. `expected/` has the answers. tests/test_export_goldens.py
+fails when this script gives other bytes.
 """
 
 from __future__ import annotations
@@ -13,12 +14,16 @@ import json
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import anndata
+import h5py
 import numpy as np
 import pandas as pd
 import scipy.sparse
 
+from singlomers_web.app import _iter_table_csv
+from singlomers_web.batches import download_name
 from singlomers_web.clamps import sample_genes
 from singlomers_web.runs import ARGUMENTS, TASK_ARGUMENTS
 from singlomers_web.samples import format_sample, sample_column, summarize, write_csc
@@ -54,13 +59,33 @@ def odd_sample() -> anndata.AnnData:
             "none": pd.Categorical([np.nan] * 6, categories=["never"]),
             "tumour": [True, False, True, True, False, False],
         },
-        index=[f"cell {i}" for i in range(6)],
+        index=["cell 0", "c,1", 'c"2"', " c3 ", "c\n4", "zelle_ä5"],
     )
     obsm = {
         "X_umap": np.arange(12, dtype=np.float32).reshape(6, 2),
         "spatial": np.linspace(-1, 1, 18).reshape(6, 3),
     }
     return anndata.AnnData(X=scipy.sparse.csr_matrix(x), obs=obs, var=var, obsm=obsm)
+
+
+def cohort_samples() -> dict[str, anndata.AnnData]:
+    """The members of the batches. `two` has other genes, and `three` has no column `type`."""
+    two = anndata.AnnData(
+        X=scipy.sparse.csr_matrix(np.array([[1, 0, 2], [0, 0, 1], [3, 0, 0], [0, 0, 0], [0.5, 0, 4]], np.float32)),
+        obs=pd.DataFrame(
+            {"type": ["B", "T", "T", "B", "NK"], "tumour": [True, True, False, False, True], "section": list("aabbb")},
+            index=[f"b{i}" for i in range(5)],
+        ),
+        var=pd.DataFrame({"symbol": ["TP53", "MALAT1", "SOX2"]}, index=["g1", "g3", "g9"]),
+        obsm={"spatial": np.array([[0, 0], [1.25, 2], [3, 1e5], [-4, 0.00005], [7, 8]], np.float32)},
+    )
+    three = anndata.AnnData(
+        X=scipy.sparse.csr_matrix(np.eye(4, 2, dtype=np.float32)),
+        obs=pd.DataFrame(index=[f"c{i}" for i in range(4)]),
+        var=pd.DataFrame(index=["g2", "g1"]),
+        obsm={"spatial": np.arange(8, dtype=np.float32).reshape(4, 2) / 3},
+    )
+    return {"odd": odd_sample(), "two": two, "three": three}
 
 
 class OneRow:
@@ -107,18 +132,166 @@ def sample_columns(directory: Path) -> dict[str, str]:
     }
 
 
-def sample_goldens(tmp: Path) -> dict[str, bytes]:
-    adata, path = odd_sample(), tmp / "sample.h5ad"
-    adata.write_h5ad(path)
-    adata = anndata.read_h5ad(path)
-    _, objects = build_sample_artifacts(adata, "gen/odd-gen")
-    out = {f"hot/{key}": raw for key, raw in objects.items() if not key.endswith(".h5ad")}
-    out["expected/sample_genes.json"] = dumps(
-        {key: sample_genes(path, key) for key in ("index", "ensembl", "gene_names", "feature_name")}
-    )
-    write_csc(tmp / "columns" / "X.csc", adata.X)
-    out["expected/sample_columns.json"] = dumps(sample_columns(tmp))
-    out["expected/sample_rows.json"] = dumps(sample_rows(path))
+def sample_goldens(directory: Path) -> dict[str, bytes]:
+    path = directory / "sample.h5ad"
+    return {
+        "expected/sample_genes.json": dumps(
+            {key: sample_genes(path, key) for key in ("index", "ensembl", "gene_names", "feature_name")}
+        ),
+        "expected/sample_columns.json": dumps(sample_columns(directory)),
+        "expected/sample_rows.json": dumps(sample_rows(path)),
+    }
+
+
+LABELS = ["B", "T", 'T, "naive"']
+
+
+class World:
+    """1 data directory of the FastAPI application, with the same files as objects of the hot bucket.
+
+    Run r is member (r - 1) % 3 of batch (r + 2) // 3: 1 to 3 embedding, 4 to 6 simulation, 7 to 9 classification. Run
+    10 is a simulation of an older release, with 1 step. The numbers are fixed values, so each computer gives the same.
+    """
+
+    def __init__(self, data_dir: Path):
+        self.settings = SimpleNamespace(data_dir=data_dir)
+        self.objects: dict[str, bytes] = {}
+        self.samples: dict[str, dict] = {}
+        self.runs: dict[int, dict] = {}
+        self.batches: dict[int, dict] = {}
+        for name, adata in cohort_samples().items():
+            self.add_sample(name, adata)
+        for run_id in range(1, 11):
+            task = ("embedding", "simulation", "classification", "simulation")[(run_id - 1) // 3]
+            self.add_run(run_id, task, ("odd", "two", "three")[(run_id - 1) % 3])
+
+    def add_sample(self, name: str, adata: anndata.AnnData) -> None:
+        folder = self.settings.data_dir / "samples" / name
+        folder.mkdir(parents=True)
+        adata.write_h5ad(folder / "sample.h5ad")
+        adata = anndata.read_h5ad(folder / "sample.h5ad")
+        write_csc(folder / "columns" / "X.csc", adata.X)
+        _, objects = build_sample_artifacts(adata, f"gen/{name}-gen")
+        self.objects |= {key: raw for key, raw in objects.items() if not key.endswith(".h5ad")}
+        self.samples[name] = {
+            "id": name,
+            "name": f"{name} sample.h5ad",
+            "source": "h5ad",
+            "bytes": 1000,
+            "cells": adata.n_obs,
+            "genes": adata.n_vars,
+            "summary": json.dumps(summarize(folder / "sample.h5ad")),
+        }
+
+    def put(self, folder: Path, generation: str, files: dict[str, bytes], kind: str) -> None:
+        """The files of a run or a batch, in the folder and as objects with a manifest."""
+        for name, raw in files.items():
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_bytes(raw)
+            self.objects[f"gen/{generation}/{name}"] = raw
+        listed = {name: f"gen/{generation}/{name}" for name in files}
+        self.objects[f"gen/{generation}/manifest.json"] = dumps({"version": 1, "kind": kind, "files": listed})
+
+    def add_run(self, run_id: int, task: str, name: str) -> None:
+        sample = self.samples[name]
+        cells = sample["cells"]
+        with h5py.File(self.settings.data_dir / "samples" / name / "sample.h5ad") as file:
+            var = anndata.io.read_elem(file["var"])
+        symbols = next((var[c].tolist() for c in ("symbol", "gene_names") if c in var), [None] * len(var))
+        genes = [
+            {"id": gene, "symbol": None if pd.isna(symbol) or symbol == "" else symbol}
+            for gene, symbol in zip(var.index, symbols, strict=True)
+        ]
+        view = {"cells": cells, "task": task, "genes": genes}
+        files = {f"columns/{key}.bin": raw for key, raw in getattr(self, task)(run_id, cells, view).items()}
+        files["view.json"] = json.dumps(view).encode()
+        self.put(self.settings.data_dir / "runs" / str(run_id), f"run-{run_id}", files, "run")
+        self.runs[run_id] = {
+            "id": run_id,
+            "sample_id": name,
+            "batch_id": (run_id + 2) // 3 if run_id < 10 else None,
+            "batch_order": (run_id - 1) % 3,
+            "model": "cifm-v1",
+            "task": task,
+            "input": json.dumps({"coordinates_key": "X_umap" if run_id == 1 else "spatial", "gene_key": "index"}),
+            "arguments": json.dumps({"num_steps": "2"} if task == "simulation" and run_id < 10 else {}),
+            "state": "done",
+        }
+
+    def embedding(self, run_id: int, cells: int, view: dict) -> dict[str, bytes]:
+        view["clusters"] = {"count": 3, "resolution": 1.0}
+        values = np.array(FLOATS, dtype="<f4")
+        out = {"cluster": np.resize([0, 2, 1, 0], cells).astype("<u2").tobytes()}
+        for i, name in enumerate(("umap_1", "umap_2", "pca_1", "pca_2")):
+            out[name] = np.roll(values, -(i * 6 + run_id))[:cells].tobytes()
+        return out
+
+    def simulation(self, run_id: int, cells: int, view: dict) -> dict[str, bytes]:
+        def scores(shift: int) -> list[float | None]:
+            values = [0.1234, None, 1.0, -0.05, 0.5, 1e-05, 0.7501, 0.33335]
+            return [values[(i * 3 + shift) % len(values)] for i in range(len(view["genes"]))]
+
+        view["gene_r"] = {"model": scores(run_id), "baseline": scores(run_id + 5)}
+        if run_id < 10:
+            view["num_steps"] = 2
+            view["gene_r"]["mean"] = [round(0.7 * i + run_id / 7, 4) for i in range(len(view["genes"]))]
+            view["steps"] = [{"step": s, "gene_r": {"model": scores(run_id + 4 - 2 * s)}} for s in (1, 2)]
+        return {}
+
+    def classification(self, run_id: int, cells: int, view: dict) -> dict[str, bytes]:
+        view["classification"] = {"labels": LABELS}
+        out = {"pred_class": np.resize([0, 1, 2, 1, 1], cells).astype("<u2").tobytes()}
+        for i, name in enumerate(("confidence", "margin", "prob_0", "prob_1", "prob_2")):
+            out[name] = (np.arange(cells, dtype="<f4") / 7 + i / 3 + run_id / 1e6).astype("<f4").tobytes()
+        return out
+
+    def rows(self) -> dict:
+        """The rows of the database."""
+        return {
+            "samples": list(self.samples.values()),
+            "runs": list(self.runs.values()),
+            "batches": list(self.batches.values()),
+        }
+
+
+def powers() -> list[float]:
+    """Values around the limits where numpy changes the form of a number."""
+    ten = [10.0**e * m for e in range(-38, 38, 3) for m in (1, 1.5, -9.9999)]
+    edge = [
+        1e-4,
+        0.000100000005,
+        9.9999e-5,
+        0.00012345,
+        999999.94,
+        1e6,
+        1e16,
+        9.999999e15,
+        16777216,
+        16777217,
+        123456.789,
+        3.4028235e38,
+        1e-45,
+    ]
+    return ten + edge + [0.0, -0.0, 0.1, 1 / 3, 2 / 3, 100, float("nan"), float("inf"), float("-inf"), 0.00005, 2.5]
+
+
+# The columns of the embedding runs: 30 values with each form of a number.
+FLOATS = [1e-7, 123456.789, -3, 1e-4, 1e16, 0.1, -0.0, float("nan"), float("inf"), 16777216, 3.4e38, 2.5, 1 / 3]
+FLOATS += [i / 7 - 1 for i in range(17)]
+
+
+def run_table_goldens(world: World) -> dict[str, bytes]:
+    def table(run_id: int, step: int | None = None) -> bytes:
+        run = world.runs[run_id]
+        rows = _iter_table_csv(world.settings, run, world.samples[run["sample_id"]], step=step)
+        return "".join(rows).encode()
+
+    out = {f"expected/run_table_{run_id}.csv": table(run_id) for run_id in world.runs}
+    out |= {f"expected/run_table_4_step_{step}.csv": table(4, step) for step in (1, 2)}
+    values = np.array(powers(), dtype=np.float32)
+    out["expected/float32_text.json"] = dumps([[int(v.view("<u4")), str(v), f"{v:.4f}", f"{v:.6f}"] for v in values])
+    names = ["a.h5ad", "a b/c,d.x.h5ad", "Größe (2).tar.gz", ".hidden", "no-suffix", "", "x" * 100 + ".h5ad", "dot."]
+    out["expected/download_names.json"] = dumps({name: download_name(name, "embedding", 7, "csv") for name in names})
     return out
 
 
@@ -135,7 +308,11 @@ def argument_types() -> dict:
 def goldens() -> dict[str, bytes]:
     """Each golden file by its path in testdata."""
     with tempfile.TemporaryDirectory() as tmp:
-        out = sample_goldens(Path(tmp))
+        world = World(Path(tmp))
+        out = sample_goldens(world.settings.data_dir / "samples" / "odd")
+        out |= run_table_goldens(world)
+    out |= {f"hot/{key}": raw for key, raw in world.objects.items()}
+    out["rows.json"] = dumps(world.rows())
     out["expected/argument_types.json"] = dumps(argument_types())
     return out
 

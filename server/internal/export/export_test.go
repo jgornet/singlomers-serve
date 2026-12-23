@@ -44,7 +44,11 @@ func TestT15ExportCSVJSONLAndReport(t *testing.T) {
 
 	cellIDs, _ := json.Marshal([]string{"c1", "c2"})
 	_ = obj.PutBytes(ctx, "singlomers-gke-hot", "gen/s1/cell_ids.json", cellIDs, "application/json")
-	sm, _ := json.Marshal(storage.SampleManifest{Version: 1, Cells: 2, Genes: 1, CellIDKey: "gen/s1/cell_ids.json"})
+	_ = obj.PutBytes(ctx, "singlomers-gke-hot", "gen/s1/x.bin", encodeF32([]float32{1, 2}), "application/octet-stream")
+	sm, _ := json.Marshal(storage.SampleManifest{
+		Version: 1, Cells: 2, Genes: 1, CellIDKey: "gen/s1/cell_ids.json",
+		Obsm: map[string]storage.ObsmMeta{"spatial": {XKey: "gen/s1/x.bin", YKey: "gen/s1/x.bin"}},
+	})
 	_ = obj.PutBytes(ctx, "singlomers-gke-hot", "gen/s1/columns/manifest.json", sm, "application/json")
 
 	_ = obj.PutBytes(ctx, "singlomers-gke-hot", "gen/r1/umap_1.bin", encodeF32([]float32{1.25, -0.5}), "application/octet-stream")
@@ -56,6 +60,8 @@ func TestT15ExportCSVJSONLAndReport(t *testing.T) {
 		Files: map[string]string{
 			"umap_1.bin":  "gen/r1/umap_1.bin", // inherited from prior generation
 			"umap_2.bin":  "gen/r1/umap_2.bin",
+			"pca_1.bin":   "gen/r1/umap_1.bin",
+			"pca_2.bin":   "gen/r1/umap_2.bin",
 			"cluster.bin": "gen/r2/cluster.bin",
 			"view.json":   "gen/r2/view.json",
 		},
@@ -65,10 +71,12 @@ func TestT15ExportCSVJSONLAndReport(t *testing.T) {
 	in := export.RunExportInput{RunID: 42, Model: "cifm", Task: "embedding", ArtifactGeneration: "r2", SampleArtifactGeneration: "s1"}
 
 	var csvBuf bytes.Buffer
-	if err := export.StreamRunTableCSV(ctx, &csvBuf, nil, obj, in); err != nil {
+	if err := export.StreamRunTableCSV(ctx, &csvBuf, nil, obj, in, 0); err != nil {
 		t.Fatal(err)
 	}
-	wantCSV := "cell_id,umap_1,umap_2,cluster\nc1,1.250000,0.500000,0\nc2,-0.500000,2.000000,1\n"
+	// The codes of an older release have 4 bytes.
+	wantCSV := "cell_id,x,y,cluster,umap_1,umap_2,pca_1,pca_2\r\n" +
+		"c1,1.0000,1.0000,0,1.25,0.5,1.25,0.5\r\nc2,2.0000,2.0000,1,-0.5,2.0,-0.5,2.0\r\n"
 	if csvBuf.String() != wantCSV {
 		t.Fatalf("CSV mismatch:\ngot:\n%s\nwant:\n%s", csvBuf.String(), wantCSV)
 	}

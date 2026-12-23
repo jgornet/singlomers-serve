@@ -1,0 +1,1 @@
+{"cells": 4, "task": "classification", "genes": [{"id": "g2", "symbol": null}, {"id": "g1", "symbol": null}], "classification": {"labels": ["B", "T", "T, \"naive\""]}}

@@ -1,0 +1,6 @@
+gene_id,symbol,r_model,r_baseline,mean
+g1,TP53,1.0,0.33335,
+g2,MALAT1,1e-05,1.0,
+g3,MALAT1,0.1234,1e-05,
+g/4,,-0.05,0.1234,
+g:5,,0.7501,-0.05,

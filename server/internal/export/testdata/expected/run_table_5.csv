@@ -1,0 +1,4 @@
+gene_id,symbol,r_model,r_baseline,mean
+g1,TP53,1e-05,1.0,0.7143
+g3,MALAT1,0.1234,1e-05,1.4143
+g9,SOX2,-0.05,0.1234,2.1143

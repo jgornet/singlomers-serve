@@ -37,9 +37,15 @@ func (s *Store) AcquireReaderLease(ctx context.Context, refType, refID, artifact
 	return lease, err
 }
 
+// ErrLeaseLost is the error of a renewal that finds no lease: a sweep removed it, so the generation can go also.
+var ErrLeaseLost = errors.New("the reader lease is gone")
+
 func (s *Store) RenewReaderLease(ctx context.Context, leaseID uuid.UUID, ttl time.Duration) error {
-	_, err := s.pool.Exec(ctx, `UPDATE artifact_readers SET expires_at = $1 WHERE id = $2`,
+	tag, err := s.pool.Exec(ctx, `UPDATE artifact_readers SET expires_at = $1 WHERE id = $2`,
 		time.Now().UTC().Add(ttl), leaseID)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrLeaseLost
+	}
 	return err
 }
 

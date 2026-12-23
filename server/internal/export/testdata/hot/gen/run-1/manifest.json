@@ -1,0 +1,12 @@
+{
+ "files": {
+  "columns/cluster.bin": "gen/run-1/columns/cluster.bin",
+  "columns/pca_1.bin": "gen/run-1/columns/pca_1.bin",
+  "columns/pca_2.bin": "gen/run-1/columns/pca_2.bin",
+  "columns/umap_1.bin": "gen/run-1/columns/umap_1.bin",
+  "columns/umap_2.bin": "gen/run-1/columns/umap_2.bin",
+  "view.json": "gen/run-1/view.json"
+ },
+ "kind": "run",
+ "version": 1
+}

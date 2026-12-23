@@ -13,8 +13,8 @@ As of 2026-12-23. Step numbers are those of the Work plan. The branch is =feat/w
 | 1    | Genes                                  | Done, =7d7371a= |
 | 2    | Sample object and columns              | Done, =7d996b5= |
 | 3    | Batch defaults, limits and =/api/config= | Done, =5c91ce0= |
-| 4    | Revocation header                      | Done          |
-| 5    | Run table                              | Not started   |
+| 4    | Revocation header                      | Done, =c9ddca5= |
+| 5    | Run table                              | Done          |
 | 6    | Batch summary and table                | Not started   |
 | 7    | Raw archive                            | Not started   |
 | 8    | Comparison                             | Not started   |
@@ -38,6 +38,9 @@ Not verified:
 - Step 1: the list of matching genes is the new component =web/ui/src/views/GeneMatches.svelte=, so that a test can mount it. The test needs a DOM, so =happy-dom= is a new development dependency.
 - Step 2: a new fault came up. =build_sample_artifacts()= failed for each upload that has a category column with a missing value, because =astype(str)= of pandas 3 keeps the value as a number. The function now uses =str()= for each value, and =test_t2_labels_with_a_missing_value= covers it.
 - Step 2: the =Sample= object also has =storage_bytes= and =artifact_generation= in the list. The golden sample has no slash in the name of an =obs= column, because =anndata= does not write one.
+- Step 5: =encoding/csv= is not in use. It quotes a field with a space at its start and changes a line feed inside a field, and =csv.writer= does not. A small writer gives the bytes of Python, with =CRLF= at the end of a row.
+- Step 5: numpy 2.5 writes a =float32= from =1e6= with an exponent, for example =1e+06=. The Go text follows it, so a value of a coordinate table can have an exponent only in the columns with the shortest text.
+- Step 5: the helpers of a download are in the new file =server/internal/httpapi/stream.go=. A table smaller than 64 KiB is complete before its first byte, so a fault in it gives a JSON error.
 
 * Summary
 

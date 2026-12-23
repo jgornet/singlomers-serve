@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"time"
@@ -331,9 +332,11 @@ func (s *HTTPServer) loadRunExportInput(r *http.Request) (export.RunExportInput,
 	var in export.RunExportInput
 	in.RunID = id
 	err = s.store.Pool().QueryRow(r.Context(), `
-		SELECT r.model, r.task, r.artifact_generation, s.artifact_generation, COALESCE(r.input->>'coordinates_key', '')
+		SELECT r.state, r.model, r.task, r.artifact_generation, s.name, s.artifact_generation,
+		       COALESCE(r.input->>'coordinates_key', '')
 		FROM runs r JOIN samples s ON s.id = r.sample_id WHERE r.id = $1`, id).Scan(
-		&in.Model, &in.Task, &in.ArtifactGeneration, &in.SampleArtifactGeneration, &in.CoordinatesKey)
+		&in.State, &in.Model, &in.Task, &in.ArtifactGeneration, &in.SampleName, &in.SampleArtifactGeneration,
+		&in.CoordinatesKey)
 	return in, err
 }
 
@@ -343,8 +346,17 @@ func (s *HTTPServer) handleRunTableCSV(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "unknown run")
 		return
 	}
-	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-	_ = export.StreamRunTableCSV(r.Context(), w, s.store, s.obj, in)
+	if in.State != "done" {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("no run %d in the state done", in.RunID))
+		return
+	}
+	step, ok := readStep(w, r)
+	if !ok {
+		return
+	}
+	streamExport(w, "text/csv; charset=utf-8", downloadName(in.SampleName, in.Task, in.RunID, "csv"), func(out io.Writer) error {
+		return export.StreamRunTableCSV(r.Context(), out, s.store, s.obj, in, step)
+	})
 }
 
 func (s *HTTPServer) handleRunRecordsJSONL(w http.ResponseWriter, r *http.Request) {

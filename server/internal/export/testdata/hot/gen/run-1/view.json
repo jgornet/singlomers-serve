@@ -1,0 +1,1 @@
+{"cells": 6, "task": "embedding", "genes": [{"id": "g1", "symbol": "TP53"}, {"id": "g2", "symbol": "MALAT1"}, {"id": "g3", "symbol": "MALAT1"}, {"id": "g/4", "symbol": null}, {"id": "g:5", "symbol": null}], "clusters": {"count": 3, "resolution": 1.0}}

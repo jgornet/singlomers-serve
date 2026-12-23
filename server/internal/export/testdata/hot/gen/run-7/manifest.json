@@ -1,0 +1,13 @@
+{
+ "files": {
+  "columns/confidence.bin": "gen/run-7/columns/confidence.bin",
+  "columns/margin.bin": "gen/run-7/columns/margin.bin",
+  "columns/pred_class.bin": "gen/run-7/columns/pred_class.bin",
+  "columns/prob_0.bin": "gen/run-7/columns/prob_0.bin",
+  "columns/prob_1.bin": "gen/run-7/columns/prob_1.bin",
+  "columns/prob_2.bin": "gen/run-7/columns/prob_2.bin",
+  "view.json": "gen/run-7/view.json"
+ },
+ "kind": "run",
+ "version": 1
+}

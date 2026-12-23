@@ -1,0 +1,10 @@
+{
+ "": "sample-embedding-7.csv",
+ ".hidden": ".hidden-embedding-7.csv",
+ "Größe (2).tar.gz": "Gr__e__2_.tar-embedding-7.csv",
+ "a b/c,d.x.h5ad": "c_d.x-embedding-7.csv",
+ "a.h5ad": "a-embedding-7.csv",
+ "dot.": "dot.-embedding-7.csv",
+ "no-suffix": "no-suffix-embedding-7.csv",
+ "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.h5ad": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-embedding-7.csv"
+}

@@ -6,9 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -115,24 +115,30 @@ func RunColumn(ctx context.Context, obj *storage.ObjectStore, run RunExportInput
 	return obj.GetBytes(ctx, obj.GCSBucket(), key)
 }
 
+// coordinatePair finds the obsm entry of a key. With no key it is "spatial", else the first one, as in the run form.
+func coordinatePair(man storage.SampleManifest, key string) (storage.ObsmMeta, error) {
+	if key == "" {
+		if _, ok := man.Obsm["spatial"]; ok {
+			key = "spatial"
+		} else if len(man.Obsm) > 0 {
+			key = slices.Min(slices.Collect(maps.Keys(man.Obsm)))
+		}
+	}
+	pair, ok := man.Obsm[key]
+	if !ok {
+		return pair, ErrNoColumn
+	}
+	return pair, nil
+}
+
 func coordinate(ctx context.Context, obj *storage.ObjectStore, run RunExportInput, name string) ([]byte, error) {
 	man, err := obj.ReadSampleManifest(ctx, run.SampleArtifactGeneration)
 	if err != nil {
 		return nil, err
 	}
-	pair, ok := man.Obsm[run.CoordinatesKey]
-	if !ok {
-		if run.CoordinatesKey != "" || len(man.Obsm) == 0 {
-			return nil, ErrNoColumn
-		}
-		if pair, ok = man.Obsm["spatial"]; !ok { // the default of the run form: "spatial", else the first key
-			keys := make([]string, 0, len(man.Obsm))
-			for key := range man.Obsm {
-				keys = append(keys, key)
-			}
-			sort.Strings(keys)
-			pair = man.Obsm[keys[0]]
-		}
+	pair, err := coordinatePair(man, run.CoordinatesKey)
+	if err != nil {
+		return nil, err
 	}
 	if name == "y" {
 		return obj.GetBytes(ctx, obj.GCSBucket(), pair.YKey)

@@ -1,0 +1,1 @@
+{"cells": 4, "task": "simulation", "genes": [{"id": "g2", "symbol": null}, {"id": "g1", "symbol": null}], "gene_r": {"model": [0.7501, null], "baseline": [-0.05, 0.7501], "mean": [0.8571, 1.5571]}, "num_steps": 2, "steps": [{"step": 1, "gene_r": {"model": [0.1234, -0.05]}}, {"step": 2, "gene_r": {"model": [0.7501, null]}}]}
