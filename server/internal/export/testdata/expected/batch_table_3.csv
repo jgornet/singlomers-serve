@@ -1,0 +1,17 @@
+run_id,sample_id,sample_name,cell_id,x,y,pred_class,confidence,margin
+7,odd,odd sample.h5ad,cell 0,0.0000,0.0000,"T, ""naive""",1e-07,3.4e+38
+7,odd,odd sample.h5ad,"c,1",123456.7891,123456.7891,B,123456.79,2.5
+7,odd,odd sample.h5ad,"c""2""",-3.0000,-3.0000,T,-3.0,0.33333334
+7,odd,odd sample.h5ad, c3 ,0.0001,0.0001,"T, ""naive""",1e-04,-1.0
+7,odd,odd sample.h5ad,"c
+4",10000000272564224.0000,10000000272564224.0000,B,1e+16,-0.85714287
+7,odd,odd sample.h5ad,zelle_ä5,0.1000,0.1000,T,0.1,1e-07
+8,two,two sample.h5ad,b0,-0.0000,-0.0000,"T, ""naive""",-0.0,123456.79
+8,two,two sample.h5ad,b1,nan,nan,B,nan,-3.0
+8,two,two sample.h5ad,b2,inf,inf,T,inf,1e-04
+8,two,two sample.h5ad,b3,16777216.0000,16777216.0000,"T, ""naive""",1.6777216e+07,1e+16
+8,two,two sample.h5ad,b4,339999995214436424907732413799364296704.0000,339999995214436424907732413799364296704.0000,B,3.4e+38,0.1
+9,three,three sample.h5ad,c0,2.5000,2.5000,T,2.5,-0.0
+9,three,three sample.h5ad,c1,0.3333,0.3333,"T, ""naive""",0.33333334,nan
+9,three,three sample.h5ad,c2,-1.0000,-1.0000,B,-1.0,inf
+9,three,three sample.h5ad,c3,-0.8571,-0.8571,T,-0.85714287,1.6777216e+07

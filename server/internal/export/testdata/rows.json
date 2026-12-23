@@ -1,5 +1,30 @@
 {
- "batches": [],
+ "batches": [
+  {
+   "arguments": "{}",
+   "id": 1,
+   "model": "cifm-v1",
+   "name": "Cohort 1, all",
+   "state": "done",
+   "task": "embedding"
+  },
+  {
+   "arguments": "{}",
+   "id": 2,
+   "model": "cifm-v1",
+   "name": "Cohort 2, all",
+   "state": "done",
+   "task": "simulation"
+  },
+  {
+   "arguments": "{}",
+   "id": 3,
+   "model": "cifm-v1",
+   "name": "Cohort 3, all",
+   "state": "done",
+   "task": "classification"
+  }
+ ],
  "runs": [
   {
    "arguments": "{}",

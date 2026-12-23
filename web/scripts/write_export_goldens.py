@@ -23,7 +23,8 @@ import pandas as pd
 import scipy.sparse
 
 from singlomers_web.app import _iter_table_csv
-from singlomers_web.batches import download_name
+from singlomers_web.batch_derive import gene_leaderboard
+from singlomers_web.batches import download_name, iter_batch_summary_csv, iter_batch_table_csv
 from singlomers_web.clamps import sample_genes
 from singlomers_web.runs import ARGUMENTS, TASK_ARGUMENTS
 from singlomers_web.samples import format_sample, sample_column, summarize, write_csc
@@ -164,6 +165,8 @@ class World:
         for run_id in range(1, 11):
             task = ("embedding", "simulation", "classification", "simulation")[(run_id - 1) // 3]
             self.add_run(run_id, task, ("odd", "two", "three")[(run_id - 1) % 3])
+        for batch_id, task in enumerate(("embedding", "simulation", "classification"), start=1):
+            self.add_batch(batch_id, task)
 
     def add_sample(self, name: str, adata: anndata.AnnData) -> None:
         folder = self.settings.data_dir / "samples" / name
@@ -245,6 +248,67 @@ class World:
             out[name] = (np.arange(cells, dtype="<f4") / 7 + i / 3 + run_id / 1e6).astype("<f4").tobytes()
         return out
 
+    def members(self, batch_id: int) -> list[dict]:
+        """batch_members() of batch_derive.py."""
+        runs = [run for run in self.runs.values() if run["batch_id"] == batch_id]
+        return [
+            run | {f"sample_{key}": self.samples[run["sample_id"]][key] for key in ("name", "cells", "summary")}
+            for run in runs
+        ]
+
+    def add_batch(self, batch_id: int, task: str) -> None:
+        members, offset, samples = self.members(batch_id), 0, []
+        for member in members:
+            names = {"run_id": member["id"], "sample_id": member["sample_id"], "sample_name": member["sample_name"]}
+            samples.append(names | {"cells": member["sample_cells"], "offset": offset})
+            offset += member["sample_cells"]
+        view = {"task": task, "cells": offset, "num_samples": len(members), "samples": samples}
+        values = np.array(FLOATS, dtype="<f4")
+        files = {name: np.resize(values, offset).tobytes() for name in ("x", "y")}
+        files["sample"] = np.repeat(np.arange(3), [s["cells"] for s in samples]).astype("<u2").tobytes()
+        if task == "embedding":
+            view["cluster_by_sample"], view["mixing_entropy"] = [[4, 2, 0], [2, 3, 4]], [0.5794, None]
+            files["cluster"] = np.resize([1, 0], offset).astype("<u2").tobytes()
+            for i, name in enumerate(("umap_1", "umap_2", "pca_1", "pca_2")):
+                files[name] = np.roll(np.resize(values, offset), i + 1).tobytes()
+        elif task == "simulation":
+            keys = ("scored_cells", "model_gene_r", "baseline_gene_r", "gain_gene_r", "model_cell_r", "baseline_cell_r")
+            scores = [
+                [6, 0.8954594545383491, -0.25, 1.1454594545383491, 0.5, None],
+                [5, *[None] * 5],
+                [0, 1.0, *[0.0] * 4],
+            ]
+            clamps = [[{"id": "g1", "token": "NKD"}, {"id": "g/4", "token": "1e4"}], [], []]
+            view["num_steps"] = 2
+            view["per_sample"] = [
+                sample | dict(zip(keys, row, strict=True)) | {"clamps": clamp}
+                for sample, row, clamp in zip(samples, scores, clamps, strict=True)
+            ]
+        else:
+            view["classification"] = {
+                "labels": LABELS,
+                "per_sample": [
+                    sample
+                    | {"counts": [i, 2, 0], "shares": [0.3333, 1.0, 0.0], "low_margin_cells": i}
+                    | {"mean_confidence": 1.1002378463745117 if i else None}
+                    for i, sample in enumerate(samples)
+                ],
+            }
+            files["pred_class"] = np.resize([2, 0, 1], offset).astype("<u2").tobytes()
+            files["confidence"] = np.resize(values, offset).tobytes()
+            files["margin"] = np.roll(np.resize(values, offset), 5).tobytes()
+        files = {f"columns/{name}.bin": raw for name, raw in files.items()}
+        files["view.json"] = json.dumps(view).encode()
+        self.put(self.settings.data_dir / "batches" / str(batch_id), f"batch-{batch_id}", files, "batch")
+        self.batches[batch_id] = {
+            "id": batch_id,
+            "name": f"Cohort {batch_id}, all",
+            "model": "cifm-v1",
+            "task": task,
+            "arguments": "{}",
+            "state": "done",
+        }
+
     def rows(self) -> dict:
         """The rows of the database."""
         return {
@@ -295,6 +359,28 @@ def run_table_goldens(world: World) -> dict[str, bytes]:
     return out
 
 
+def batch_table_goldens(world: World) -> dict[str, bytes]:
+    out = {}
+    for batch_id, batch in world.batches.items():
+        view = json.loads((world.settings.data_dir / "batches" / str(batch_id) / "view.json").read_text())
+        out[f"expected/batch_summary_{batch_id}.csv"] = "".join(iter_batch_summary_csv(view)).encode()
+        for step in (None, 1, 2) if batch["task"] == "simulation" else (None,):
+            rows = iter_batch_table_csv(world.settings, batch, world.members(batch_id), view, step=step)
+            name = f"batch_table_{batch_id}" + (f"_step_{step}" if step else "")
+            out[f"expected/{name}.csv"] = "".join(rows).encode()
+    # The statistics of a gene over 1 to 9 members, with the rounding of Python.
+    rng, cases = np.random.default_rng(3), []
+    for n in range(1, 10):
+        for _ in range(6):
+            scores = [None if v < -0.8 else round(float(v), 4) for v in rng.uniform(-1, 1, n)]
+            views = [{"genes": [{"id": "g"}], "gene_r": {"model": [v], "baseline": [0.12345]}} for v in scores]
+            row = gene_leaderboard(views, list(range(n)))[0]
+            keys = ("median_model_r", "iqr_model_r", "median_baseline_r", "median_gain")
+            cases.append([scores, ["" if row[key] is None else str(row[key]) for key in keys]])
+    out["expected/leaderboard_stats.json"] = dumps(cases)
+    return out
+
+
 def argument_types() -> dict:
     """The answer of /api/config for the arguments of a run."""
     return {
@@ -311,6 +397,7 @@ def goldens() -> dict[str, bytes]:
         world = World(Path(tmp))
         out = sample_goldens(world.settings.data_dir / "samples" / "odd")
         out |= run_table_goldens(world)
+        out |= batch_table_goldens(world)
     out |= {f"hot/{key}": raw for key, raw in world.objects.items()}
     out["rows.json"] = dumps(world.rows())
     out["expected/argument_types.json"] = dumps(argument_types())

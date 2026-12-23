@@ -1,0 +1,15 @@
+{
+ "files": {
+  "columns/cluster.bin": "gen/batch-1/columns/cluster.bin",
+  "columns/pca_1.bin": "gen/batch-1/columns/pca_1.bin",
+  "columns/pca_2.bin": "gen/batch-1/columns/pca_2.bin",
+  "columns/sample.bin": "gen/batch-1/columns/sample.bin",
+  "columns/umap_1.bin": "gen/batch-1/columns/umap_1.bin",
+  "columns/umap_2.bin": "gen/batch-1/columns/umap_2.bin",
+  "columns/x.bin": "gen/batch-1/columns/x.bin",
+  "columns/y.bin": "gen/batch-1/columns/y.bin",
+  "view.json": "gen/batch-1/view.json"
+ },
+ "kind": "batch",
+ "version": 1
+}

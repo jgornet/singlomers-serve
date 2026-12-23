@@ -1,0 +1,4 @@
+run_id,sample_id,sample_name,cells,scored_cells,model_gene_r,baseline_gene_r,gain_gene_r,model_cell_r,baseline_cell_r,clamps
+4,odd,odd sample.h5ad,6,6,0.8954594545383491,-0.25,1.1454594545383492,0.5,,g1:NKD+g/4:1e4
+5,two,two sample.h5ad,5,5,,,,,,
+6,three,three sample.h5ad,4,0,1.0,0.0,0.0,0.0,0.0,

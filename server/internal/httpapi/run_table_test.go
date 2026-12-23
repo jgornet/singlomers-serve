@@ -29,10 +29,10 @@ func putWorld(t *testing.T, st *store.Store, fake *storage.FakeS3) {
 		 SELECT r->>'id', r->>'name', r->>'source', (r->>'bytes')::int, (r->>'cells')::int, (r->>'genes')::int,
 		        (r->>'summary')::jsonb - 'preview', (r->>'summary')::jsonb->'preview', (r->>'id') || '-gen'
 		 FROM jsonb_array_elements($1::jsonb->'samples') r`,
-		`INSERT INTO batches (id, name, model, task, arguments, input_policy, state, total_runs, artifact_generation, created_at)
+		`INSERT INTO batches (id, name, model, task, arguments, input_policy, state, total_runs, turn, artifact_generation)
 		 OVERRIDING SYSTEM VALUE
-		 SELECT (r->>'id')::int, r->>'name', r->>'model', r->>'task', (r->>'arguments')::jsonb, '{}', r->>'state', 3,
-		        'batch-' || (r->>'id'), now()
+		 SELECT (r->>'id')::int, r->>'name', r->>'model', r->>'task', (r->>'arguments')::jsonb, '{}', r->>'state', 3, 0,
+		        'batch-' || (r->>'id')
 		 FROM jsonb_array_elements($1::jsonb->'batches') r`,
 		`INSERT INTO runs (id, sample_id, batch_id, batch_order, model, task, arguments, input, state, artifact_generation)
 		 OVERRIDING SYSTEM VALUE

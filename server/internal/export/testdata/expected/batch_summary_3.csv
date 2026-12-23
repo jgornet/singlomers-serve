@@ -1,0 +1,4 @@
+run_id,sample_id,sample_name,cells,mean_confidence,low_margin_cells,count:B,count:T,"count:T, ""naive""",share:B,share:T,"share:T, ""naive"""
+7,odd,odd sample.h5ad,6,,0,0,2,0,0.3333,1.0,0.0
+8,two,two sample.h5ad,5,1.1002378463745117,1,1,2,0,0.3333,1.0,0.0
+9,three,three sample.h5ad,4,1.1002378463745117,2,2,2,0,0.3333,1.0,0.0

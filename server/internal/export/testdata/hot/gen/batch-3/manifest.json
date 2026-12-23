@@ -1,0 +1,13 @@
+{
+ "files": {
+  "columns/confidence.bin": "gen/batch-3/columns/confidence.bin",
+  "columns/margin.bin": "gen/batch-3/columns/margin.bin",
+  "columns/pred_class.bin": "gen/batch-3/columns/pred_class.bin",
+  "columns/sample.bin": "gen/batch-3/columns/sample.bin",
+  "columns/x.bin": "gen/batch-3/columns/x.bin",
+  "columns/y.bin": "gen/batch-3/columns/y.bin",
+  "view.json": "gen/batch-3/view.json"
+ },
+ "kind": "batch",
+ "version": 1
+}
