@@ -1,6 +1,6 @@
 #+TITLE: singlomers-web fixes production run routing, Spot wake waits, real worker derivation, and list contracts
 #+DATE: 2026-12-23
-#+STATUS: Implementing, 2026-12-23: steps 1-14 are done on =fix/web-runtime-runs=. Step 15 (release) waits for approval.
+#+STATUS: Implementing, 2026-12-23: steps 1-14 are done on =fix/web-runtime-runs=. Step 15: staging T25 ran, 1 fault is open, and production waits for approval.
 #+OPTIONS: toc:2 num:nil ^:nil
 #+HTML_HEAD: <link rel="stylesheet" href="file:///Users/jamesgornet/Dropbox/GitHub/orgcss/build/org.css"/>
 
@@ -8,23 +8,23 @@
 
 As of 2026-12-23. Step numbers are those of the Work plan. The branch is =fix/web-runtime-runs= of =singlomers-serve=, from =c28ec42=. There is no pull request. Commit =b28c38c= is not in the work plan: it makes the Go exports read the columns that the worker writes.
 
-| Step | What                                                     | State                     |
-|------+----------------------------------------------------------+---------------------------|
-| 1    | Upstream path, streamed bodies, typed errors             | Done, =75c7bac=             |
-| 2    | Shared admission of runs and batches                     | Done, =dcffc97=             |
-| 3    | State =waiting= under lease and epoch                      | Done, =25d4e5c=             |
-| 4    | Wake waits inside =--gpu-wake-budget=                      | Done, =6b1f605=             |
-| 5    | Dispatch plan, streamed storage, URI form                | Done, =557c144=             |
-| 6    | Job specs from trusted rows, exact reads                 | Done, =353886c=             |
-| 7    | Batch completion in 1 transaction, and the sweep         | Done, =87a773e=             |
-| 8    | Store-free scientific functions                          | Done, =b098c4c=             |
-| 9    | Worker: =derive_run=, =recluster=, =annotated=                 | Done, =93eaf03=             |
-| 10   | Worker: batches, =cpu_fit=, =validate_skops=                 | Done, =e1352cf=             |
-| 11   | Classifier registration, CPU fit checks, training digest | Done, =f4e7598=             |
-| 12   | List envelopes, strict decoders, run retry               | Done, =e58cc8a=             |
-| 13   | End-to-end test on the Go server                         | Done, =e216a57=             |
-| 14   | Staging, rollback and recovery steps, full checks        | Done, =6c4cd87=             |
-| 15   | Images, staging T25, production, M1-M10, recovery        | To do: waits for approval |
+| Step | What                                                     | State                                                                     |
+|------+----------------------------------------------------------+---------------------------------------------------------------------------|
+| 1    | Upstream path, streamed bodies, typed errors             | Done, =75c7bac=                                                             |
+| 2    | Shared admission of runs and batches                     | Done, =dcffc97=                                                             |
+| 3    | State =waiting= under lease and epoch                      | Done, =25d4e5c=                                                             |
+| 4    | Wake waits inside =--gpu-wake-budget=                      | Done, =6b1f605=                                                             |
+| 5    | Dispatch plan, streamed storage, URI form                | Done, =557c144=                                                             |
+| 6    | Job specs from trusted rows, exact reads                 | Done, =353886c=                                                             |
+| 7    | Batch completion in 1 transaction, and the sweep         | Done, =87a773e=                                                             |
+| 8    | Store-free scientific functions                          | Done, =b098c4c=                                                             |
+| 9    | Worker: =derive_run=, =recluster=, =annotated=                 | Done, =93eaf03=                                                             |
+| 10   | Worker: batches, =cpu_fit=, =validate_skops=                 | Done, =e1352cf=                                                             |
+| 11   | Classifier registration, CPU fit checks, training digest | Done, =f4e7598=                                                             |
+| 12   | List envelopes, strict decoders, run retry               | Done, =e58cc8a=                                                             |
+| 13   | End-to-end test on the Go server                         | Done, =e216a57=                                                             |
+| 14   | Staging, rollback and recovery steps, full checks        | Done, =6c4cd87=                                                             |
+| 15   | Images, staging T25, production, M1-M10, recovery        | Staging done with 1 open fault. Production and recovery wait for approval |
 
 ** What has been verified
 
@@ -43,7 +43,8 @@ All checks ran on 2026-12-23 on the local Linux workstation. The full checks ran
 
 Not verified:
 
-- T25, M1-M10 and the recovery of runs #160-#241. No image is built, and nothing is deployed. All results above use a fake Switchyard and a fake S3, with samples of 48 cells.
+- Production: the deploy, M1-M10 on production, and the recovery of runs #160-#241. Production still runs =681e9cd8=.
+- M4 on staging, and M10 during a large body run. The local results above use a fake Switchyard and a fake S3, with samples of 48 cells. The staging results are in Measurement.
 - T1, T4, T5, T7 and T13 do not fail on =c28ec42= with an assertion. The test files do not compile there, because the signatures and the test helpers are new. The regression requirement holds for T17 only.
 - The GitHub workflow =web=. The branch has no run of it.
 - =web/e2e/app.spec.ts=, which the workflow does not start. It fails on the Go server for causes that this design does not include. Refer to the findings below.
@@ -99,6 +100,11 @@ These faults are in the code of =c28ec42= and stay open. The first 3 break funct
 5. The batch create has no default of 100 for =min_cells_per_sample=.
 6. The sample column route gives only the raw =obs= names and the gene indices.
 7. The MCP client reads the header =X-Singlomers-User: revoked=, and =httpapi= sends =X-Singlomers-Revoked: 1=. This is from the code only, with no test.
+
+8. A Xenium archive cannot be ingested. The =ingest= handler reads each upload as =.h5ad=, and it ignores =content_type= and =min_counts=. The FastAPI application calls =add_xenium=. This is from the code only, with no test.
+9. The first URI runs after the first Spot wake on staging failed. Refer to Measurement, Staging results. A =5xx= from the model is retried with no delay, so a short fault uses all the attempts of a run.
+
+The staging trial of 2026-12-23 showed faults 1 to 4 on real data. =designs/web-runtime-parity.org= has the design for faults 1 to 8.
 
 * Summary
 
@@ -846,6 +852,36 @@ Measured on staging and production after rollout using SQL queries on CloudNativ
 | M8  | 0 batches stay in =running= with 0 active members for more than =60 s=                                                                                                        | SQL on =batches= and =runs=                    |
 | M9  | =singlomers_status=, =singlomers_get_training=, and =singlomers_list_training_resources= return 0 errors                                                                        | MCP calls + =singlomers-web= logs            |
 | M10 | Leader pod RSS during body-form run of largest staging sample stays below pod memory limit                                                                                | =kubectl top pod= before and after streaming |
+
+** Staging results
+
+Measured on 2026-12-23 in =singlomers-web-staging= on the GKE cluster =singlomers-tf=, with the images of =e0d9f9a=, model =cifm-v1-100m-data-v1-23m=. The sample =golden= has 1,000 cells and 2,000 genes. =golden-uri= is the same sample with 290 MiB of padding, so its runs use the URI form. The checks ran through a port-forward, because =staging.singlomers.com= has no DNS record.
+
+| Check of T25                         | Result                                                                                                         |
+|--------------------------------------+----------------------------------------------------------------------------------------------------------------|
+| Cold wake of a Spot node, body form  | Pass. Run 1 is =done= with 1 attempt and =request_seconds= 560.5. =wait_seconds= is 0                                |
+| URI form directly after that wake    | *Fail*. Runs 3 and 4 ended with status 500 at 20:10:14 UTC, 2 attempts each                                    |
+| URI form later                       | Pass. Run 5 is a new run, and run 4 passed after =POST /api/runs/4/retry=                                        |
+| Second wake, URI form, node still up | Pass. Run 11 is =done= with =request_seconds= 27.6, which includes the wake                                        |
+| Body against URI, =embedding=          | Pass. =max abs diff= 5.48e-06, limit 3.55e-05                                                                    |
+| Body against URI, =simulation=         | Pass. =max abs diff= 3.8e-06, limit 9.2e-05                                                                      |
+| =classification= with a CPU fit        | Pass. The fit took 28 s and gave accuracy 0.845. The request took 5.9 s. The 6 MB sample has the URI form      |
+| Batch of 2, recluster, annotated tar | Pass. The batch took 124 s                                                                                     |
+| Recluster and annotated download     | Pass. The =.h5ad= opens and has the labels, the clusters and the 4 =obsm= entries                                  |
+| Handover of the leader               | Pass. A rollout during run 6 did not stop the run                                                              |
+| Worker interruption                  | Pass. The derive pod of run 10 was deleted, and attempt 2 completed the job                                    |
+| MCP tools                            | Pass. 19 tools are listed, and 7 calls with =singlomers_status=, lists and =singlomers_get_training= gave no error |
+| M5: embedding of 2 cells             | Pass. The create gives 400                                                                                     |
+
+Resource use of the worker jobs: 10 =derive_run= jobs took at most 66 s with a peak RSS of 668 MB. =derive_batch= used 646 MB, and =ingest= of the 310 MB file used 1,115 MB. The limit is 8 GiB.
+
+What the results say:
+
+- The run path, the derived views and the batch path work with the real model and real storage.
+- Runs 3 and 4 failed with =cannot read the S3 credentials file /var/run/s3/credentials: [Errno 2] No such file or directory=. The file was in the pod before and after the fault. The cause is not known. It did not occur on the second wake, when the node was up and Cedana restored the pod. A second cold wake of a node with a URI run is not done.
+- A user who starts a URI run directly after a cold wake can see this fault. =POST /api/runs/{id}/retry= then completes the run.
+- M3 expects =wait_seconds > 0=. Switchyard held the =POST= until the model was ready and sent no =503=, so the waiting state did not occur on staging. T24 is the only test of the waiting state.
+- The MCP tools gave 421 until =ingress.host= was set for staging. Production sets the host through =gateway.host=.
 
 * Plan
 
