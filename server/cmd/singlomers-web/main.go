@@ -80,6 +80,8 @@ func runServe(args []string, getenv func(string) string, stderr io.Writer) error
 	workerImage := fs.String("worker-image", getenv("WORKER_IMAGE"), "worker container image for kubernetes mode")
 	jobNamespace := fs.String("job-namespace", envDefault(getenv, "POD_NAMESPACE", "singlomers-web"), "Kubernetes namespace for Jobs")
 	signBaseURL := fs.String("sign-base-url", envDefault(getenv, "SIGN_BASE_URL", "http://127.0.0.1:8081"), "internal signer base URL")
+	maxGPUAttempts := fs.Int("max-gpu-attempts", 2, "the most GPU calls of a run that fails with a 5xx answer or a transport fault")
+	gpuWakeBudget := fs.Duration("gpu-wake-budget", 30*time.Minute, "the most time that a run waits for GPU capacity")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -244,7 +246,9 @@ func runServe(args []string, getenv func(string) string, stderr io.Writer) error
 		now := time.Now().UTC()
 		smokeCutoff = &now
 	}
-	runQueue := queue.New(queue.Config{SmokeCutoff: smokeCutoff}, st, obj, up)
+	runQueue := queue.New(queue.Config{
+		MaxGPUAttempts: *maxGPUAttempts, GPUWakeBudget: *gpuWakeBudget, SmokeCutoff: smokeCutoff,
+	}, st, obj, up)
 	trainMgr := training.New(training.Config{SmokeCutoff: smokeCutoff}, st, up)
 
 	var disp jobs.JobDispatcher

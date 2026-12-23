@@ -192,6 +192,14 @@ func (s *Store) FailOrRetryRunCAS(ctx context.Context, runID, epoch int64, statu
 	return tag.RowsAffected() == 1, err
 }
 
+// MarkRunCancelledCAS ends a run whose GPU call or wake wait stopped after a cancel request.
+func (s *Store) MarkRunCancelledCAS(ctx context.Context, runID, epoch int64) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE runs SET state = 'cancelled', lease_until = NULL, finished_at = now()
+		WHERE id = $1 AND state IN ('running', 'waiting') AND dispatch_epoch = $2`, runID, epoch)
+	return tag.RowsAffected() == 1, err
+}
+
 func (s *Store) CompleteGPURunAndEnqueueDeriveCAS(
 	ctx context.Context, runID, epoch int64, outputKey string, outputBytes int64, cells *int, reqSeconds float64, deriveSpec json.RawMessage,
 ) (uuid.UUID, bool, error) {
