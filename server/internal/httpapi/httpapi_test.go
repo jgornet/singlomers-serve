@@ -188,6 +188,36 @@ func TestT17T18T21AuthRevocationAccessGuardInternalSignerAndLiveReady(t *testing
 		t.Fatalf("internal signer with Service Host header got %d %s, want 200", rec.Code, rec.Body.String())
 	}
 
+	// T23: the worker aborts a multipart upload. The token and the attempt prefix of the job are the scope.
+	internal := func(token, path string, body any) (int, map[string]any) {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "http://singlomers-web-internal.singlomers-web.svc:8081/internal/jobs/"+claimed[0].Job.ID.String()+path, bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		intH.ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+	mpKey := "gen/j" + claimed[0].Job.ID.String() + "-a1/umap.npy"
+	_, started := internal(claimed[0].SignToken, "/sign", httpapi.SignRequest{Bucket: "singlomers-gke-hot", Op: "MP_INIT", Key: mpKey})
+	uploadID, _ := started["upload_id"].(string)
+	if uploadID == "" || fake.OpenUploads() != 1 {
+		t.Fatalf("MP_INIT got %v", started)
+	}
+	abort := httpapi.CompleteMultipartRequest{Bucket: "singlomers-gke-hot", Key: mpKey, UploadID: uploadID}
+	if code, _ := internal("wrong", "/multipart/abort", abort); code != http.StatusForbidden {
+		t.Fatalf("abort with a wrong token got %d", code)
+	}
+	other := abort
+	other.Key = "gen/other/umap.npy"
+	if code, _ := internal(claimed[0].SignToken, "/multipart/abort", other); code != http.StatusForbidden || fake.OpenUploads() != 1 {
+		t.Fatalf("abort out of the scope got %d", code)
+	}
+	if code, _ := internal(claimed[0].SignToken, "/multipart/abort", abort); code != http.StatusOK || fake.OpenUploads() != 0 {
+		t.Fatalf("abort got %d, %d open uploads", code, fake.OpenUploads())
+	}
+
 	// T17: DELETE /api/samples/{id} deletes DB row and cleans prefix asynchronously.
 	_, _ = st.Pool().Exec(ctx, `INSERT INTO samples (id, name, source, bytes, cells, genes, summary) VALUES ('sdel', 'del', 'upload', 10, 1, 1, '{}')`)
 	_ = fake.Has("singlomers-gke", "samples/sdel/sample.h5ad")

@@ -1,10 +1,12 @@
-"""Unit tests for singlomers-worker CLI (T14 of designs/web-runtime.org)."""
+"""Unit tests for singlomers-worker CLI (T14 of designs/web-runtime.org, T17-T23 of web-runtime-run-fixes.org)."""
 
 from __future__ import annotations
 
+import io
 import json
 import sqlite3
 import time
+import uuid
 from pathlib import Path
 
 import anndata
@@ -15,6 +17,9 @@ import pytest
 import scipy.sparse
 
 from singlomers_web import derive, worker_cli
+from tests.conftest import make_h5ad
+
+HOT, COLD = "singlomers-gke-hot", "singlomers-gke"
 
 
 class FakeSignerTransport(httpx.BaseTransport):
@@ -28,8 +33,11 @@ class FakeSignerTransport(httpx.BaseTransport):
         self.multipart: dict[str, tuple[str, str, dict[int, bytes]]] = {}
         self.mp_counter = 0
         self.multipart_completed = 0
+        self.multipart_aborted = 0
+        self.fail_part = 0  # the number of a part that gets an HTTP 500
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
+        request.read()  # a file body is a stream
         path = request.url.path
         if path == "/spec.json":
             return httpx.Response(200, content=self.objects[("spec", "spec.json")])
@@ -63,14 +71,22 @@ class FakeSignerTransport(httpx.BaseTransport):
             self.multipart_completed += 1
             return httpx.Response(200, json={"ok": True})
 
+        if path == f"/internal/jobs/{self.job_id}/multipart/abort":
+            self.multipart.pop(json.loads(request.content)["upload_id"])
+            self.multipart_aborted += 1
+            return httpx.Response(200, json={"ok": True})
+
         if path.startswith("/mp/"):
             _, _, uid, pn = path.split("/", 3)
+            if int(pn) == self.fail_part:
+                return httpx.Response(500)
             self.multipart[uid][2][int(pn)] = request.content
             return httpx.Response(200, headers={"ETag": f'"{pn}"'})
 
         if path.startswith("/obj/"):
             _, _, bucket, key = path.split("/", 3)
             if request.method == "PUT":
+                assert request.headers["Content-Length"] == str(len(request.content))  # S3 takes no chunked body
                 self.objects[(bucket, key)] = request.content
                 return httpx.Response(200)
             if request.method == "GET":
@@ -92,88 +108,253 @@ def _sample_h5ad_bytes(tmp_path: Path) -> bytes:
     return p.read_bytes()
 
 
-def test_t14_all_12_runtime_job_kinds_zero_db_and_multipart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # Block sqlite3.connect during all 12 runtime job kinds to assert 0 DB connections.
+class Lab:
+    """The objects, the rows and the jobs of a test. A spec has the shape of server/internal/store/jobspec.go."""
+
+    def __init__(self, tmp_path: Path):
+        self.tmp = tmp_path
+        self.tr = FakeSignerTransport("", 1, "secret-tok")
+        self.client = httpx.Client(transport=self.tr)
+        self.runs = 0
+
+    def job(self, spec: dict, **kw) -> tuple[dict, str]:
+        """Run 1 job. Return result.json and the generation of the job."""
+        job_id = str(uuid.uuid4())
+        self.tr.job_id = job_id
+        envelope = {"job_id": job_id, "attempt": 1, "gcs_bucket": HOT, "wasabi_bucket": COLD, "spec_version": 1}
+        self.tr.objects[("spec", "spec.json")] = json.dumps({**envelope, **spec}).encode()
+        code = worker_cli.run_job(
+            "http://s3.local/spec.json", "http://signer.local", job_id, "secret-tok", client=self.client, **kw
+        )
+        assert code == 0
+        return json.loads(self.tr.objects[(HOT, f"cpu-jobs/{job_id}/a1/result.json")]), f"j{job_id}-a1"
+
+    def ok(self, spec: dict, **kw) -> tuple[dict, dict[str, str]]:
+        """Run 1 job that must be good. Return its result payload, and the files of the generation it wrote."""
+        result, generation = self.job(spec, **kw)
+        assert result["status"] == "ok", (spec["kind"], result["error"])
+        manifest = self.tr.objects.get((HOT, f"gen/{generation}/manifest.json"))
+        return result["result"], json.loads(manifest)["files"] if manifest else {}
+
+    def read(self, files: dict[str, str], name: str) -> bytes:
+        return self.tr.objects[(HOT, files[name])]
+
+    def sample(self, name: str, *, summary: dict | None = None, **kw) -> dict:
+        path = make_h5ad(self.tmp / f"{name}.h5ad", **kw)
+        self.tr.objects[(COLD, f"samples/{name}/sample.h5ad")] = path.read_bytes()
+        cells, genes = anndata.read_h5ad(path, backed="r").shape
+        return {
+            "id": name,
+            "name": f"{name}.h5ad",
+            "source": "upload",
+            "bytes": path.stat().st_size,
+            "cells": cells,
+            "genes": genes,
+            "summary": summary or {},
+            "created_at": "2026-12-23T00:00:00Z",
+        }
+
+    def run(self, sample: dict, task: str, output: bytes, *, batch_id: int | None = None, **arguments) -> dict:
+        """A member of a spec: the run row, the sample row and the classifier row. The output is on Wasabi."""
+        self.runs += 1
+        name = {"embedding": "output.npy", "classification": "output.npz", "simulation": "output.h5ad"}[task]
+        key = f"runs/{self.runs}/{name}"
+        self.tr.objects[(COLD, key)] = output
+        row = {
+            "id": self.runs,
+            "batch_id": batch_id,
+            "sample_id": sample["id"],
+            "model": "m",
+            "task": task,
+            "arguments": arguments,
+            "input": {"coordinates_key": "spatial", "gene_key": "index", "normalize": False},
+            "state": "deriving",
+            "cells": sample["cells"],
+            "output_bytes": len(output),
+            "output_key": key,
+            "artifact_generation": "",
+            "classifier_id": None,
+            "sanity_report": None,
+            "wait_seconds": 0.0,
+            "request_seconds": 1.5,
+            "derive_seconds": None,
+            "created_at": "2026-12-23T00:00:00Z",
+            "finished_at": None,
+        }
+        return {"run": row, "sample": sample, "classifier": None}
+
+    def derive(self, member: dict) -> dict[str, str]:
+        """The derive_run job of a member. The member gets the generation, as the controller stores it."""
+        payload, files = self.ok({"kind": "derive_run", "run_id": member["run"]["id"], **member})
+        member["run"].update(artifact_generation=payload["artifact_generation"], state="done")
+        return files
+
+
+@pytest.fixture
+def lab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Lab:
     def _forbid_db(*args, **kwargs):
         raise AssertionError("runtime job must not open any database connection")
 
     monkeypatch.setattr(sqlite3, "connect", _forbid_db)
+    return Lab(tmp_path)
 
-    h5_bytes = _sample_h5ad_bytes(tmp_path)
-    job_id = "11111111-1111-1111-1111-111111111111"
-    tr = FakeSignerTransport(job_id, 1, "secret-tok")
-    cli = httpx.Client(transport=tr)
 
-    # Seed inputs in fake S3.
-    tr.objects[("singlomers-gke", "uri-staging/up1")] = h5_bytes
-    tr.objects[("singlomers-gke", "samples/s1/sample.h5ad")] = h5_bytes
-    tr.objects[("singlomers-gke", "uri-staging/sk1")] = b"SKOPS_VALID_BYTES"
-    tr.objects[("singlomers-gke-hot", "gen/prior1/manifest.json")] = json.dumps(
-        {
-            "version": 1,
-            "kind": "run",
-            "files": {"umap_1.bin": "gen/prior1/umap_1.bin", "graph.npz": "gen/prior1/graph.npz"},
-        }
-    ).encode()
+def npy(array: np.ndarray) -> bytes:
+    buffer = io.BytesIO()
+    np.save(buffer, array)
+    return buffer.getvalue()
 
-    specs: list[dict] = [
+
+def embedding(cells: int, seed: int = 0, width: int = 16) -> bytes:
+    """An output with 3 cell types. Cell i has type i % 3, as in make_h5ad()."""
+    centres = np.random.default_rng(0).normal(0, 40.0, (3, width))
+    noise = np.random.default_rng(10 + seed).normal(0, 1, (cells, width))
+    return npy((centres[np.arange(cells) % 3] + noise).astype(np.float32))
+
+
+def scores_of(cells: int) -> tuple[np.ndarray, list[str]]:
+    scores = np.random.default_rng(1).random((cells, 3)).astype(np.float32) * 0.2
+    scores[np.arange(cells), np.arange(cells) % 3] += 1.0
+    return scores, ["type_0", "type_1", "type_2"]
+
+
+def npz(cells: int) -> bytes:
+    buffer, (scores, labels) = io.BytesIO(), scores_of(cells)
+    np.savez(buffer, scores=scores, labels=np.array(labels))
+    return buffer.getvalue()
+
+
+def simulation(lab: Lab, sample: dict) -> bytes:
+    source = anndata.read_h5ad(io.BytesIO(lab.tr.objects[(COLD, f"samples/{sample['id']}/sample.h5ad")]))
+    x = source.X.toarray()
+    layers = {
+        f"step_{k}": scipy.sparse.csr_matrix(x + np.random.default_rng(k).normal(0, 1 / k, x.shape)) for k in (1, 2)
+    }
+    path = lab.tmp / "simulation.h5ad"
+    anndata.AnnData(X=layers["step_2"], var=pd.DataFrame(index=source.var_names), layers=layers).write_h5ad(path)
+    return path.read_bytes()
+
+
+def test_t17_derive_run_embedding_equals_derive_py(lab: Lab, tmp_path: Path) -> None:
+    """T17: real clusters and views, the 2 names of a column in the manifest, and the files of derive.py."""
+    member = lab.run(lab.sample("s1", cells=45), "embedding", embedding(45))
+    payload, files = lab.ok({"kind": "derive_run", "run_id": 1, **member})
+    assert (
+        files["umap_1.bin"] == files["columns/umap_1.bin"] == f"gen/{payload['artifact_generation']}/columns/umap_1.bin"
+    )
+    assert payload["storage_bytes"] > 0 and payload["derive_seconds"] > 0
+    labels = np.frombuffer(lab.read(files, "cluster.bin"), "<u2")
+    view = json.loads(lab.read(files, "view.json"))
+    assert labels.size == 45 and labels.max() > 0 and view["clusters"]["count"] == labels.max() + 1
+    assert {"obs:cell_type", "obs:score", "cluster"} <= {c["name"] for c in view["columns"]}  # summarize() ran
+    assert json.loads(lab.read(files, "agent.json"))["run"]["id"] == 1
+    assert not [name for name in files if name.startswith("output.") or name == "request.h5ad"]
+
+    folder = tmp_path / "direct"
+    folder.mkdir()
+    np.save(folder / "output.npy", np.load(io.BytesIO(embedding(45))))
+    direct = derive.derive_embedding(folder, 45)
+    assert direct["clusters"] == view["clusters"]
+    for name in ("cluster", "umap_1", "umap_2", "pca_1", "pca_2"):
+        assert lab.read(files, f"{name}.bin") == (folder / "columns" / f"{name}.bin").read_bytes()
+
+
+@pytest.mark.parametrize("task", ["simulation", "classification", "inline"])
+def test_t18_derive_run_of_the_other_tasks(lab: Lab, task: str) -> None:
+    """T18: an .h5ad with 2 steps, an .npz, and the inline JSON that an older release stored as output.npz."""
+    sample = lab.sample("s1", cells=36)
+    if task == "simulation":
+        member = lab.run(sample, "simulation", simulation(lab, sample), radius="400.0", clamps="ENSG00000000001:NKD")
+    else:
+        scores, labels = scores_of(36)
+        inline = json.dumps({"scores": scores.tolist(), "labels": labels}).encode()
+        member = lab.run(sample, "classification", inline if task == "inline" else npz(36))
+    files = lab.derive(member)
+    view = json.loads(lab.read(files, "view.json"))
+    assert view["cells"] == 36
+    if task == "simulation":
+        assert view["num_steps"] == 2 and view["scores"]["cells"] == 36
+        assert {"columns/sim_step_1.csc/data.npy", "gene_r.npy", "cell_r_step_2.bin"} <= set(files)
+    else:
+        assert view["classification"]["counts"] == [12, 12, 12]
+        assert np.frombuffer(lab.read(files, "pred_class.bin"), "<u2").tolist() == [i % 3 for i in range(36)]
+        assert {"prob_0.bin", "columns/prob_2.bin"} <= set(files)
+    spec = {"kind": "annotated", "run_id": 1, "run_generation": member["run"]["artifact_generation"], **member}
+    payload, _ = lab.ok(spec)
+    out = anndata.read_h5ad(io.BytesIO(lab.tr.objects[(COLD, payload["download_object_key"])]))
+    assert ("singlomers_simulation_step_1" in out.layers) if task == "simulation" else "singlomers_class" in out.obs
+
+
+def test_t19_faults_of_the_input_end_with_no_retry(lab: Lab) -> None:
+    """T19: client.RunFailed, a missing object and an old normalized run give a typed result, not a crash."""
+    member = lab.run(lab.sample("s1", cells=2), "embedding", embedding(2))
+    result, _ = lab.job({"kind": "derive_run", "run_id": 1, **member})
+    assert (result["status"], result["http_code"], result["retryable"]) == ("error", 422, False), result
+    assert "cells" in result["error"]
+    member = lab.run(lab.sample("s2", cells=30), "embedding", embedding(30))
+    del lab.tr.objects[(COLD, "runs/2/output.npy")]
+    result, _ = lab.job({"kind": "derive_run", "run_id": 2, **member})
+    assert result["http_code"] == 422 and "runs/2/output.npy is missing" in result["error"]
+    member["run"]["input"]["normalize"] = True
+    result, _ = lab.job({"kind": "derive_run", "run_id": 2, **member})
+    assert result["http_code"] == 422 and "make a new run" in result["error"]
+    lab.tr.objects[(COLD, "uri-staging/empty")] = b""
+    result, _ = lab.job({"kind": "validate_skops", "staging_key": "uri-staging/empty"})
+    assert (result["status"], result["http_code"], result["retryable"]) == ("error", 400, False)
+
+
+def test_t20_recluster_and_annotated(lab: Lab) -> None:
+    """T20: recluster keeps the keys of the older generation, and the annotated file has the embedding."""
+    member = lab.run(lab.sample("s1", cells=45), "embedding", embedding(45))
+    before = lab.derive(member)
+    first = member["run"]["artifact_generation"]
+    payload, after = lab.ok(
+        {"kind": "recluster", "run_id": 1, "resolution": 3.0, "prior_generation": first, **member},
+    )
+    changed = {name for name in after if after[name] != before.get(name)}
+    assert changed == {"view.json", "agent.json", "cluster.bin", "columns/cluster.bin"}
+    assert set(after) == set(before) and after["umap_1.bin"].startswith(f"gen/{first}/")
+    view = json.loads(lab.read(after, "view.json"))
+    assert view["clusters"]["resolution"] == 3.0 == payload["clusters"]["resolution"]
+    assert np.frombuffer(lab.read(after, "cluster.bin"), "<u2").max() + 1 == view["clusters"]["count"]
+
+    member["run"]["artifact_generation"] = payload["artifact_generation"]
+    spec = {"kind": "annotated", "run_id": 1, "run_generation": payload["artifact_generation"], **member}
+    payload, files = lab.ok(spec)
+    assert files == {} and payload["download_object_key"].endswith("/annotated.h5ad")
+    out = anndata.read_h5ad(io.BytesIO(lab.tr.objects[(COLD, payload["download_object_key"])]))
+    np.testing.assert_array_equal(out.obsm["X_singlomers"], np.load(io.BytesIO(embedding(45))))
+    assert out.obs["singlomers_leiden"].nunique() == view["clusters"]["count"]
+
+
+def test_t23_a_failed_part_aborts_the_multipart_upload(lab: Lab) -> None:
+    member = lab.run(lab.sample("s1", cells=30), "embedding", embedding(30))
+    small = {"multipart_threshold": 1000, "multipart_part_size": 400}
+    lab.ok({"kind": "derive_run", "run_id": 1, **member}, **small)
+    assert lab.tr.multipart_completed >= 1 and lab.tr.multipart_aborted == 0
+    lab.tr.fail_part = 2
+    with pytest.raises(httpx.HTTPStatusError):  # the storage failed, so the Job crashes and the controller retries it
+        lab.job({"kind": "derive_run", "run_id": 1, **member}, **small)
+    assert lab.tr.multipart_aborted == 1 and lab.tr.multipart == {}
+
+
+def test_t14_ingest_kinds_and_multipart(lab: Lab, tmp_path: Path) -> None:
+    """The kinds that read no run: ingest, preprocess, the dry run and the request files of a training job."""
+    raw = _sample_h5ad_bytes(tmp_path)
+    lab.tr.objects[(COLD, "uri-staging/up1")] = lab.tr.objects[(COLD, "samples/s1/sample.h5ad")] = raw
+    for spec in (
         {"kind": "ingest", "staging_key": "uri-staging/up1"},
         {"kind": "preprocess", "staging_key": "samples/s1/sample.h5ad"},
-        {"kind": "preprocess_dry_run", "input_key": "samples/s1/sample.h5ad"},
-        {"kind": "derive_run", "cells": 2},
-        {"kind": "derive_batch", "cells": 2},
-        {"kind": "recluster", "prior_generation": "prior1", "resolution": 0.8, "cells": 2},
-        {"kind": "batch_recluster", "prior_generation": "prior1", "resolution": 1.2, "cells": 2},
-        {"kind": "annotated", "mock_payload_bytes": 64},
-        {"kind": "batch_annotated", "mock_payload_bytes": 128},  # exercises multipart upload below
-        {"kind": "validate_skops", "staging_key": "uri-staging/sk1"},
-        {"kind": "build_request", "training_job_id": 7, "sample_ids": ["s1"]},
-        {"kind": "cpu_fit", "training_job_id": 7},
-    ]
-    assert {s["kind"] for s in specs} == worker_cli.RUNTIME_JOB_KINDS
-
-    for s in specs:
-        full_spec = {
-            "job_id": job_id,
-            "attempt": 1,
-            "gcs_bucket": "singlomers-gke-hot",
-            "wasabi_bucket": "singlomers-gke",
-            **s,
-        }
-        tr.objects[("spec", "spec.json")] = json.dumps(full_spec).encode()
-        rc = worker_cli.run_job(
-            "http://s3.local/spec.json",
-            "http://signer.local",
-            job_id,
-            "secret-tok",
-            client=cli,
-            multipart_threshold=100,
-            multipart_part_size=50,
-        )
-        assert rc == 0
-        res = json.loads(tr.objects[("singlomers-gke-hot", f"cpu-jobs/{job_id}/a1/result.json")])
-        assert res["status"] == "ok", (s["kind"], res)
-        assert res["attempt"] == 1
-        if s["kind"] == "recluster":
-            man = json.loads(tr.objects[("singlomers-gke-hot", f"gen/j{job_id}-a1/manifest.json")])
-            assert man["files"]["umap_1.bin"] == "gen/prior1/umap_1.bin"
-            assert man["files"]["cluster.bin"] == f"gen/j{job_id}-a1/cluster.bin"
-        if s["kind"] == "ingest":
-            sm = json.loads(tr.objects[("singlomers-gke-hot", f"gen/j{job_id}-a1/columns/manifest.json")])
-            assert "cell type with spaces" in sm["obs"]
-            assert sm["obs"]["cell type with spaces"]["key"].endswith(".bin")
-            assert res["promotions"][0]["target_key"].startswith("samples/")
-
-    assert tr.multipart_completed >= 1
-
-    # Typed BadSample error exits 0 and writes retryable=False with http_code=400.
-    tr.objects[("singlomers-gke", "uri-staging/empty")] = b""
-    tr.objects[("spec", "spec.json")] = json.dumps(
-        {"job_id": job_id, "attempt": 1, "kind": "validate_skops", "staging_key": "uri-staging/empty"}
-    ).encode()
-    assert worker_cli.run_job("http://s3.local/spec.json", "http://signer.local", job_id, "secret-tok", client=cli) == 0
-    err_res = json.loads(tr.objects[("singlomers-gke-hot", f"cpu-jobs/{job_id}/a1/result.json")])
-    assert err_res["status"] == "error" and err_res["http_code"] == 400 and err_res["retryable"] is False
+    ):
+        result, generation = lab.job(spec, multipart_threshold=100, multipart_part_size=5000)
+        assert result["status"] == "ok" and result["promotions"][0]["target_key"].startswith("samples/")
+        columns = json.loads(lab.tr.objects[(HOT, f"gen/{generation}/columns/manifest.json")])
+        assert columns["obs"]["cell type with spaces"]["key"].endswith(".bin")
+    assert lab.tr.multipart_completed >= 2
+    payload, _ = lab.ok({"kind": "preprocess_dry_run", "input_key": "samples/s1/sample.h5ad"})
+    assert payload == {"dry_run": True, "cells_before": 2, "genes_before": 3}
+    payload, _ = lab.ok({"kind": "build_request", "training_job_id": 7, "sample_ids": ["s1"]})
+    assert payload["prepared_samples"] == 1
 
 
 def test_t14_derive_simulation_accepts_superset_and_precutover_outputs(tmp_path: Path) -> None:

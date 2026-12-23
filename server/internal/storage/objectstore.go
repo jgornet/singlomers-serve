@@ -392,9 +392,7 @@ func (o *ObjectStore) CompleteMultipart(
 	if err != nil {
 		return err
 	}
-	genPrefix := fmt.Sprintf("gen/j%s-a%d/", job.ID.String(), job.Attempt)
-	jobPrefix := fmt.Sprintf("cpu-jobs/%s/a%d/", job.ID.String(), job.Attempt)
-	if !strings.HasPrefix(key, genPrefix) && !strings.HasPrefix(key, jobPrefix) {
+	if !inAttemptPrefixes(job, key) {
 		return ErrKeyOutOfScope
 	}
 	s3Parts := make([]types.CompletedPart, len(parts))
@@ -413,6 +411,34 @@ func (o *ObjectStore) CompleteMultipart(
 		},
 	})
 	return err
+}
+
+// AbortMultipart drops the parts of an upload that a worker did not complete. An upload that is gone is not a fault.
+func (o *ObjectStore) AbortMultipart(ctx context.Context, job store.CPUJob, bucket, key, uploadID string) error {
+	cli, _, err := o.clientFor(bucket)
+	if err != nil {
+		return err
+	}
+	if !inAttemptPrefixes(job, key) {
+		return ErrKeyOutOfScope
+	}
+	if uploadID == "" {
+		return errors.New("upload_id is required")
+	}
+	_, err = cli.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
+		Bucket: aws.String(bucket), Key: aws.String(key), UploadId: aws.String(uploadID),
+	})
+	var gone *types.NoSuchUpload
+	if errors.As(err, &gone) {
+		return nil
+	}
+	return err
+}
+
+// inAttemptPrefixes says if a key is below 1 of the 2 prefixes that this attempt of the job can write.
+func inAttemptPrefixes(job store.CPUJob, key string) bool {
+	return strings.HasPrefix(key, fmt.Sprintf("gen/j%s-a%d/", job.ID, job.Attempt)) ||
+		strings.HasPrefix(key, fmt.Sprintf("cpu-jobs/%s/a%d/", job.ID, job.Attempt))
 }
 
 var canonicalTargetPatterns = []*regexp.Regexp{

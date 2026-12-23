@@ -257,16 +257,22 @@ def derive_inputs(settings: Settings, run: dict, sample: dict) -> DeriveInputs:
         csc = folder / "columns" / "X.csc"
         write_csc(csc, x)  # a legacy run keeps its own normalized copy
     else:
-        csc = sample_dir / "columns" / "X.csc"
-        if not (csc / "data.npy").is_file():  # a sample of before the cache: build it 1 time, then rename
-            temporary = sample_dir / "columns" / f"X.csc.{uuid.uuid4().hex}"
-            with h5py.File(source, "r") as file:
-                write_csc(temporary, anndata.io.read_elem(file["X"]))
-            try:
-                temporary.rename(csc)
-            except OSError:  # another derive renamed its copy first
-                shutil.rmtree(temporary, ignore_errors=True)
+        csc = sample_x_csc(sample_dir)
     return DeriveInputs(ids, positions, csc, x if run["task"] == "simulation" else None, index_ids=index_ids)
+
+
+def sample_x_csc(sample_dir: Path) -> Path:
+    """The X.csc directory of a sample. A sample of before the cache gets it 1 time, with a rename."""
+    csc = sample_dir / "columns" / "X.csc"
+    if not (csc / "data.npy").is_file():
+        temporary = sample_dir / "columns" / f"X.csc.{uuid.uuid4().hex}"
+        with h5py.File(sample_dir / "sample.h5ad", "r") as file:
+            write_csc(temporary, anndata.io.read_elem(file["X"]))
+        try:
+            temporary.rename(csc)
+        except OSError:  # another derive renamed its copy first
+            shutil.rmtree(temporary, ignore_errors=True)
+    return csc
 
 
 def run_x_csc(folder: Path, run: dict) -> Path:
@@ -415,22 +421,28 @@ def derive_simulation(
     }
 
 
-def derive_classification(folder: Path, cells: int) -> dict:
-    """Write classification columns into `folder/columns` from output.npz. Return view.json fragment."""
-    npz_path = folder / "output.npz"
-    if not npz_path.is_file():
-        # Support inline JSON response saved to output.npz when body form is used with a baked classifier.
+def classification_output(path: Path) -> tuple[np.ndarray, list[str]]:
+    """The scores (cells, classes) and the labels of output.npz.
+
+    A body-form run with a baked classifier of an older release stored the inline JSON answer below the same name.
+    """
+    if not path.is_file():
         raise RunFailed(None, "classification output.npz is missing")
     try:
-        with np.load(npz_path, allow_pickle=False) as data:
-            scores = np.asarray(data["scores"], dtype=np.float32)
-            labels = [str(x) for x in data["labels"].tolist()]
+        with np.load(path, allow_pickle=False) as data:
+            return np.asarray(data["scores"], dtype=np.float32), [str(x) for x in data["labels"].tolist()]
     except Exception:
-        # Fallback: parse inline JSON written to output.npz when body-form classification was used.
-        raw = json.loads(npz_path.read_text(encoding="utf-8"))
-        scores = np.asarray(raw["scores"], dtype=np.float32)
-        labels = [str(x) for x in raw["labels"]]
-        np.savez(npz_path, scores=scores, labels=np.asarray(labels))
+        pass
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return np.asarray(raw["scores"], dtype=np.float32), [str(x) for x in raw["labels"]]
+    except (ValueError, KeyError, TypeError) as error:
+        raise RunFailed(None, f"the classification output is not an .npz file: {error}") from error
+
+
+def derive_classification(folder: Path, cells: int) -> dict:
+    """Write classification columns into `folder/columns` from output.npz. Return view.json fragment."""
+    scores, labels = classification_output(folder / "output.npz")
     if scores.ndim != 2 or scores.shape[0] != cells or scores.shape[1] < 1:
         raise RunFailed(None, f"the classification output has shape {scores.shape}, expected ({cells}, K>=1)")
     if len(labels) != scores.shape[1]:
@@ -695,7 +707,10 @@ def annotated(settings: Settings, run: dict, sample: dict, target: Path) -> None
         batch = settings.data_dir / "batches" / str(run.get("batch_id"))
         if run.get("batch_id") is not None and (batch / "view.json").is_file():
             samples = json.loads((batch / "view.json").read_text())["samples"]
-            entry = next(s for s in samples if s["run_id"] == run["id"])
+            entry = next((s for s in samples if s["run_id"] == run["id"]), None)
+        else:
+            entry = None
+        if entry is not None:  # a member that a batch retry added after the last cohort has no part in it
             part = slice(entry["offset"], entry["offset"] + entry["cells"])
             adata.obs["singlomers_batch_leiden"] = pd.Categorical(
                 np.fromfile(batch / "columns" / "cluster.bin", dtype="<u2")[part].astype(str)
@@ -708,9 +723,7 @@ def annotated(settings: Settings, run: dict, sample: dict, target: Path) -> None
         adata.obs["singlomers_leiden"] = pd.Categorical(labels.astype(str), categories=cluster_col["categories"])
         record["resolution"] = view["clusters"]["resolution"]
     elif run["task"] == "classification":
-        with np.load(folder / "output.npz", allow_pickle=False) as data:
-            scores = np.asarray(data["scores"], dtype=np.float32)
-            labels = [str(x) for x in data["labels"].tolist()]
+        scores, labels = classification_output(folder / "output.npz")
         pred = np.fromfile(folder / "columns" / "pred_class.bin", dtype="<u2")
         conf = np.fromfile(folder / "columns" / "confidence.bin", dtype="<f4")
         margin = np.fromfile(folder / "columns" / "margin.bin", dtype="<f4")

@@ -78,6 +78,13 @@ func (f *FakeS3) Has(bucket, key string) bool {
 	return ok
 }
 
+// OpenUploads returns the number of multipart uploads with no complete and no abort.
+func (f *FakeS3) OpenUploads() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.uploads)
+}
+
 // Put stores an object, for the setup of a test.
 func (f *FakeS3) Put(bucket, key string, data []byte) {
 	f.mu.Lock()
@@ -115,8 +122,15 @@ func (f *FakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.handleCompleteMP(w, bucket, key, q.Get("uploadId"), r)
 	case r.Method == http.MethodDelete && q.Get("uploadId") != "":
 		f.mu.Lock()
+		_, open := f.uploads[q.Get("uploadId")]
 		delete(f.uploads, q.Get("uploadId"))
 		f.mu.Unlock()
+		if !open {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = fmt.Fprint(w, `<Error><Code>NoSuchUpload</Code><Message>gone</Message></Error>`)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodPut && q.Get("uploadId") != "" && q.Get("partNumber") != "":
 		f.handleUploadPart(w, r, q.Get("uploadId"), q.Get("partNumber"))

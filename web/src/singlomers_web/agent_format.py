@@ -582,7 +582,7 @@ def build_run_digest(data_dir: Path, run: dict, sample: dict, classifier: dict |
             "visual": {"view": f"/api/runs/{run_id}/view"},
             "dense": {
                 "raw_output": f"/api/runs/{run_id}/output",
-                "raw_output_bytes": raw_file.stat().st_size if raw_file.is_file() else None,
+                "raw_output_bytes": raw_file.stat().st_size if raw_file.is_file() else run.get("output_bytes"),
                 "annotated_h5ad": f"/api/runs/{run_id}/download",
                 "table_csv": f"/api/runs/{run_id}/table.csv",
             },

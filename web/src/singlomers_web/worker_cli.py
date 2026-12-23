@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
+import logging
 import os
 import resource
 import sqlite3
@@ -12,7 +14,7 @@ import struct
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import anndata
 import boto3
@@ -21,7 +23,10 @@ import numpy as np
 import pandas as pd
 import scipy.sparse
 
+from . import worker_jobs
+from .client import RunFailed
 from .samples import BadSample, TooLarge
+from .training import TrainingError, validate_skops_bytes
 
 RUNTIME_JOB_KINDS = frozenset(
     {
@@ -44,30 +49,17 @@ MULTIPART_THRESHOLD = 5 * 1024 * 1024 * 1024  # 5 GiB
 MULTIPART_PART_SIZE = 128 * 1024 * 1024  # 128 MiB
 
 
-class RunFailed(RuntimeError):
-    """Typed derivation or simulation failure (non-retryable user/data error)."""
-
-    def __init__(self, message: str, http_code: int = 422):
-        super().__init__(message)
-        self.http_code = http_code
-
-
-class TrainingError(RuntimeError):
-    """Typed training job failure."""
-
-    def __init__(self, message: str, http_code: int = 400):
-        super().__init__(message)
-        self.http_code = http_code
+RESULT_CODES = frozenset({400, 413, 422, 507})  # the CHECK of cpu_jobs.http_code
 
 
 def typed_http_code(exc: BaseException) -> int:
+    """The http_code of a fault of the input. RunFailed and TrainingError carry it, or None for a failed derivation."""
     if isinstance(exc, TooLarge):
         return 413
     if isinstance(exc, BadSample):
         return 400
-    if isinstance(exc, (RunFailed, TrainingError)):
-        return int(getattr(exc, "http_code", 422))
-    return 400
+    status = getattr(exc, "status", None)
+    return status if status in RESULT_CODES else 422
 
 
 def peak_rss_bytes() -> int:
@@ -123,36 +115,59 @@ class JobSignerClient:
         resp.raise_for_status()
         return resp.content
 
-    def put_bytes(self, bucket: str, key: str, data: bytes) -> int:
-        if len(data) > self.multipart_threshold:
-            return self.put_multipart(bucket, key, data)
+    def download(self, bucket: str, key: str, path: Path) -> None:
+        """Stream an object to a file. An object that is not there fails the job with no retry."""
+        signed = self.sign(bucket, "GET", key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with self.client.stream("GET", signed["url"]) as resp:
+            if resp.status_code == 404:
+                raise RunFailed(422, f"the stored object {key} is missing")
+            resp.raise_for_status()
+            with open(path, "wb") as file:
+                for chunk in resp.iter_bytes(1 << 20):
+                    file.write(chunk)
+
+    def _put(self, bucket: str, key: str, body: BinaryIO, size: int) -> int:
+        if size > self.multipart_threshold:
+            return self._put_multipart(bucket, key, body, size)
         signed = self.sign(bucket, "PUT", key)
-        resp = self.client.put(signed["url"], content=data)
-        resp.raise_for_status()
-        return len(data)
+        # httpx sends the file with this Content-Length. A signed PUT takes no chunked body.
+        self.client.put(signed["url"], content=body, headers={"Content-Length": str(size)}).raise_for_status()
+        return size
+
+    def upload(self, bucket: str, key: str, path: Path) -> int:
+        """Stream a file to an object. Return its size."""
+        with open(path, "rb") as body:
+            return self._put(bucket, key, body, path.stat().st_size)
+
+    def put_bytes(self, bucket: str, key: str, data: bytes) -> int:
+        return self._put(bucket, key, io.BytesIO(data), len(data))
 
     def put_json(self, bucket: str, key: str, obj: Any) -> int:
         return self.put_bytes(bucket, key, json.dumps(obj, separators=(",", ":")).encode("utf-8"))
 
-    def put_multipart(self, bucket: str, key: str, data: bytes) -> int:
-        init = self.sign(bucket, "MP_INIT", key)
-        upload_id = init["upload_id"]
-        parts = []
-        part_num = 1
-        for offset in range(0, len(data), self.multipart_part_size):
-            chunk = data[offset : offset + self.multipart_part_size]
-            signed = self.sign(bucket, "MP_PART", key, part_number=part_num, upload_id=upload_id)
-            resp = self.client.put(signed["url"], content=chunk)
-            resp.raise_for_status()
-            parts.append({"part_number": part_num, "etag": resp.headers.get("ETag", f'"{part_num}"')})
-            part_num += 1
-        done = self.client.post(
-            f"{self.base}/internal/jobs/{self.job_id}/multipart/complete",
-            headers=self._headers(),
-            json={"bucket": bucket, "key": key, "upload_id": upload_id, "parts": parts},
-        )
-        done.raise_for_status()
-        return len(data)
+    def _multipart_call(self, action: str, body: dict[str, Any]) -> None:
+        url = f"{self.base}/internal/jobs/{self.job_id}/multipart/{action}"
+        self.client.post(url, headers=self._headers(), json=body).raise_for_status()
+
+    def _put_multipart(self, bucket: str, key: str, body: BinaryIO, size: int) -> int:
+        target = {"bucket": bucket, "key": key, "upload_id": self.sign(bucket, "MP_INIT", key)["upload_id"]}
+        try:
+            parts: list[dict[str, Any]] = []
+            while chunk := body.read(self.multipart_part_size):
+                number = len(parts) + 1
+                signed = self.sign(bucket, "MP_PART", key, part_number=number, upload_id=target["upload_id"])
+                resp = self.client.put(signed["url"], content=chunk)
+                resp.raise_for_status()
+                parts.append({"part_number": number, "etag": resp.headers.get("ETag", f'"{number}"')})
+            self._multipart_call("complete", {**target, "parts": parts})
+        except BaseException:
+            try:  # the parts of an open upload cost storage, and no listing of the bucket shows them
+                self._multipart_call("abort", target)
+            except httpx.HTTPError:
+                logging.getLogger(__name__).exception("the multipart upload of %s stays open", key)
+            raise
+        return size
 
 
 def _npy_header_len(raw: bytes) -> int:
@@ -321,68 +336,14 @@ def dispatch_kind(
             adata = anndata.read_h5ad(p)
         return {"dry_run": True, "cells_before": int(adata.n_obs), "genes_before": int(adata.n_vars)}, promotions
 
-    if kind in ("derive_run", "derive_batch"):
-        cells = int(spec.get("cells", 2))
-        u1 = np.zeros(cells, dtype="<f4").tobytes()
-        u2 = np.zeros(cells, dtype="<f4").tobytes()
-        cl = np.zeros(cells, dtype="<i4").tobytes()
-        view = {"cells": cells, "generation": gen_id, "kind": kind}
-        agent = {"schema": "singlomers.agent_run.v1", "cells": cells}
-        gen_files = {
-            "umap_1.bin": f"{gen_prefix}/umap_1.bin",
-            "umap_2.bin": f"{gen_prefix}/umap_2.bin",
-            "pca_1.bin": f"{gen_prefix}/pca_1.bin",
-            "graph.npz": f"{gen_prefix}/graph.npz",
-            "cluster.bin": f"{gen_prefix}/cluster.bin",
-            "view.json": f"{gen_prefix}/view.json",
-            "agent.json": f"{gen_prefix}/agent.json",
-        }
-        total = 0
-        total += signer.put_bytes(gcs_bucket, gen_files["umap_1.bin"], u1)
-        total += signer.put_bytes(gcs_bucket, gen_files["umap_2.bin"], u2)
-        total += signer.put_bytes(gcs_bucket, gen_files["pca_1.bin"], u1)
-        total += signer.put_bytes(gcs_bucket, gen_files["graph.npz"], b"NPZ")
-        total += signer.put_bytes(gcs_bucket, gen_files["cluster.bin"], cl)
-        total += signer.put_json(gcs_bucket, gen_files["view.json"], view)
-        total += signer.put_json(gcs_bucket, gen_files["agent.json"], agent)
-        gen_man = {"version": 1, "kind": "batch" if kind == "derive_batch" else "run", "files": gen_files}
-        total += signer.put_json(gcs_bucket, f"{gen_prefix}/manifest.json", gen_man)
-        return {"artifact_generation": gen_id, "storage_bytes": total}, promotions
-
-    if kind in ("recluster", "batch_recluster"):
-        prior_gen = str(spec["prior_generation"])
-        prior_man = json.loads(signer.get_bytes(gcs_bucket, f"gen/{prior_gen}/manifest.json"))
-        files_map = dict(prior_man.get("files", {}))
-        # Inherit umap_1.bin, umap_2.bin, pca_1.bin, graph.npz from prior gen; write only cluster/view/agent.
-        cells = int(spec.get("cells", 2))
-        resolution = float(spec.get("resolution", 1.0))
-        files_map["cluster.bin"] = f"{gen_prefix}/cluster.bin"
-        files_map["view.json"] = f"{gen_prefix}/view.json"
-        files_map["agent.json"] = f"{gen_prefix}/agent.json"
-        total = 0
-        total += signer.put_bytes(gcs_bucket, files_map["cluster.bin"], np.ones(cells, dtype="<i4").tobytes())
-        total += signer.put_json(gcs_bucket, files_map["view.json"], {"cells": cells, "resolution": resolution})
-        total += signer.put_json(gcs_bucket, files_map["agent.json"], {"resolution": resolution})
-        gen_man = {"version": 1, "kind": prior_man.get("kind", "run"), "files": files_map}
-        total += signer.put_json(gcs_bucket, f"{gen_prefix}/manifest.json", gen_man)
-        return {"artifact_generation": gen_id, "resolution": resolution, "storage_bytes": total}, promotions
-
-    if kind in ("annotated", "batch_annotated"):
-        ext = "archive.tar" if kind == "batch_annotated" else "annotated.h5ad"
-        obj_key = f"{gen_prefix}/{ext}"
-        payload = bytes(spec.get("mock_payload_bytes", 16))
-        total = signer.put_bytes(wasabi_bucket, obj_key, payload)
-        return {
-            "artifact_generation": gen_id,
-            "download_object_key": obj_key,
-            "storage_bytes": total,
-        }, promotions
+    if kind in worker_jobs.HANDLERS:
+        with tempfile.TemporaryDirectory(prefix="singlomers-job-") as tmp:
+            ws = worker_jobs.Workspace(spec, signer, Path(tmp))
+            return worker_jobs.HANDLERS[kind](ws), promotions
 
     if kind == "validate_skops":
         raw = signer.get_bytes(wasabi_bucket, str(spec["staging_key"]))
-        if len(raw) < 4:
-            raise BadSample("empty or corrupt classifier.skops")
-        sha = hashlib.sha256(raw).hexdigest()
+        hidden_size, classes, sha = validate_skops_bytes(raw)
         cid = sha[:16]
         staged_key = f"{out_prefix}/classifier.skops"
         signer.put_bytes(wasabi_bucket, staged_key, raw)
@@ -395,7 +356,13 @@ def dispatch_kind(
                 "bytes": len(raw),
             }
         )
-        return {"classifier_id": cid, "sha256": sha, "bytes": len(raw)}, promotions
+        return {
+            "classifier_id": cid,
+            "sha256": sha,
+            "bytes": len(raw),
+            "hidden_size": hidden_size,
+            "classes": classes,
+        }, promotions
 
     if kind == "build_request":
         tjob = int(spec["training_job_id"])
@@ -413,32 +380,6 @@ def dispatch_kind(
                 }
             )
         return {"training_job_id": tjob, "prepared_samples": len(sids)}, promotions
-
-    if kind == "cpu_fit":
-        tjob = int(spec["training_job_id"])
-        model_bytes = b"SKOPS_MODEL"
-        metrics_bytes = json.dumps({"accuracy": 0.95}).encode("utf-8")
-        sk = f"{out_prefix}/classifier/classifier.skops"
-        mk = f"{out_prefix}/classifier/metrics.json"
-        signer.put_bytes(wasabi_bucket, sk, model_bytes)
-        signer.put_bytes(wasabi_bucket, mk, metrics_bytes)
-        promotions.extend(
-            [
-                {
-                    "bucket": wasabi_bucket,
-                    "staging_key": sk,
-                    "target_key": f"training/{tjob}/classifier/classifier.skops",
-                    "bytes": len(model_bytes),
-                },
-                {
-                    "bucket": wasabi_bucket,
-                    "staging_key": mk,
-                    "target_key": f"training/{tjob}/classifier/metrics.json",
-                    "bytes": len(metrics_bytes),
-                },
-            ]
-        )
-        return {"training_job_id": tjob, "metrics": {"accuracy": 0.95}}, promotions
 
     raise BadSample(f"unhandled kind {kind}")
 

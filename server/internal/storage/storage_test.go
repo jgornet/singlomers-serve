@@ -126,6 +126,23 @@ func TestT15ObjectStoreRoutingSignerMultipartPromoteAndRangeNpy(t *testing.T) {
 		t.Fatalf("CompleteMultipart failed: %v", err)
 	}
 
+	// AbortMultipart drops an open upload of the attempt, twice with no fault, and no upload of another prefix (T23).
+	open, err := obj.SignJobKey(ctx, job, "singlomers-gke", "MP_INIT", stagingKey, 0, "")
+	if err != nil || fake.OpenUploads() != 1 {
+		t.Fatalf("MP_INIT: %v, %d open uploads", err, fake.OpenUploads())
+	}
+	if err := obj.AbortMultipart(ctx, job, "singlomers-gke", "cpu-jobs/"+jobID.String()+"/a2/out/x", open.UploadID); !errors.Is(err, storage.ErrKeyOutOfScope) {
+		t.Fatalf("abort in the prefix of another attempt got %v, want ErrKeyOutOfScope", err)
+	}
+	for range 2 {
+		if err := obj.AbortMultipart(ctx, job, "singlomers-gke", stagingKey, open.UploadID); err != nil {
+			t.Fatalf("AbortMultipart: %v", err)
+		}
+	}
+	if fake.OpenUploads() != 0 {
+		t.Fatalf("%d uploads stay open", fake.OpenUploads())
+	}
+
 	// Promote staged object to canonical key; reject invalid target.
 	if err := obj.PromoteObject(ctx, "singlomers-gke", stagingKey, "evil/path.h5ad", 10); !errors.Is(err, storage.ErrInvalidTarget) {
 		t.Fatalf("invalid target got %v, want ErrInvalidTarget", err)
