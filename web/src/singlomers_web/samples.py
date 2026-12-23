@@ -485,6 +485,70 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def preprocess_file(
+    parent: Path,
+    parent_name: str,
+    raw_layers: list[str],
+    payload: dict,
+    target_vocab: list | None,
+    *,
+    max_nnz: int,
+    out: Path,
+) -> dict:
+    """Run Preprocess & QC on the file of a raw sample, with no Store.
+
+    A dry run writes nothing and returns {"dry_run": True, "report": ...}. A run writes `out` and returns the name that
+    the derived sample asks for, and its provenance.
+
+    Raises:
+        BadSample: A field of the payload is not valid.
+        TooLarge: The matrix has more than `max_nnz` stored values.
+        ValueError: The pipeline refuses the input, for example when 0 cells pass.
+    """
+    preset = payload.get("preset") or "custom"
+    if preset != "custom" and preset not in QC_PRESETS:
+        raise BadSample(f"unknown preset {preset!r}; the presets are {sorted(QC_PRESETS)} and custom")
+    qc = _merge_config(QC_PRESETS.get(preset, QCConfig()), payload.get("qc") or {}, "qc")
+    norm = _merge_config(NormalizationConfig(), payload.get("normalization") or {}, "normalization")
+    if norm.assume_scale is not None:
+        raise BadSample("assume_scale is a setting of the command line python -m singlomers.data.preprocessing")
+    coordinates_key = payload.get("coordinates_key") or "spatial"
+    if qc.layer is not None and qc.layer not in raw_layers:
+        raise BadSample(f"unknown raw layer {qc.layer!r}; valid: {raw_layers}")
+    nnz = _stored_values(parent, qc.layer)
+    if nnz > max_nnz:
+        raise TooLarge(
+            f"the matrix has {nnz} stored values, and the limit is {max_nnz}; "
+            "run `python -m singlomers.data.preprocessing` on the file and upload its output"
+        )
+    try:
+        adata = read_h5ad_slots(parent, layer=qc.layer, coordinates_key=coordinates_key)
+    except KeyError as error:
+        raise BadSample(str(error)) from error
+    arguments = {
+        "coordinates_key": coordinates_key,
+        "sample_key": payload.get("sample_key") or None,
+        "gene_id_column": payload.get("gene_key") or None,
+        "target_gene_vocabulary": target_vocab,
+        "target_model_name": payload.get("target_model") or None,
+    }
+    if payload.get("dry_run"):
+        return {"dry_run": True, "report": estimate_preprocess_impact(adata, qc, norm, **arguments).to_dict()}
+    out_adata, report = preprocess_adata(adata, qc, norm, **arguments)
+    del adata
+    out_adata.write_h5ad(out)
+    provenance = {
+        "preset": preset,
+        "qc": dataclasses.asdict(qc),
+        "normalization": dataclasses.asdict(norm),
+        "target_model": payload.get("target_model") or None,
+        "report": report.to_dict(),
+        "parent_name": parent_name,
+    }
+    name = str(payload.get("name") or "").strip() or f"{Path(parent_name).stem} ({preset})"
+    return {"name": name, "preprocessing": provenance}
+
+
 def preprocess_sample(
     settings: Settings, store: Store, parent_row: dict, payload: dict, target_vocab: list | None
 ) -> dict:
@@ -498,42 +562,35 @@ def preprocess_sample(
     """
     if parent_row["source"] not in RAW_SOURCES:
         raise BadSample("Preprocess & QC runs only on raw uploaded samples (h5ad or xenium)")
-    preset = payload.get("preset") or "custom"
-    if preset != "custom" and preset not in QC_PRESETS:
-        raise BadSample(f"unknown preset {preset!r}; the presets are {sorted(QC_PRESETS)} and custom")
-    qc = _merge_config(QC_PRESETS.get(preset, QCConfig()), payload.get("qc") or {}, "qc")
-    norm = _merge_config(NormalizationConfig(), payload.get("normalization") or {}, "normalization")
-    if norm.assume_scale is not None:
-        raise BadSample("assume_scale is a setting of the command line python -m singlomers.data.preprocessing")
-    summary = json.loads(parent_row["summary"])
-    coordinates_key = payload.get("coordinates_key") or "spatial"
-    if qc.layer is not None and qc.layer not in (summary.get("raw_layers") or []):
-        raise BadSample(f"unknown raw layer {qc.layer!r}; valid: {summary.get('raw_layers') or []}")
-    parent_path = settings.data_dir / "samples" / parent_row["id"] / "sample.h5ad"
-    nnz = _stored_values(parent_path, qc.layer)
-    if nnz > settings.max_preprocess_nnz:
-        raise TooLarge(
-            f"the matrix has {nnz} stored values, and the limit is {settings.max_preprocess_nnz}; "
-            "run `python -m singlomers.data.preprocessing` on the file and upload its output"
-        )
-    try:
-        adata = read_h5ad_slots(parent_path, layer=qc.layer, coordinates_key=coordinates_key)
-    except KeyError as error:
-        raise BadSample(str(error)) from error
-    arguments = {
-        "coordinates_key": coordinates_key,
-        "sample_key": payload.get("sample_key") or None,
-        "gene_id_column": payload.get("gene_key") or None,
-        "target_gene_vocabulary": target_vocab,
-        "target_model_name": payload.get("target_model") or None,
-    }
-    if payload.get("dry_run"):
-        return {"dry_run": True, "report": estimate_preprocess_impact(adata, qc, norm, **arguments).to_dict()}
-    if used_bytes(settings.data_dir) >= settings.max_data_bytes:
+    if not payload.get("dry_run") and used_bytes(settings.data_dir) >= settings.max_data_bytes:
         raise DataFull(f"the data directory is at its limit of {settings.max_data_bytes} bytes")
-    out_adata, report = preprocess_adata(adata, qc, norm, **arguments)
-    del adata
-    return _persist_derived_sample(settings, store, parent_row, payload, preset, qc, norm, out_adata, report)
+    temp = settings.data_dir / "tmp" / f"{uuid.uuid4().hex}.h5ad"
+    temp.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        result = preprocess_file(
+            settings.data_dir / "samples" / parent_row["id"] / "sample.h5ad",
+            parent_row["name"],
+            json.loads(parent_row["summary"]).get("raw_layers") or [],
+            payload,
+            target_vocab,
+            max_nnz=settings.max_preprocess_nnz,
+            out=temp,
+        )
+        if payload.get("dry_run"):
+            return result
+        sample_id = _sha256_file(temp)[:16]
+        return store_sample_file(
+            settings,
+            store,
+            sample_id,
+            temp,
+            unique_display_name(store, result["name"], sample_id),  # the same content keeps its row
+            "preprocessed",
+            parent_sample_id=parent_row["id"],
+            preprocessing=result["preprocessing"],
+        )
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def unique_display_name(store: Store, name: str, sample_id: str) -> str:
@@ -550,33 +607,3 @@ def unique_display_name(store: Store, name: str, sample_id: str) -> str:
     while f"{name} (#{k})" in used:  # bounded: at most len(used) + 1 tries
         k += 1
     return f"{name} (#{k})"
-
-
-def _persist_derived_sample(settings, store, parent_row, payload, preset, qc, norm, out_adata, report) -> dict:
-    temp = settings.data_dir / "tmp" / f"{uuid.uuid4().hex}.h5ad"
-    temp.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        out_adata.write_h5ad(temp)
-        sample_id = _sha256_file(temp)[:16]
-        name = str(payload.get("name") or "").strip() or f"{Path(parent_row['name']).stem} ({preset})"
-        name = unique_display_name(store, name, sample_id)  # the same content keeps its row (store_sample_file)
-        provenance = {
-            "preset": preset,
-            "qc": dataclasses.asdict(qc),
-            "normalization": dataclasses.asdict(norm),
-            "target_model": payload.get("target_model") or None,
-            "report": report.to_dict(),
-            "parent_name": parent_row["name"],
-        }
-        return store_sample_file(
-            settings,
-            store,
-            sample_id,
-            temp,
-            name,
-            "preprocessed",
-            parent_sample_id=parent_row["id"],
-            preprocessing=provenance,
-        )
-    finally:
-        temp.unlink(missing_ok=True)

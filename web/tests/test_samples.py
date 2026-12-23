@@ -130,10 +130,9 @@ def test_spatial_first_auto_keys_and_display_suffix(tmp_path: Path) -> None:
     """T1: "spatial" comes before "X_umap", "auto" resolves per sample, and a used derived name gets (#2)."""
     import pandas as pd
     import scipy.sparse
-    from singlomers.data.preprocessing import NormalizationConfig, QCConfig, preprocess_adata
 
     from singlomers_web.runs import input_options
-    from singlomers_web.samples import _persist_derived_sample, unique_display_name
+    from singlomers_web.samples import preprocess_sample, unique_display_name
     from singlomers_web.store import Store
 
     path = make_h5ad(tmp_path / "umap.h5ad")
@@ -162,7 +161,8 @@ def test_spatial_first_auto_keys_and_display_suffix(tmp_path: Path) -> None:
         )
         parent = store.one("SELECT * FROM samples WHERE id = 'parent'")
         rng = np.random.default_rng(0)
-        made = []
+        made, source = [], data / "samples" / "parent" / "sample.h5ad"
+        source.parent.mkdir(parents=True)
         for seed in range(3):
             counts = rng.poisson(4.0 + seed, size=(60, 6)).astype(np.float32) + 1.0
             raw = anndata.AnnData(
@@ -171,9 +171,8 @@ def test_spatial_first_auto_keys_and_display_suffix(tmp_path: Path) -> None:
                 var=pd.DataFrame(index=[f"ENSG{i:011d}" for i in range(6)]),
                 obsm={"spatial": rng.random((60, 2)).astype(np.float32)},
             )
-            qc, norm = QCConfig(min_counts=0), NormalizationConfig()
-            out, report = preprocess_adata(raw, qc, norm)
-            made.append(_persist_derived_sample(settings, store, parent, {}, "custom", qc, norm, out, report))
+            raw.write_h5ad(source)
+            made.append(preprocess_sample(settings, store, parent, {"qc": {"min_counts": 0}}, None))
         assert [m["name"] for m in made] == ["raw (custom)", "raw (custom) (#2)", "raw (custom) (#3)"]
         assert len({m["id"] for m in made}) == 3
         # The same content keeps its row and its name; the existing rows do not change.

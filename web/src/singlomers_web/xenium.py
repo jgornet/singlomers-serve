@@ -9,6 +9,7 @@ import shutil
 import stat
 import tarfile
 import zipfile
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
 import anndata
@@ -17,7 +18,7 @@ import numpy as np
 import pandas as pd
 from scipy.sparse import csc_matrix
 
-from singlomers_web.samples import BadSample, TooLarge, store_sample_file
+from singlomers_web.samples import BadSample, TooLarge, format_sample, store_sample_file
 from singlomers_web.settings import Settings
 from singlomers_web.store import Store
 
@@ -120,31 +121,39 @@ def convert(files: dict[str, Path], min_counts: int) -> tuple[anndata.AnnData, d
     return adata, conversion
 
 
+def convert_archive(
+    archive: Path, work: Path, limit: int, min_counts: int, known: Callable[[str], bool] | None = None
+) -> tuple[str, Path, dict | None]:
+    """Extract and convert a Xenium archive in the directory `work`, with no Store.
+
+    Return (the SHA-256 of the content and of `min_counts`, the .h5ad file, the conversion). When `known` accepts the
+    SHA-256, the sample exists already: there is no file, and the conversion is None.
+    """
+    files, hashes = members(archive, work, limit)
+    sha = hashlib.sha256(f"{hashes[MEMBERS[0]]}:{hashes[MEMBERS[1]]}:{min_counts}".encode()).hexdigest()
+    converted = work / "converted.h5ad"
+    if known is not None and known(sha):
+        return sha, converted, None
+    adata, conversion = convert(files, min_counts)
+    adata.write_h5ad(converted)
+    os.chmod(converted, 0o600)
+    return sha, converted, conversion
+
+
 def add_xenium(settings: Settings, store: Store, archive: Path, sha: str, name: str, min_counts: int) -> dict:
     """Extract, convert, deduplicate, and store a Xenium archive."""
+
+    def existing(content: str) -> dict | None:
+        return store.one("SELECT * FROM samples WHERE id = ?", content[:16])
+
     work = settings.data_dir / "tmp" / f"xenium-{secrets.token_hex(8)}"
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        files, hashes = members(archive, work, settings.max_upload_bytes)
-        content_key = f"{hashes[MEMBERS[0]]}:{hashes[MEMBERS[1]]}:{min_counts}"
-        sample_id = hashlib.sha256(content_key.encode()).hexdigest()[:16]
-        existing = store.one("SELECT * FROM samples WHERE id = ?", sample_id)
-        if existing is not None:
-            from singlomers_web.samples import format_sample
-
-            return format_sample(store, existing)
-        adata, conversion = convert(files, min_counts)
-        converted = work / "converted.h5ad"
-        adata.write_h5ad(converted)
-        os.chmod(converted, 0o600)
-        return store_sample_file(
-            settings,
-            store,
-            sample_id,
-            converted,
-            name,
-            source="xenium",
-            conversion=conversion,
+        content, converted, conversion = convert_archive(
+            archive, work, settings.max_upload_bytes, min_counts, lambda content: existing(content) is not None
         )
+        if conversion is None:
+            return format_sample(store, existing(content))
+        return store_sample_file(settings, store, content[:16], converted, name, source="xenium", conversion=conversion)
     finally:
         shutil.rmtree(work, ignore_errors=True)
