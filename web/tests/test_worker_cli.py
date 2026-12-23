@@ -551,3 +551,19 @@ def test_t14_offline_backfill_samples_runs_and_reclustered_batches(tmp_path: Pat
     (data_dir / "batches" / "10" / "cluster.bin").write_bytes(b"\x01\x00\x00\x00")
     c2 = worker_cli.backfill_offline(db_path, data_dir, FakeGCS(), "singlomers-gke-hot", changed_since=cutoff)
     assert c2 == {"samples": 0, "runs": 0, "batches": 1}
+
+
+def test_t2_labels_with_a_missing_value(lab: Lab) -> None:
+    """A category column with missing values: the manifest stores text, and the derive jobs of 2 tasks end well."""
+    sample = lab.sample("s1", cells=45)
+    key = (COLD, "samples/s1/sample.h5ad")
+    adata = anndata.read_h5ad(io.BytesIO(lab.tr.objects[key]))
+    adata.obs["cell_type"] = adata.obs["cell_type"].where(np.arange(45) % 5 != 0)
+    adata.write_h5ad(lab.tmp / "missing.h5ad")
+    lab.tr.objects[key] = (lab.tmp / "missing.h5ad").read_bytes()
+    manifest, files = worker_cli.build_sample_artifacts(adata, "gen/g")
+    column = manifest["obs"]["cell_type"]
+    assert column["categories"] == ["nan", "type_0", "type_1", "type_2"]
+    assert np.frombuffer(files[column["key"]], "<i4")[:3].tolist() == [0, 2, 3]
+    lab.derive(lab.run(sample, "embedding", embedding(45)))
+    lab.derive(lab.run(sample, "simulation", simulation(lab, sample), num_steps="2"))

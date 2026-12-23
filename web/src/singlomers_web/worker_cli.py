@@ -224,7 +224,7 @@ def build_sample_artifacts(adata: anndata.AnnData, gen_prefix: str) -> tuple[dic
             files[key] = np.ascontiguousarray(ser.to_numpy(dtype=np.float32), dtype="<f4").tobytes()
             obs_meta[str(col_name)] = {"key": key, "dtype": "float32"}
         else:
-            cats = ser.astype(str).tolist()
+            cats = [str(v) for v in ser.tolist()]  # astype(str) of pandas 3 keeps a missing value as a float
             uniq = sorted(set(cats))
             lut = {v: i for i, v in enumerate(uniq)}
             codes = np.array([lut[v] for v in cats], dtype="<i4")

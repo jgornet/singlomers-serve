@@ -8,26 +8,26 @@
 
 As of 2026-12-23. Step numbers are those of the Work plan. The branch is =feat/web-runtime-parity= of =singlomers-serve=, from =d9f47a5=. There is no pull request.
 
-| Step | What                                   | State       |
-|------+----------------------------------------+-------------|
-| 1    | Genes                                  | Done        |
-| 2    | Sample object and columns              | Not started |
-| 3    | Batch defaults, limits and =/api/config= | Not started |
-| 4    | Revocation header                      | Not started |
-| 5    | Run table                              | Not started |
-| 6    | Batch summary and table                | Not started |
-| 7    | Raw archive                            | Not started |
-| 8    | Comparison                             | Not started |
-| 9    | Records and report                     | Not started |
-| 10   | =gene_stats.npy=                         | Not started |
-| 11   | Functions with no store                | Not started |
-| 12   | Specifications and admission           | Not started |
-| 13   | Worker handlers                        | Not started |
-| 14   | Publication of samples                 | Not started |
-| 15   | Training inputs                        | Not started |
-| 16   | Retry delay                            | Not started |
-| 17   | Browser tests                          | Not started |
-| 18   | Release                                | Not started |
+| Step | What                                   | State         |
+|------+----------------------------------------+---------------|
+| 1    | Genes                                  | Done, =7d7371a= |
+| 2    | Sample object and columns              | Done          |
+| 3    | Batch defaults, limits and =/api/config= | Not started   |
+| 4    | Revocation header                      | Not started   |
+| 5    | Run table                              | Not started   |
+| 6    | Batch summary and table                | Not started   |
+| 7    | Raw archive                            | Not started   |
+| 8    | Comparison                             | Not started   |
+| 9    | Records and report                     | Not started   |
+| 10   | =gene_stats.npy=                         | Not started   |
+| 11   | Functions with no store                | Not started   |
+| 12   | Specifications and admission           | Not started   |
+| 13   | Worker handlers                        | Not started   |
+| 14   | Publication of samples                 | Not started   |
+| 15   | Training inputs                        | Not started   |
+| 16   | Retry delay                            | Not started   |
+| 17   | Browser tests                          | Not started   |
+| 18   | Release                                | Not started   |
 
 Not verified:
 
@@ -36,6 +36,8 @@ Not verified:
 ** Where the code differs from the design
 
 - Step 1: the list of matching genes is the new component =web/ui/src/views/GeneMatches.svelte=, so that a test can mount it. The test needs a DOM, so =happy-dom= is a new development dependency.
+- Step 2: a new fault came up. =build_sample_artifacts()= failed for each upload that has a category column with a missing value, because =astype(str)= of pandas 3 keeps the value as a number. The function now uses =str()= for each value, and =test_t2_labels_with_a_missing_value= covers it.
+- Step 2: the =Sample= object also has =storage_bytes= and =artifact_generation= in the list. The golden sample has no slash in the name of an =obs= column, because =anndata= does not write one.
 
 * Summary
 

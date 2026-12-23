@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -25,13 +26,7 @@ const previewPage = 32
 // client reads.
 func (s *HTTPServer) handleListSamples(w http.ResponseWriter, r *http.Request) {
 	compact := r.URL.Query().Get("compact") == "1"
-	rows, err := s.store.Pool().Query(r.Context(), `
-		SELECT s.id, s.name, s.source, COALESCE(s.conversion, ''), s.bytes, s.cells, s.genes,
-		       s.summary, s.storage_bytes, s.parent_sample_id, s.created_at, COUNT(r.id) AS run_count
-		FROM samples s
-		LEFT JOIN runs r ON r.sample_id = s.id
-		GROUP BY s.id
-		ORDER BY s.created_at DESC`)
+	rows, err := s.store.Pool().Query(r.Context(), `SELECT `+sampleColumns+` FROM samples s ORDER BY s.created_at DESC`)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -40,31 +35,12 @@ func (s *HTTPServer) handleListSamples(w http.ResponseWriter, r *http.Request) {
 
 	ids, out := []string{}, []map[string]any{}
 	for rows.Next() {
-		var id, name, source, conv string
-		var bytesSz, storageBytes int64
-		var cells, genes, runCount int
-		var summaryRaw []byte
-		var parentID *string
-		var createdAt time.Time
-		if err := rows.Scan(&id, &name, &source, &conv, &bytesSz, &cells, &genes,
-			&summaryRaw, &storageBytes, &parentID, &createdAt, &runCount); err != nil {
+		var row sampleRow
+		if err := row.scan(rows); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		summary := map[string]any{}
-		_ = json.Unmarshal(summaryRaw, &summary)
-		delete(summary, "preview")
-		item := map[string]any{
-			"id": id, "name": name, "source": source, "bytes": bytesSz, "cells": cells, "genes": genes,
-			"summary": summary, "storage_bytes": storageBytes, "run_count": runCount, "created_at": createdAt,
-		}
-		if conv != "" {
-			item["conversion"] = conv
-		}
-		if parentID != nil {
-			item["parent_sample_id"] = *parentID
-		}
-		ids, out = append(ids, id), append(out, item)
+		ids, out = append(ids, row.id), append(out, formatSampleRow(row))
 	}
 	if err := rows.Err(); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -188,37 +164,29 @@ func (s *HTTPServer) gcsBucketName() string {
 }
 
 func (s *HTTPServer) handleGetSample(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	compact := r.URL.Query().Get("compact") == "1"
-	var name, source, gen string
-	var bytesSz, storageBytes int64
-	var cells, genes int
-	var summaryRaw, previewRaw []byte
-	var createdAt time.Time
-	err := s.store.Pool().QueryRow(r.Context(), `
-		SELECT name, source, bytes, cells, genes, summary, CASE WHEN $2 THEN NULL ELSE preview END,
-		       artifact_generation, storage_bytes, created_at
-		FROM samples WHERE id = $1`, id, compact).Scan(
-		&name, &source, &bytesSz, &cells, &genes, &summaryRaw, &previewRaw, &gen, &storageBytes, &createdAt)
+	sample, err := s.readSample(r.Context(), r.PathValue("id"), r.URL.Query().Get("compact") != "1")
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "unknown sample")
 		return
 	}
-	summary := map[string]any{}
-	_ = json.Unmarshal(summaryRaw, &summary)
-	if !compact && len(previewRaw) > 0 {
-		var pts []any
-		if json.Unmarshal(previewRaw, &pts) == nil {
-			if len(pts) > maxPreviewPoints {
-				pts = pts[:maxPreviewPoints]
-			}
-			summary["preview"] = pts
-		}
+	writeJSON(w, http.StatusOK, sample)
+}
+
+// readSample is the Sample object of 1 row, with its preview if the caller wants it.
+func (s *HTTPServer) readSample(ctx context.Context, id string, preview bool) (map[string]any, error) {
+	var row sampleRow
+	if err := row.scan(s.store.Pool().QueryRow(ctx, `SELECT `+sampleColumns+` FROM samples s WHERE s.id = $1`, id)); err != nil {
+		return nil, err
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"id": id, "name": name, "source": source, "bytes": bytesSz, "cells": cells, "genes": genes,
-		"summary": summary, "artifact_generation": gen, "storage_bytes": storageBytes, "created_at": createdAt,
-	})
+	out := formatSampleRow(row)
+	if !preview {
+		return out, nil
+	}
+	previews, err := s.samplePreviews(ctx, []string{id})
+	if points, ok := previews[id]; ok {
+		out["summary"].(map[string]any)["preview"] = points
+	}
+	return out, err
 }
 
 func (s *HTTPServer) handleDeleteSample(w http.ResponseWriter, r *http.Request) {
@@ -259,11 +227,15 @@ func (s *HTTPServer) handleDownloadSampleFile(w http.ResponseWriter, r *http.Req
 	http.Redirect(w, r, u, http.StatusFound)
 }
 
+// handleSampleColumn serves `x`, `y`, `obs:<name>` and `gene:<id>` as bytes. For 1 release it also serves the older
+// names: a bare obs name gives the stored bytes, and a gene position gives JSON.
 func (s *HTTPServer) handleSampleColumn(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	col := r.PathValue("name")
+	name := r.PathValue("name")
 	var gen string
-	if err := s.store.Pool().QueryRow(r.Context(), `SELECT artifact_generation FROM samples WHERE id = $1`, id).Scan(&gen); err != nil {
+	var summary []byte
+	if err := s.store.Pool().QueryRow(r.Context(), `
+		SELECT artifact_generation, jsonb_build_object('obs', summary->'obs', 'coordinates', summary->'coordinates')
+		FROM samples WHERE id = $1`, r.PathValue("id")).Scan(&gen, &summary); err != nil {
 		writeJSONError(w, http.StatusNotFound, "unknown sample")
 		return
 	}
@@ -272,23 +244,23 @@ func (s *HTTPServer) handleSampleColumn(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusNotFound, "manifest unavailable")
 		return
 	}
-	if entry, ok := man.Obs[col]; ok {
-		raw, err := s.obj.GetBytes(r.Context(), s.obj.GCSBucket(), entry.Key)
-		if err != nil {
-			writeJSONError(w, http.StatusNotFound, err.Error())
-			return
-		}
-		w.Header().Set("Content-Type", "application/octet-stream")
-		_, _ = w.Write(raw)
+	raw, err := export.SampleColumn(r.Context(), s.obj, gen, man, summary, name, r.URL.Query().Get("coordinates_key"))
+	if !errors.Is(err, export.ErrNoColumn) {
+		writeColumn(w, raw, err)
 		return
 	}
-	if geneIdx, err := strconv.Atoi(col); err == nil {
-		vals, err := s.obj.ReadGeneColumn(r.Context(), gen, geneIdx)
+	if entry, ok := man.Obs[name]; ok && name != "x" && name != "y" {
+		raw, err := s.obj.GetBytes(r.Context(), s.obj.GCSBucket(), entry.Key)
+		writeColumn(w, raw, err)
+		return
+	}
+	if position, err := strconv.Atoi(name); err == nil {
+		values, err := s.obj.ReadGeneColumn(r.Context(), gen, position)
 		if err != nil {
 			writeJSONError(w, http.StatusNotFound, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, vals)
+		writeJSON(w, http.StatusOK, values)
 		return
 	}
 	writeJSONError(w, http.StatusNotFound, "unknown column")

@@ -237,7 +237,7 @@ func (s *HTTPServer) Routes() http.Handler {
 	mux.HandleFunc("GET /api/samples/{id}", s.handleGetSample)
 	mux.HandleFunc("DELETE /api/samples/{id}", s.handleDeleteSample)
 	mux.HandleFunc("GET /api/samples/{id}/file", s.handleDownloadSampleFile)
-	mux.HandleFunc("GET /api/samples/{id}/columns/{name}", s.handleSampleColumn)
+	mux.HandleFunc("GET /api/samples/{id}/columns/{name...}", s.handleSampleColumn)
 	mux.HandleFunc("GET /api/samples/{id}/genes", s.handleSampleGenes)
 	mux.HandleFunc("POST /api/samples/{id}/preprocess", s.handlePreprocessSample)
 
