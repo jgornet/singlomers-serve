@@ -257,6 +257,7 @@ func (s *HTTPServer) Routes() http.Handler {
 	mux.HandleFunc("GET /api/runs/{id}/download", s.handleDownloadRunAnnotated)
 	mux.HandleFunc("GET /api/runs/{id}/output", s.handleDownloadRunOutput)
 	mux.HandleFunc("GET /api/runs/{id}/table.csv", s.handleRunTableCSV)
+	mux.HandleFunc("GET /api/runs/{id}/compare", s.handleRunCompare)
 	mux.HandleFunc("GET /api/runs/{id}/records.jsonl", s.handleRunRecordsJSONL)
 	mux.HandleFunc("GET /api/runs/{id}/report.md", s.handleRunReportMD)
 	mux.HandleFunc("GET /api/runs/{id}/view", s.handleRunView)
@@ -276,6 +277,7 @@ func (s *HTTPServer) Routes() http.Handler {
 	mux.HandleFunc("GET /api/batches/{id}/columns/{name}", s.handleBatchColumn)
 	mux.HandleFunc("GET /api/batches/{id}/summary.csv", s.handleBatchSummaryCSV)
 	mux.HandleFunc("GET /api/batches/{id}/table.csv", s.handleBatchTableCSV)
+	mux.HandleFunc("GET /api/batches/{id}/compare", s.handleBatchCompare)
 	mux.HandleFunc("GET /api/batches/{id}/archive.tar", s.handleBatchArchiveTar)
 
 	// Datasets, classifiers, training.

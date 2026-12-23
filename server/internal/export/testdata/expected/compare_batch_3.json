@@ -1,0 +1,445 @@
+{
+ "layer": {
+  "accuracy": 0.0,
+  "cells": 6,
+  "evaluated_samples": 1,
+  "labels": [
+   "B",
+   "L1",
+   "L2",
+   "L3",
+   "T",
+   "T, \"naive\""
+  ],
+  "macro_f1": 0.0,
+  "matrix": [
+   [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    1,
+    0,
+    0,
+    0,
+    0,
+    1
+   ],
+   [
+    1,
+    0,
+    0,
+    0,
+    0,
+    1
+   ],
+   [
+    0,
+    0,
+    0,
+    0,
+    2,
+    0
+   ],
+   [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  ],
+  "obs": "layer",
+  "per_class": [
+   {
+    "f1": 0.0,
+    "label": "B",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "L1",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 2
+   },
+   {
+    "f1": 0.0,
+    "label": "L2",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 2
+   },
+   {
+    "f1": 0.0,
+    "label": "L3",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 2
+   },
+   {
+    "f1": 0.0,
+    "label": "T",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "T, \"naive\"",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   }
+  ],
+  "per_sample": [
+   {
+    "accuracy": 0.0,
+    "cells": 6,
+    "macro_f1": 0.0,
+    "run_id": 7,
+    "sample_id": "odd",
+    "sample_name": "odd sample.h5ad"
+   }
+  ],
+  "skipped_samples": [
+   "two sample.h5ad",
+   "three sample.h5ad"
+  ]
+ },
+ "section": {
+  "accuracy": 0.0,
+  "cells": 5,
+  "evaluated_samples": 1,
+  "labels": [
+   "B",
+   "T",
+   "T, \"naive\"",
+   "a",
+   "b"
+  ],
+  "macro_f1": 0.0,
+  "matrix": [
+   [
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    1,
+    0,
+    1,
+    0,
+    0
+   ],
+   [
+    1,
+    1,
+    1,
+    0,
+    0
+   ]
+  ],
+  "obs": "section",
+  "per_class": [
+   {
+    "f1": 0.0,
+    "label": "B",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "T",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "T, \"naive\"",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "a",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 2
+   },
+   {
+    "f1": 0.0,
+    "label": "b",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 3
+   }
+  ],
+  "per_sample": [
+   {
+    "accuracy": 0.0,
+    "cells": 5,
+    "macro_f1": 0.0,
+    "run_id": 8,
+    "sample_id": "two",
+    "sample_name": "two sample.h5ad"
+   }
+  ],
+  "skipped_samples": [
+   "odd sample.h5ad",
+   "three sample.h5ad"
+  ]
+ },
+ "tumour": {
+  "accuracy": 0.0,
+  "cells": 11,
+  "evaluated_samples": 2,
+  "labels": [
+   "B",
+   "False",
+   "T",
+   "T, \"naive\"",
+   "True"
+  ],
+  "macro_f1": 0.0,
+  "matrix": [
+   [
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    2,
+    0,
+    2,
+    1,
+    0
+   ],
+   [
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    2,
+    0,
+    1,
+    3,
+    0
+   ]
+  ],
+  "obs": "tumour",
+  "per_class": [
+   {
+    "f1": 0.0,
+    "label": "B",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "False",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 5
+   },
+   {
+    "f1": 0.0,
+    "label": "T",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "T, \"naive\"",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "True",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 6
+   }
+  ],
+  "per_sample": [
+   {
+    "accuracy": 0.0,
+    "cells": 6,
+    "macro_f1": 0.0,
+    "run_id": 7,
+    "sample_id": "odd",
+    "sample_name": "odd sample.h5ad"
+   },
+   {
+    "accuracy": 0.0,
+    "cells": 5,
+    "macro_f1": 0.0,
+    "run_id": 8,
+    "sample_id": "two",
+    "sample_name": "two sample.h5ad"
+   }
+  ],
+  "skipped_samples": [
+   "three sample.h5ad"
+  ]
+ },
+ "type": {
+  "accuracy": 0.0909,
+  "cells": 11,
+  "evaluated_samples": 2,
+  "labels": [
+   "B",
+   "NK",
+   "T",
+   "T, \"naive\"",
+   "nan"
+  ],
+  "macro_f1": 0.0714,
+  "matrix": [
+   [
+    0,
+    0,
+    2,
+    2,
+    0
+   ],
+   [
+    1,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    1,
+    0,
+    1,
+    2,
+    0
+   ],
+   [
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    2,
+    0,
+    0,
+    0,
+    0
+   ]
+  ],
+  "obs": "type",
+  "per_class": [
+   {
+    "f1": 0.0,
+    "label": "B",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 4
+   },
+   {
+    "f1": 0.0,
+    "label": "NK",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 1
+   },
+   {
+    "f1": 0.2857,
+    "label": "T",
+    "precision": 0.3333,
+    "recall": 0.25,
+    "support": 4
+   },
+   {
+    "f1": 0.0,
+    "label": "T, \"naive\"",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "nan",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 2
+   }
+  ],
+  "per_sample": [
+   {
+    "accuracy": 0.0,
+    "cells": 6,
+    "macro_f1": 0.0,
+    "run_id": 7,
+    "sample_id": "odd",
+    "sample_name": "odd sample.h5ad"
+   },
+   {
+    "accuracy": 0.2,
+    "cells": 5,
+    "macro_f1": 0.2222,
+    "run_id": 8,
+    "sample_id": "two",
+    "sample_name": "two sample.h5ad"
+   }
+  ],
+  "skipped_samples": [
+   "three sample.h5ad"
+  ]
+ }
+}

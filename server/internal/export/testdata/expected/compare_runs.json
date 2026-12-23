@@ -1,0 +1,575 @@
+{
+ "7/layer": {
+  "accuracy": 0.0,
+  "cells": 6,
+  "labels": [
+   "B",
+   "L1",
+   "L2",
+   "L3",
+   "T",
+   "T, \"naive\""
+  ],
+  "macro_f1": 0.0,
+  "matrix": [
+   [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    0,
+    0,
+    0,
+    0,
+    2,
+    0
+   ],
+   [
+    1,
+    0,
+    0,
+    0,
+    1,
+    0
+   ],
+   [
+    1,
+    0,
+    0,
+    0,
+    0,
+    1
+   ],
+   [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  ],
+  "obs": "layer",
+  "per_class": [
+   {
+    "f1": 0.0,
+    "label": "B",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "L1",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 2
+   },
+   {
+    "f1": 0.0,
+    "label": "L2",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 2
+   },
+   {
+    "f1": 0.0,
+    "label": "L3",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 2
+   },
+   {
+    "f1": 0.0,
+    "label": "T",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "T, \"naive\"",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   }
+  ]
+ },
+ "7/none": {
+  "accuracy": 0.0,
+  "cells": 6,
+  "labels": [
+   "B",
+   "T",
+   "T, \"naive\"",
+   "nan"
+  ],
+  "macro_f1": 0.0,
+  "matrix": [
+   [
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    2,
+    3,
+    1,
+    0
+   ]
+  ],
+  "obs": "none",
+  "per_class": [
+   {
+    "f1": 0.0,
+    "label": "B",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "T",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "T, \"naive\"",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "nan",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 6
+   }
+  ]
+ },
+ "7/tumour": {
+  "accuracy": 0.0,
+  "cells": 6,
+  "labels": [
+   "B",
+   "False",
+   "T",
+   "T, \"naive\"",
+   "True"
+  ],
+  "macro_f1": 0.0,
+  "matrix": [
+   [
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    1,
+    0,
+    2,
+    0,
+    0
+   ],
+   [
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    1,
+    0,
+    1,
+    1,
+    0
+   ]
+  ],
+  "obs": "tumour",
+  "per_class": [
+   {
+    "f1": 0.0,
+    "label": "B",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "False",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 3
+   },
+   {
+    "f1": 0.0,
+    "label": "T",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "T, \"naive\"",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "True",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 3
+   }
+  ]
+ },
+ "7/type": {
+  "accuracy": 0.3333,
+  "cells": 6,
+  "labels": [
+   "B",
+   "T",
+   "T, \"naive\"",
+   "nan"
+  ],
+  "macro_f1": 0.3,
+  "matrix": [
+   [
+    1,
+    0,
+    1,
+    0
+   ],
+   [
+    1,
+    1,
+    0,
+    0
+   ],
+   [
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    0,
+    2,
+    0,
+    0
+   ]
+  ],
+  "obs": "type",
+  "per_class": [
+   {
+    "f1": 0.5,
+    "label": "B",
+    "precision": 0.5,
+    "recall": 0.5,
+    "support": 2
+   },
+   {
+    "f1": 0.4,
+    "label": "T",
+    "precision": 0.3333,
+    "recall": 0.5,
+    "support": 2
+   },
+   {
+    "f1": 0.0,
+    "label": "T, \"naive\"",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "nan",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 2
+   }
+  ]
+ },
+ "8/section": {
+  "accuracy": 0.0,
+  "cells": 5,
+  "labels": [
+   "B",
+   "T",
+   "T, \"naive\"",
+   "a",
+   "b"
+  ],
+  "macro_f1": 0.0,
+  "matrix": [
+   [
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    1,
+    1,
+    0,
+    0,
+    0
+   ],
+   [
+    0,
+    2,
+    1,
+    0,
+    0
+   ]
+  ],
+  "obs": "section",
+  "per_class": [
+   {
+    "f1": 0.0,
+    "label": "B",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "T",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "T, \"naive\"",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "a",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 2
+   },
+   {
+    "f1": 0.0,
+    "label": "b",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 3
+   }
+  ]
+ },
+ "8/tumour": {
+  "accuracy": 0.0,
+  "cells": 5,
+  "labels": [
+   "B",
+   "False",
+   "T",
+   "T, \"naive\"",
+   "True"
+  ],
+  "macro_f1": 0.0,
+  "matrix": [
+   [
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    0,
+    0,
+    1,
+    1,
+    0
+   ],
+   [
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    0,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    1,
+    0,
+    2,
+    0,
+    0
+   ]
+  ],
+  "obs": "tumour",
+  "per_class": [
+   {
+    "f1": 0.0,
+    "label": "B",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "False",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 2
+   },
+   {
+    "f1": 0.0,
+    "label": "T",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "T, \"naive\"",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   },
+   {
+    "f1": 0.0,
+    "label": "True",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 3
+   }
+  ]
+ },
+ "8/type": {
+  "accuracy": 0.4,
+  "cells": 5,
+  "labels": [
+   "B",
+   "NK",
+   "T",
+   "T, \"naive\""
+  ],
+  "macro_f1": 0.3556,
+  "matrix": [
+   [
+    1,
+    0,
+    1,
+    0
+   ],
+   [
+    0,
+    0,
+    1,
+    0
+   ],
+   [
+    0,
+    0,
+    1,
+    1
+   ],
+   [
+    0,
+    0,
+    0,
+    0
+   ]
+  ],
+  "obs": "type",
+  "per_class": [
+   {
+    "f1": 0.6667,
+    "label": "B",
+    "precision": 1.0,
+    "recall": 0.5,
+    "support": 2
+   },
+   {
+    "f1": 0.0,
+    "label": "NK",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 1
+   },
+   {
+    "f1": 0.4,
+    "label": "T",
+    "precision": 0.3333,
+    "recall": 0.5,
+    "support": 2
+   },
+   {
+    "f1": 0.0,
+    "label": "T, \"naive\"",
+    "precision": 0.0,
+    "recall": 0.0,
+    "support": 0
+   }
+  ]
+ }
+}

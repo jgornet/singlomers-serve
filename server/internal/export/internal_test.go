@@ -31,3 +31,12 @@ func LeaderboardStats(t *testing.T, model []json.RawMessage, baseline string) [4
 	}
 	return row.text
 }
+
+// ManyLabels reports a tally with 1 cell for each label.
+func ManyLabels(labels []string) (Comparison, error) {
+	t := tally{}
+	for _, label := range labels {
+		t[[2]string{label, label}] = 1
+	}
+	return t.report("names")
+}

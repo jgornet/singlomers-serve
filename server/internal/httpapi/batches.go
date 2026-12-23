@@ -574,3 +574,17 @@ func (s *HTTPServer) handleBatchArchiveTar(w http.ResponseWriter, r *http.Reques
 		return export.StreamBatchOutputTar(r.Context(), out, s.store, s.obj, batch)
 	})
 }
+
+func (s *HTTPServer) handleBatchCompare(w http.ResponseWriter, r *http.Request) {
+	batch, ok := s.loadBatchExport(w, r)
+	if !ok {
+		return
+	}
+	if batch.Task != "classification" {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("no batch %d of the task classification", batch.ID))
+		return
+	}
+	obs := r.URL.Query().Get("obs")
+	out, err := export.CompareBatch(r.Context(), s.store, s.obj, batch, obs)
+	writeComparison(w, obs, out, err)
+}

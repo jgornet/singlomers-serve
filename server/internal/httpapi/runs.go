@@ -359,6 +359,17 @@ func (s *HTTPServer) handleRunTableCSV(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *HTTPServer) handleRunCompare(w http.ResponseWriter, r *http.Request) {
+	in, err := s.loadRunExportInput(r)
+	if err != nil || in.State != "done" || in.Task != "classification" {
+		writeJSONError(w, http.StatusNotFound, "no classification run "+r.PathValue("id")+" in the state done")
+		return
+	}
+	obs := r.URL.Query().Get("obs")
+	out, err := export.CompareRun(r.Context(), s.store, s.obj, in, obs)
+	writeComparison(w, obs, out, err)
+}
+
 func (s *HTTPServer) handleRunRecordsJSONL(w http.ResponseWriter, r *http.Request) {
 	in, err := s.loadRunExportInput(r)
 	if err != nil {

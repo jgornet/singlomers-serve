@@ -23,9 +23,10 @@ import pandas as pd
 import scipy.sparse
 
 from singlomers_web.app import _iter_table_csv
-from singlomers_web.batch_derive import gene_leaderboard
+from singlomers_web.batch_derive import compare_batch_classification_obs, gene_leaderboard
 from singlomers_web.batches import download_name, iter_batch_summary_csv, iter_batch_table_csv
 from singlomers_web.clamps import sample_genes
+from singlomers_web.derive import compare_classification_obs
 from singlomers_web.runs import ARGUMENTS, TASK_ARGUMENTS
 from singlomers_web.samples import format_sample, sample_column, summarize, write_csc
 from singlomers_web.worker_cli import build_sample_artifacts
@@ -381,6 +382,20 @@ def batch_table_goldens(world: World) -> dict[str, bytes]:
     return out
 
 
+def compare_goldens(world: World) -> dict[str, bytes]:
+    def run(run_id: int, obs: str) -> dict:
+        sample = world.samples[world.runs[run_id]["sample_id"]]
+        return compare_classification_obs(world.settings, world.runs[run_id], sample, obs)
+
+    runs = {f"{r}/{obs}": run(r, obs) for r in (7, 8) for obs in ("type", "tumour")}
+    runs |= {f"7/{obs}": run(7, obs) for obs in ("layer", "none")} | {"8/section": run(8, "section")}
+    batches = {
+        obs: compare_batch_classification_obs(world.settings, 3, world.members(3), obs)
+        for obs in ("type", "tumour", "section", "layer")
+    }
+    return {"expected/compare_runs.json": dumps(runs), "expected/compare_batch_3.json": dumps(batches)}
+
+
 def argument_types() -> dict:
     """The answer of /api/config for the arguments of a run."""
     return {
@@ -398,6 +413,7 @@ def goldens() -> dict[str, bytes]:
         out = sample_goldens(world.settings.data_dir / "samples" / "odd")
         out |= run_table_goldens(world)
         out |= batch_table_goldens(world)
+        out |= compare_goldens(world)
     out |= {f"hot/{key}": raw for key, raw in world.objects.items()}
     out["rows.json"] = dumps(world.rows())
     out["expected/argument_types.json"] = dumps(argument_types())

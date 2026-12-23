@@ -53,6 +53,20 @@ func writeExportError(w http.ResponseWriter, err error) {
 	}
 }
 
+// writeComparison sends the comparison of a run or a batch with the obs column `obs`.
+func writeComparison(w http.ResponseWriter, obs string, out any, err error) {
+	switch {
+	case errors.Is(err, export.ErrNoColumn):
+		writeJSONError(w, http.StatusNotFound, "unknown obs column "+strconv.Quote(obs))
+	case errors.Is(err, export.ErrBadTruth):
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+	case err != nil:
+		writeExportError(w, err)
+	default:
+		writeJSON(w, http.StatusOK, out)
+	}
+}
+
 // readStep reads ?step=. 0 is no step. A bad value has its answer already.
 func readStep(w http.ResponseWriter, r *http.Request) (int, bool) {
 	raw := r.URL.Query().Get("step")
