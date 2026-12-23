@@ -25,7 +25,7 @@ import scipy.sparse
 
 from . import worker_jobs
 from .client import RunFailed
-from .samples import BadSample, TooLarge
+from .samples import BadSample, TooLarge, summarize
 from .training import TrainingError, validate_skops_bytes
 
 RUNTIME_JOB_KINDS = frozenset(
@@ -303,6 +303,7 @@ def dispatch_kind(
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "in.h5ad"
             p.write_bytes(raw_h5ad)
+            summary = summarize(p)  # BadSample for a file that is not a sample
             adata = anndata.read_h5ad(p)
         manifest, files = build_sample_artifacts(adata, gen_prefix)
         total_bytes = 0
@@ -325,7 +326,9 @@ def dispatch_kind(
             "artifact_generation": gen_id,
             "cells": manifest["cells"],
             "genes": manifest["genes"],
+            "bytes": len(raw_h5ad),
             "storage_bytes": total_bytes,
+            "summary": summary,
         }, promotions
 
     if kind == "preprocess_dry_run":
@@ -357,6 +360,10 @@ def dispatch_kind(
             }
         )
         return {
+            "id": cid,  # the web form adds this result to its list of classifiers
+            "name": spec.get("name") or cid,
+            "source": "upload",
+            "base_model": spec.get("base_model") or None,
             "classifier_id": cid,
             "sha256": sha,
             "bytes": len(raw),

@@ -284,6 +284,7 @@ func (s *HTTPServer) Routes() http.Handler {
 	mux.HandleFunc("POST /api/training", s.handleCreateTraining)
 	mux.HandleFunc("POST /api/training/check", s.handleCheckTraining)
 	mux.HandleFunc("GET /api/training/{id}", s.handleGetTraining)
+	mux.HandleFunc("GET /api/training/{id}/agent", s.handleTrainingAgent)
 	mux.HandleFunc("POST /api/training/{id}/cancel", s.handleCancelTraining)
 
 	// Async CPU Jobs polling.
@@ -339,7 +340,7 @@ func (s *HTTPServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		"used_bytes":                used,
 		"uri":                       s.obj != nil,
 		"training_enabled":          true,
-		"training_recipes":          []string{"fine-tune", "als-finetune", "als-pretrain", "classifier-fit"},
+		"training_recipes":          trainingRecipes,
 		"max_gpu_seconds_cap":       43200,
 		"preempt_mode":              "graceful_sigterm",
 		"tasks":                     []string{"embedding", "simulation", "classification"},

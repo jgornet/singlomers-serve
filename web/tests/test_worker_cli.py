@@ -466,6 +466,9 @@ def test_t14_ingest_kinds_and_multipart(lab: Lab, tmp_path: Path) -> None:
         assert result["status"] == "ok" and result["promotions"][0]["target_key"].startswith("samples/")
         columns = json.loads(lab.tr.objects[(HOT, f"gen/{generation}/columns/manifest.json")])
         assert columns["obs"]["cell type with spaces"]["key"].endswith(".bin")
+        summary = result["result"]["summary"]  # the run form reads the checks, and the views read the obs columns
+        assert summary["coordinates"] == ["spatial"] and len(summary["preview"]) == 2 and summary["checks"]
+        assert [c["name"] for c in summary["obs"]] == ["cell type with spaces", "score"]
     assert lab.tr.multipart_completed >= 2
     payload, _ = lab.ok({"kind": "preprocess_dry_run", "input_key": "samples/s1/sample.h5ad"})
     assert payload == {"dry_run": True, "cells_before": 2, "genes_before": 3}

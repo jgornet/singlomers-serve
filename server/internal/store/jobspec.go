@@ -453,6 +453,51 @@ func EmbeddingSourceOf(hyperparams json.RawMessage) EmbeddingSource {
 	return EmbeddingSource{RunID: id("embedding_run_id"), BatchID: id("embedding_batch_id")}
 }
 
+// MaxCPUFitCells is the most cells of a classifier fit on CPU, as Settings.max_cpu_fit_cells of the worker.
+const MaxCPUFitCells = 500_000
+
+// CheckCPUFitSource gives the model and the samples of the embeddings that a CPU fit reads. ErrInvalid tells why the
+// source does not fit: it is not done, not an embedding, has its centre cells, or has too many cells.
+func (s *Store) CheckCPUFitSource(ctx context.Context, source EmbeddingSource) (string, []string, error) {
+	kind, id, table := "run", source.RunID, "runs"
+	members := `SELECT r.sample_id, s.cells FROM runs r JOIN samples s ON s.id = r.sample_id WHERE r.id = $1`
+	if source.BatchID != 0 {
+		kind, id, table = "batch", source.BatchID, "batches"
+		members = `SELECT r.sample_id, s.cells FROM runs r JOIN samples s ON s.id = r.sample_id
+			WHERE r.batch_id = $1 AND r.state = 'done' ORDER BY r.batch_order, r.id`
+	}
+	var model, task, state, centre string
+	err := s.pool.QueryRow(ctx, `SELECT model, task, state, COALESCE(arguments->>'with_centre_cells', '') FROM `+table+` WHERE id = $1`, id).
+		Scan(&model, &task, &state, &centre)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", nil, err
+	}
+	if err != nil || task != "embedding" || state != "done" {
+		return "", nil, fmt.Errorf("%w: embedding_%s_id %d is not a done embedding %s", ErrInvalid, kind, id, kind)
+	}
+	if centre != "false" {
+		return "", nil, fmt.Errorf("%w: a classifier-fit on CPU needs an embedding %s with with_centre_cells=false", ErrInvalid, kind)
+	}
+	rows, err := s.pool.Query(ctx, members, id)
+	if err != nil {
+		return "", nil, err
+	}
+	var samples []string
+	var sample string
+	var cells, total int64
+	if _, err := pgx.ForEachRow(rows, []any{&sample, &cells}, func() error {
+		samples, total = append(samples, sample), total+cells
+		return nil
+	}); err != nil {
+		return "", nil, err
+	}
+	if total > MaxCPUFitCells {
+		return "", nil, fmt.Errorf("%w: the source has %d cells, and the CPU fit takes at most %d; use the GPU classifier-fit",
+			ErrInvalid, total, MaxCPUFitCells)
+	}
+	return model, samples, nil
+}
+
 // SetJobSpec replaces the spec of a job that the caller launches now. It does nothing for another attempt.
 func (s *Store) SetJobSpec(ctx context.Context, j CPUJob, spec json.RawMessage) error {
 	_, err := s.pool.Exec(ctx, `UPDATE cpu_jobs SET spec = $3 WHERE id = $1 AND attempt = $2 AND state = 'launching'`,

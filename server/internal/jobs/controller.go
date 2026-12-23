@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -316,7 +317,15 @@ func (c *JobController) applyResult(ctx context.Context, j store.CPUJob, res sto
 			}
 		}
 	}
-	_, err := c.store.ApplyJobResultCAS(ctx, j.ID, j.Attempt, res, c.domainUpdater(ctx, j, res))
+	stored := res
+	if j.Kind == "ingest" || j.Kind == "preprocess" { // the samples row has the summary with its 20,000 points
+		var payload map[string]json.RawMessage
+		if json.Unmarshal(res.Result, &payload) == nil {
+			delete(payload, "summary")
+			stored.Result, _ = json.Marshal(payload)
+		}
+	}
+	_, err := c.store.ApplyJobResultCAS(ctx, j.ID, j.Attempt, stored, c.domainUpdater(ctx, j, res))
 	return err
 }
 
@@ -404,18 +413,29 @@ func (c *JobController) domainUpdater(ctx context.Context, j store.CPUJob, res s
 				if bytesSz == 0 {
 					bytesSz = storageBytes
 				}
-				summaryRaw, _ := json.Marshal(payload)
+				// The summary of samples.summarize(): obs, coordinates, checks. The preview has its own column.
+				summary, ok := payload["summary"].(map[string]any)
+				if !ok { // a worker of an older release
+					summary = payload
+				}
+				var previewRaw []byte
+				if points, ok := summary["preview"]; ok {
+					previewRaw, _ = json.Marshal(points)
+					delete(summary, "preview")
+				}
+				summaryRaw, _ := json.Marshal(summary)
 				_, err := tx.Exec(ctx, `
-					INSERT INTO samples (id, name, source, bytes, cells, genes, summary, artifact_generation, storage_bytes)
-					VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+					INSERT INTO samples (id, name, source, bytes, cells, genes, summary, artifact_generation, storage_bytes, preview)
+					VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 					ON CONFLICT (id) DO UPDATE SET
 						name = EXCLUDED.name,
 						cells = EXCLUDED.cells,
 						genes = EXCLUDED.genes,
 						summary = EXCLUDED.summary,
+						preview = EXCLUDED.preview,
 						artifact_generation = EXCLUDED.artifact_generation,
 						storage_bytes = EXCLUDED.storage_bytes`,
-					sid, name, src, bytesSz, cells, genes, summaryRaw, gen, storageBytes)
+					sid, name, src, bytesSz, cells, genes, summaryRaw, gen, storageBytes, previewRaw)
 				return err
 			}
 		case "derive_run":
@@ -462,11 +482,58 @@ func (c *JobController) domainUpdater(ctx context.Context, j store.CPUJob, res s
 			return err
 		case "cpu_fit":
 			id, _ := strconv.ParseInt(j.RefID, 10, 64)
-			_, err := tx.Exec(ctx, `UPDATE training_jobs SET state = 'done', finished_at = now() WHERE id = $1`, id)
-			return err
+			return c.finishCPUFit(ctx, tx, id, payload)
+		case "validate_skops":
+			var spec struct {
+				Name      string `json:"name"`
+				BaseModel string `json:"base_model"`
+			}
+			_ = json.Unmarshal(j.Spec, &spec)
+			id, _ := payload["classifier_id"].(string)
+			return upsertClassifier(ctx, tx, payload, classifierRow{
+				Name: cmp.Or(spec.Name, id), Source: "upload", BaseModel: spec.BaseModel,
+				URI: fmt.Sprintf("s3://%s/classifiers/%s/classifier.skops", c.obj.WasabiBucket(), id),
+			})
 		}
 		return nil
 	}
+}
+
+// finishCPUFit registers the classifier of a fit, and stores its model and its metrics on the training job.
+func (c *JobController) finishCPUFit(ctx context.Context, tx pgx.Tx, id int64, payload map[string]any) error {
+	uri := fmt.Sprintf("s3://%s/training/%d/classifier/classifier.skops", c.obj.WasabiBucket(), id)
+	metrics, _ := json.Marshal(payload["metrics"])
+	row := classifierRow{Source: "job", JobID: &id, URI: uri}
+	err := tx.QueryRow(ctx, `
+		UPDATE training_jobs SET state = 'done', finished_at = now(), error = NULL, model_uri = $2, model_sha256 = $3, metrics = $4
+		WHERE id = $1 AND state IN ('queued', 'running') RETURNING name, base_model`, id, uri, payload["sha256"], metrics).
+		Scan(&row.Name, &row.BaseModel)
+	if errors.Is(err, pgx.ErrNoRows) { // the user cancelled the training job
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return upsertClassifier(ctx, tx, payload, row)
+}
+
+type classifierRow struct {
+	Name, Source, BaseModel, URI string
+	JobID                        *int64
+}
+
+// upsertClassifier writes the classifiers row of a verified .skops file, so that a classification run can use it.
+func upsertClassifier(ctx context.Context, tx pgx.Tx, payload map[string]any, row classifierRow) error {
+	classes, _ := json.Marshal(payload["classes"])
+	_, err := tx.Exec(ctx, `
+		INSERT INTO classifiers (id, name, source, job_id, base_model, hidden_size, classes, s3_uri, sha256)
+		VALUES ($1, $2, $3, $4, NULLIF($5, ''), $6, $7, $8, $9)
+		ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, source = EXCLUDED.source, job_id = EXCLUDED.job_id,
+			base_model = EXCLUDED.base_model, hidden_size = EXCLUDED.hidden_size, classes = EXCLUDED.classes,
+			s3_uri = EXCLUDED.s3_uri, sha256 = EXCLUDED.sha256`,
+		payload["classifier_id"], row.Name, row.Source, row.JobID, row.BaseModel, int(numberField(payload, "hidden_size")),
+		classes, row.URI, payload["sha256"])
+	return err
 }
 
 func numberField(m map[string]any, key string) float64 {
