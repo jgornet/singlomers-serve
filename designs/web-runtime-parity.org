@@ -24,8 +24,8 @@ As of 2026-12-23. Step numbers are those of the Work plan. The branch is =feat/w
 | 12   | Specifications and admission           | Done, =93924b4= |
 | 13   | Worker handlers                        | Done, =49beb17= |
 | 14   | Publication of samples                 | Done, =73423ed= |
-| 15   | Training inputs                        | Done          |
-| 16   | Retry delay                            | Not started   |
+| 15   | Training inputs                        | Done, =fc8a825= |
+| 16   | Retry delay                            | Done          |
 | 17   | Browser tests                          | Not started   |
 | 18   | Release                                | Not started   |
 
@@ -50,6 +50,7 @@ Not verified:
 - Step 13: =build_sample_artifacts()= moves to =worker_jobs.py=, because the handlers and the backfill use it. The fake signer of the tests refuses a read that is not in =allowed_reads=. The name =_channels()= of =vocab.py= is now =channels()=.
 - Step 14: =singlomers_get_job= and =singlomers_get_sample= read a job through the same function as =singlomers_preprocess_sample=, so no agent tool gives a preview.
 - Step 15: the total of the request bodies has the limit of 8 GiB of =_upload_inputs()=, with code 413. The signer answers 403 for a refused key and for a bad token. The worker makes a typed failure only of the first, from the text of the error.
+- Step 16: the delay applies to each retryable fault, also a fault with no answer. The jitter only adds time, so a run waits 15 s to 18 s. =POST /api/runs/{id}/retry= still refuses a queued run with 409. A cancel and then a retry removes the delay.
 
 * Summary
 

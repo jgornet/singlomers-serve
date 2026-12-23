@@ -26,6 +26,7 @@ type Config struct {
 	CancelPoll     time.Duration
 	MaxGPUAttempts int
 	GPUWakeBudget  time.Duration // the most wake time of a run: the capacity holds of Switchyard and the delays
+	RetryDelay     time.Duration // the least time before the next attempt after a fault of the model
 	ComputeGrace   time.Duration // the time that a GPU call has after the rest of the wake budget
 	SmokeCutoff    *time.Time
 }
@@ -63,6 +64,9 @@ func New(cfg Config, st *store.Store, obj *storage.ObjectStore, up *upstream.Cli
 	}
 	if cfg.GPUWakeBudget <= 0 {
 		cfg.GPUWakeBudget = 30 * time.Minute
+	}
+	if cfg.RetryDelay <= 0 {
+		cfg.RetryDelay = 15 * time.Second
 	}
 	if cfg.ComputeGrace <= 0 {
 		cfg.ComputeGrace = 10 * time.Minute
@@ -256,7 +260,8 @@ func (q *RunQueue) stopRun(leaderCtx context.Context, run store.Run, unsaved tim
 }
 
 func (q *RunQueue) failRun(run store.Run, status int, message string, retryable bool) {
-	_, _ = q.store.FailOrRetryRunCAS(context.Background(), run.ID, run.DispatchEpoch, status, message, retryable, q.cfg.MaxGPUAttempts)
+	delay := q.cfg.RetryDelay + rand.N(q.cfg.RetryDelay/5+1) // 15 s to 18 s: the runs of an outage do not all come back at once
+	_, _ = q.store.FailOrRetryRunCAS(context.Background(), run.ID, run.DispatchEpoch, status, message, retryable, q.cfg.MaxGPUAttempts, delay)
 }
 
 func (q *RunQueue) dispatchOne(leaderCtx context.Context, run store.Run) {

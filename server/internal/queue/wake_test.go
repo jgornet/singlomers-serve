@@ -101,6 +101,9 @@ func (e *queueEnv) run(sample, task string, waitSeconds float64) int64 {
 // start runs a queue until the returned stop function, which waits for its goroutines.
 func (e *queueEnv) start(cfg queue.Config) (stop func()) {
 	cfg.PollInterval, cfg.CancelPoll = 20*time.Millisecond, 20*time.Millisecond
+	if cfg.RetryDelay == 0 {
+		cfg.RetryDelay = 10 * time.Millisecond // -1 is the default of the program
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); queue.New(cfg, e.st, e.obj, e.up).Run(ctx) }()

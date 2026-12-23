@@ -51,6 +51,7 @@ func (s *Store) ClaimNextRun(ctx context.Context, model string, leaseTTL time.Du
 		LEFT JOIN batches b ON b.id = r.batch_id
 		LEFT JOIN queue_users q ON q.user_key = COALESCE(r.created_by_user_id, 0) AND q.model = r.model
 		WHERE r.model = $1 AND r.state = 'queued' AND r.cancel_requested = FALSE
+		  AND (r.lease_until IS NULL OR r.lease_until <= now())
 		  AND ($2::timestamptz IS NULL OR r.created_at >= $2)
 		ORDER BY COALESCE(q.turn, 0), COALESCE(r.created_by_user_id, 0),
 		         COALESCE(b.turn, r.turn, r.id), COALESCE(r.batch_order, 0), r.id
@@ -179,8 +180,12 @@ func (s *Store) RecoverExpiredRunLeases(ctx context.Context, maxAttempts int, mi
 	return tag.RowsAffected(), err
 }
 
-// FailOrRetryRunCAS queues a run again after a retryable fault, or fails it. The last member that fails ends its batch.
-func (s *Store) FailOrRetryRunCAS(ctx context.Context, runID, epoch int64, status int, errMsg string, retryable bool, maxAttempts int) (bool, error) {
+// FailOrRetryRunCAS queues a run again after a retryable fault, or fails it. A queued run has the time of its next
+// attempt in lease_until: ClaimNextRun does not take it before retryDelay is over, and the other runs of the model
+// continue. The last member that fails ends its batch.
+func (s *Store) FailOrRetryRunCAS(
+	ctx context.Context, runID, epoch int64, status int, errMsg string, retryable bool, maxAttempts int, retryDelay time.Duration,
+) (bool, error) {
 	var changed bool
 	err := s.settleRun(ctx, runID, func(tx pgx.Tx) (bool, error) {
 		var state string
@@ -189,11 +194,11 @@ func (s *Store) FailOrRetryRunCAS(ctx context.Context, runID, epoch int64, statu
 			SET state = CASE WHEN $4 AND attempts < $5 THEN 'queued' ELSE 'failed' END,
 			    status = $3,
 			    error = $6,
-			    lease_until = NULL,
+			    lease_until = CASE WHEN $4 AND attempts < $5 THEN now() + make_interval(secs => $7) END,
 			    finished_at = CASE WHEN $4 AND attempts < $5 THEN NULL ELSE now() END
 			WHERE id = $1 AND state = 'running' AND dispatch_epoch = $2
 			RETURNING state`,
-			runID, epoch, status, retryable, maxAttempts, truncate500(errMsg)).Scan(&state)
+			runID, epoch, status, retryable, maxAttempts, truncate500(errMsg), retryDelay.Seconds()).Scan(&state)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, nil
 		}

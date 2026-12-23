@@ -80,12 +80,12 @@ func TestT11LastMemberAdvancesTheBatch(t *testing.T) {
 
 	// A retryable fault keeps the batch. A terminal fault of the last member derives the done members.
 	id, runs := e.batch("done", "running")
-	if ok, err := e.st.FailOrRetryRunCAS(ctx, runs[1], 1, 502, "x", true, 2); !ok || err != nil {
+	if ok, err := e.st.FailOrRetryRunCAS(ctx, runs[1], 1, 502, "x", true, 2, 0); !ok || err != nil {
 		t.Fatal(ok, err)
 	}
 	e.want(id, "running", 0)
 	e.exec(`UPDATE runs SET state = 'running' WHERE id = $1`, runs[1])
-	if ok, err := e.st.FailOrRetryRunCAS(ctx, runs[1], 1, 503, "x", false, 2); !ok || err != nil {
+	if ok, err := e.st.FailOrRetryRunCAS(ctx, runs[1], 1, 503, "x", false, 2, 0); !ok || err != nil {
 		t.Fatal(ok, err)
 	}
 	e.want(id, "deriving", 1)
@@ -97,7 +97,7 @@ func TestT11LastMemberAdvancesTheBatch(t *testing.T) {
 
 	// No done member: failed, or cancelled when each member was cancelled.
 	id, runs = e.batch("failed", "running")
-	_, _ = e.st.FailOrRetryRunCAS(ctx, runs[1], 1, 400, "x", false, 2)
+	_, _ = e.st.FailOrRetryRunCAS(ctx, runs[1], 1, 400, "x", false, 2, 0)
 	e.want(id, "failed", 0)
 	id, runs = e.batch("queued", "deriving", "waiting")
 	for _, run := range runs {
@@ -139,7 +139,7 @@ func TestT11ConcurrentCompletionsAndCancels(t *testing.T) {
 			go func() { defer wg.Done(); <-start; errs <- f() }()
 		}
 		for _, run := range runs[:5] {
-			launch(func() error { _, err := e.st.FailOrRetryRunCAS(ctx, run, 1, 500, "x", false, 2); return err })
+			launch(func() error { _, err := e.st.FailOrRetryRunCAS(ctx, run, 1, 500, "x", false, 2, 0); return err })
 		}
 		cancel := round%2 == 1
 		if cancel {
