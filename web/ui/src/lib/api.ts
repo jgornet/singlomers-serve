@@ -34,6 +34,25 @@ export async function getJson<T>(path: string, signal?: AbortSignal): Promise<T>
   return (await checked(await (signal ? fetch(`/api${path}`, { signal }) : fetch(`/api${path}`)))).json()
 }
 
+// The rows of a list route that answers {"<key>": [...]}, or a bare array from a server of an older release.
+export function rowsOf<T>(answer: unknown, key: string): T[] {
+  if (Array.isArray(answer)) return answer as T[]
+  const rows = (answer as Record<string, unknown> | null | undefined)?.[key]
+  if (!Array.isArray(rows)) throw new ApiError(500, `The answer of the server has no list "${key}"`)
+  return rows as T[]
+}
+
+export async function getList<T>(path: string, key: string): Promise<T[]> {
+  let answer: unknown
+  try {
+    answer = await getJson<unknown>(path)
+  } catch (cause) {
+    if (cause instanceof ApiError) throw cause
+    throw new ApiError(500, `The answer of ${path} is not JSON`)
+  }
+  return rowsOf<T>(answer, key)
+}
+
 export interface CPUJobStatus<T = unknown> {
   job_id: string
   kind?: string

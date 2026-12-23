@@ -140,7 +140,11 @@
       {/if}
     </td>
     <td class="td text-right tabular-nums">{run.cells != null ? run.cells.toLocaleString() : ''}</td>
-    <td class="td text-right tabular-nums whitespace-nowrap">{fmtSec(run.wait_seconds)}</td>
+    <td
+      class="td text-right tabular-nums whitespace-nowrap"
+      title="Total time to wake the model: the waits, and the requests that the Token Factory held or refused"
+      >{fmtSec(run.wait_seconds)}</td
+    >
     <td class="td text-right tabular-nums whitespace-nowrap">{fmtSec(run.request_seconds)}</td>
     <td class="td text-right tabular-nums whitespace-nowrap">
       {run.output_bytes != null ? formatBytes(run.output_bytes) : ''}

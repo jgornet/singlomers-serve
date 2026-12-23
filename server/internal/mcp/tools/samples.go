@@ -69,13 +69,11 @@ func status(ctx context.Context, d *server.Deps, _ empty) (StatusOut, error) {
 		return out, err
 	}
 	out.ActiveRuns = len(active)
-	var jobs struct {
-		Jobs []map[string]any `json:"jobs"`
-	}
-	if _, err := d.Web.DoJSON(ctx, http.MethodGet, "/api/training", nil, &jobs); err != nil {
+	jobs, err := getList(ctx, d, "/api/training", "jobs")
+	if err != nil {
 		return out, err
 	}
-	for _, j := range jobs.Jobs {
+	for _, j := range jobs {
 		if st, _ := j["state"].(string); st != "done" && st != "failed" && st != "cancelled" {
 			out.ActiveTraining++
 		}

@@ -229,12 +229,16 @@ func (s *HTTPServer) handleRetryRun(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid run id")
 		return
 	}
-	job, err := s.store.RetryRunDeriveTx(r.Context(), id)
+	job, queued, err := s.store.RetryRunTx(r.Context(), id)
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
 	s.wake()
+	if queued {
+		writeJSON(w, http.StatusOK, map[string]any{"id": id, "state": "queued"})
+		return
+	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"id": id, "state": "deriving", "job_id": job.ID.String()})
 }
 

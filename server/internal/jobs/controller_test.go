@@ -128,7 +128,7 @@ func TestT4T7T8T9T13ControllerLanesErrorsDeadlinesStockoutsTTLAndRetry(t *testin
 		t.Fatalf("failed recluster corrupted done run state to %s", runDoneState)
 	}
 
-	// T7d: Container-start DeadlineExceeded fails derive_run with 0 retries, then T13 RetryRunDeriveTx accepts failed and resets flags.
+	// T7d: Container-start DeadlineExceeded fails derive_run with 0 retries, then T13 RetryRunTx accepts failed and resets flags.
 	jDer, _, _ := st.EnqueueCPUJob(ctx, store.EnqueueCPUJobParams{Kind: "derive_run", Lane: "run", RefType: "run", RefID: fmt.Sprintf("%d", runDeriving), Spec: json.RawMessage(`{}`)})
 	_ = ctrl.Reconcile(ctx)
 	started := now.Add(-31 * time.Minute)
@@ -139,9 +139,9 @@ func TestT4T7T8T9T13ControllerLanesErrorsDeadlinesStockoutsTTLAndRetry(t *testin
 	if derState != "failed" {
 		t.Fatalf("expected derive_run deadline failure to mark run failed, got %s", derState)
 	}
-	// T13: RetryRunDeriveTx accepts failed run and resets derive_attempts=0, cancel_requested=false.
-	if _, err := st.RetryRunDeriveTx(ctx, runDeriving); err != nil {
-		t.Fatalf("RetryRunDeriveTx on failed run failed: %v", err)
+	// T13: RetryRunTx accepts failed run and resets derive_attempts=0, cancel_requested=false.
+	if _, _, err := st.RetryRunTx(ctx, runDeriving); err != nil {
+		t.Fatalf("RetryRunTx on failed run failed: %v", err)
 	}
 	var da int
 	var cr bool

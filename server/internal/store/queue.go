@@ -438,40 +438,53 @@ func (s *Store) ClaimCPUJobs(ctx context.Context, caps LaneCaps, minCreatedAt *t
 	return claimed, nil
 }
 
-// RetryRunDeriveTx accepts cancelled or failed runs with an existing GPU output,
-// atomically resets cancel_requested=false and derive_attempts=0, moves state to 'deriving',
-// and enqueues a fresh derive_run Job.
-func (s *Store) RetryRunDeriveTx(ctx context.Context, runID int64) (CPUJob, error) {
+// RetryRunTx starts a cancelled or failed run again. A run with a GPU output only derives its views again: the state
+// becomes 'deriving' and a fresh derive_run job starts. A run with no output goes to the queue with fresh counters, and
+// the returned bool is true. The run of a batch is ErrConflict, because only a retry of the batch derives the cohort.
+func (s *Store) RetryRunTx(ctx context.Context, runID int64) (CPUJob, bool, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return CPUJob{}, err
+		return CPUJob{}, false, err
 	}
 	defer tx.Rollback(ctx)
 
 	var state, outputKey string
+	var batchID *int64
 	err = tx.QueryRow(ctx, `
-		SELECT state, COALESCE(output_key, '') FROM runs WHERE id = $1 FOR UPDATE`, runID).Scan(&state, &outputKey)
+		SELECT state, COALESCE(output_key, ''), batch_id FROM runs WHERE id = $1 FOR UPDATE`, runID).
+		Scan(&state, &outputKey, &batchID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return CPUJob{}, ErrNotFound
+		return CPUJob{}, false, ErrNotFound
 	}
 	if err != nil {
-		return CPUJob{}, err
+		return CPUJob{}, false, err
+	}
+	if batchID != nil {
+		return CPUJob{}, false, fmt.Errorf("%w: run %d is in batch %d; use POST /api/batches/%d/retry", ErrConflict, runID, *batchID, *batchID)
 	}
 	if state != "cancelled" && state != "failed" {
-		return CPUJob{}, fmt.Errorf("%w: run %d is %s, not cancelled or failed", ErrConflict, runID, state)
+		return CPUJob{}, false, fmt.Errorf("%w: run %d is %s, not cancelled or failed", ErrConflict, runID, state)
 	}
 	if outputKey == "" {
-		return CPUJob{}, fmt.Errorf("%w: run %d has no GPU output to re-derive", ErrConflict, runID)
+		_, err := tx.Exec(ctx, `
+			UPDATE runs
+			SET state = 'queued', cancel_requested = FALSE, attempts = 0, wait_seconds = 0, status = NULL, error = NULL,
+			    finished_at = NULL, lease_until = NULL
+			WHERE id = $1`, runID)
+		if err != nil {
+			return CPUJob{}, false, err
+		}
+		return CPUJob{}, true, tx.Commit(ctx)
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE runs
 		SET state = 'deriving', cancel_requested = FALSE, derive_attempts = 0, error = NULL, finished_at = NULL
 		WHERE id = $1`, runID); err != nil {
-		return CPUJob{}, err
+		return CPUJob{}, false, err
 	}
 	deriveSpec, err := s.deriveRunSpec(ctx, tx, runID)
 	if err != nil {
-		return CPUJob{}, err
+		return CPUJob{}, false, err
 	}
 	jobID := uuid.New()
 	var j CPUJob
@@ -491,9 +504,9 @@ func (s *Store) RetryRunDeriveTx(ctx context.Context, runID int64) (CPUJob, erro
 		&j.ContainerStartedAt, &j.FinishedAt,
 	)
 	if err != nil {
-		return CPUJob{}, err
+		return CPUJob{}, false, err
 	}
-	return j, tx.Commit(ctx)
+	return j, false, tx.Commit(ctx)
 }
 
 // CancelRunTx cancels a queued, running, waiting, or deriving run and marks any active cpu_jobs cancelled. A running or

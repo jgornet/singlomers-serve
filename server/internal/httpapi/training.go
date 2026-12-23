@@ -38,10 +38,10 @@ func (s *HTTPServer) handleListDatasets(w http.ResponseWriter, r *http.Request) 
 		}
 		out = append(out, map[string]any{
 			"id": id, "name": name, "s3_uri": s3URI, "nfs_path": nfsPath,
-			"has_manifest": hm, "has_weights": hw, "state": state, "created_at": ca,
+			"has_manifest": hm, "has_weights": hw, "state": state, "ready": state == "ready", "created_at": ca,
 		})
 	}
-	writeJSON(w, http.StatusOK, out)
+	writeJSON(w, http.StatusOK, map[string]any{"datasets": out})
 }
 
 func (s *HTTPServer) handleRegisterDataset(w http.ResponseWriter, r *http.Request) {
@@ -100,7 +100,7 @@ func (s *HTTPServer) handleListClassifiers(w http.ResponseWriter, r *http.Reques
 			"hidden_size": hidden, "classes": classes, "s3_uri": s3URI, "sha256": sha, "created_at": ca,
 		})
 	}
-	writeJSON(w, http.StatusOK, out)
+	writeJSON(w, http.StatusOK, map[string]any{"classifiers": out})
 }
 
 func (s *HTTPServer) handleUploadClassifier(w http.ResponseWriter, r *http.Request) {
@@ -171,7 +171,7 @@ func (s *HTTPServer) handleListTraining(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, out)
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": out})
 }
 
 var trainingRecipes = []string{"fine-tune", "als-finetune", "als-pretrain", "classifier-fit"}

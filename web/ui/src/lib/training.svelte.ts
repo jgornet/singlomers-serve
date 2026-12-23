@@ -1,4 +1,4 @@
-import { getJson, send } from './api'
+import { getList, send } from './api'
 import type {
   Batch,
   ClassifierInfo,
@@ -113,14 +113,14 @@ export function buildPreemptionChart(
 export async function refreshTraining(): Promise<void> {
   stopTrainingPolling()
   try {
-    const [jobsResp, dsResp, clfResp] = await Promise.all([
-      getJson<{ jobs: TrainingJob[] }>('/training'),
-      getJson<{ datasets: DatasetInfo[] }>('/datasets'),
-      getJson<{ classifiers: ClassifierInfo[] }>('/classifiers'),
+    const [jobs, datasets, classifiers] = await Promise.all([
+      getList<TrainingJob>('/training', 'jobs'),
+      getList<DatasetInfo>('/datasets', 'datasets'),
+      getList<ClassifierInfo>('/classifiers', 'classifiers'),
     ])
-    trainingState.jobs = jobsResp.jobs ?? []
-    trainingState.datasets = dsResp.datasets ?? []
-    trainingState.classifiers = clfResp.classifiers ?? []
+    trainingState.jobs = jobs
+    trainingState.datasets = datasets
+    trainingState.classifiers = classifiers
     trainingState.error = ''
   } catch (cause) {
     trainingState.error = cause instanceof Error ? cause.message : String(cause)

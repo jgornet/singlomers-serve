@@ -24,21 +24,17 @@ func listTrainingResources(ctx context.Context, d *server.Deps, _ empty) (Resour
 	if _, err := d.Web.DoJSON(ctx, http.MethodGet, "/api/config", nil, &cfg); err != nil {
 		return ResourcesOut{}, err
 	}
-	var ds struct {
-		Datasets []map[string]any `json:"datasets"`
-	}
-	if _, err := d.Web.DoJSON(ctx, http.MethodGet, "/api/datasets", nil, &ds); err != nil {
+	datasets, err := getList(ctx, d, "/api/datasets", "datasets")
+	if err != nil {
 		return ResourcesOut{}, err
 	}
-	var cl struct {
-		Classifiers []map[string]any `json:"classifiers"`
-	}
-	if _, err := d.Web.DoJSON(ctx, http.MethodGet, "/api/classifiers", nil, &cl); err != nil {
+	classifiers, err := getList(ctx, d, "/api/classifiers", "classifiers")
+	if err != nil {
 		return ResourcesOut{}, err
 	}
 	recipes, _ := cfg["training_recipes"].([]any)
 	enabled, _ := cfg["training_enabled"].(bool)
-	return ResourcesOut{Recipes: recipes, TrainingEnabled: enabled, MaxGPUSecondsCap: cfg["max_gpu_seconds_cap"], Datasets: ds.Datasets, Classifiers: cl.Classifiers}, nil
+	return ResourcesOut{Recipes: recipes, TrainingEnabled: enabled, MaxGPUSecondsCap: cfg["max_gpu_seconds_cap"], Datasets: datasets, Classifiers: classifiers}, nil
 }
 
 // StartTrainingIn is a training job.
@@ -96,17 +92,15 @@ var jobSummaryKeys = []string{"id", "name", "recipe", "base_model", "state", "cl
 
 func getTraining(ctx context.Context, d *server.Deps, in GetTrainingIn) (GetTrainingOut, error) {
 	if in.JobID == nil {
-		var raw struct {
-			Jobs []map[string]any `json:"jobs"`
-		}
-		if _, err := d.Web.DoJSON(ctx, http.MethodGet, "/api/training", nil, &raw); err != nil {
-			return GetTrainingOut{}, err
-		}
-		page, err := pageOf(raw.Jobs, in.Limit, in.Offset)
+		jobs, err := getList(ctx, d, "/api/training", "jobs")
 		if err != nil {
 			return GetTrainingOut{}, err
 		}
-		out := GetTrainingOut{Total: len(raw.Jobs), Jobs: make([]map[string]any, 0, len(page))}
+		page, err := pageOf(jobs, in.Limit, in.Offset)
+		if err != nil {
+			return GetTrainingOut{}, err
+		}
+		out := GetTrainingOut{Total: len(jobs), Jobs: make([]map[string]any, 0, len(page))}
 		for _, j := range page {
 			item := map[string]any{}
 			for _, k := range jobSummaryKeys {

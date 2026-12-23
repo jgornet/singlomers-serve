@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Play, Plus, Upload, X } from 'lucide-svelte'
-  import { getJson, send, uploadClassifierSkops } from '../lib/api'
+  import { getJson, getList, send, uploadClassifierSkops } from '../lib/api'
   import { levelClass, needsPreprocess, preprocessSource, preprocessTargets, replaceSelection } from '../lib/checks'
   import {
     buildClampSpec,
@@ -217,12 +217,14 @@
   }
 
   $effect(() => {
-    getJson<{ classifiers: ClassifierInfo[] }>('/classifiers')
-      .then((res) => {
-        classifiers = res.classifiers ?? []
+    getList<ClassifierInfo>('/classifiers', 'classifiers')
+      .then((list) => {
+        classifiers = list
         if (!classifierId && classifiers.length > 0) classifierId = classifiers[0].id
       })
-      .catch(() => {})
+      .catch((cause) => {
+        clfUploadError = `The classifiers did not load: ${cause instanceof Error ? cause.message : String(cause)}`
+      })
     getJson<Sample[]>('/samples')
       .then((list) => {
         samples = list

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   buildPreemptionChart,
   canDeleteJob,
@@ -6,8 +6,11 @@ import {
   compatibleClassifiers,
   defaultBudgetSeconds,
   is1BBaseModel,
+  refreshTraining,
   showsSampleChecklist,
   sourceId,
+  stopTrainingPolling,
+  trainingState,
 } from '../lib/training.svelte'
 import type { Batch, Run } from '../lib/types'
 
@@ -101,5 +104,36 @@ describe('classifier-fit sources (T20)', () => {
     expect(showsSampleChecklist('classifier-fit', 'batch:3')).toBe(false)
     expect(showsSampleChecklist('fine-tune', '')).toBe(true)
     expect(showsSampleChecklist('als-finetune', '')).toBe(false)
+  })
+})
+
+describe('training store decoders (T15)', () => {
+  afterEach(() => {
+    stopTrainingPolling()
+    vi.restoreAllMocks()
+  })
+
+  const answers = (jobs: unknown, datasets: unknown, classifiers: unknown) =>
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const path = String(input)
+      const body = path.endsWith('/training') ? jobs : path.endsWith('/datasets') ? datasets : classifiers
+      return new Response(JSON.stringify(body), { status: 200 })
+    })
+
+  it('fills the 3 lists from named envelopes and from bare arrays', async () => {
+    answers({ jobs: [{ id: 1, state: 'done' }] }, { datasets: [] }, { classifiers: [{ id: 'c1' }] })
+    await refreshTraining()
+    expect(trainingState.error).toBe('')
+    expect([trainingState.jobs.length, trainingState.datasets.length, trainingState.classifiers.length]).toEqual([1, 0, 1])
+    vi.restoreAllMocks()
+    answers([], [{ id: 'd1' }], [])
+    await refreshTraining()
+    expect([trainingState.jobs.length, trainingState.datasets.length, trainingState.classifiers.length]).toEqual([0, 1, 0])
+  })
+
+  it('shows an error for an answer with no list', async () => {
+    answers({ rows: [] }, { datasets: [] }, { classifiers: [] })
+    await refreshTraining()
+    expect(trainingState.error).toContain('no list "jobs"')
   })
 })

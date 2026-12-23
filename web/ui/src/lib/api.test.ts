@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, column, downloadAnnotated, pollJob, sendOrPoll } from './api'
+import { ApiError, column, downloadAnnotated, getList, pollJob, rowsOf, sendOrPoll } from './api'
 import { cn } from './utils'
 
 function collectSvelte(dir: string): string[] {
@@ -172,5 +172,25 @@ describe('202 Accepted job polling and annotated downloads (T18)', () => {
     ac.abort()
     await expect(promise).rejects.toThrow(/Abort/)
     expect(new ApiError(409, 'conflict').status).toBe(409)
+  })
+})
+
+describe('named list envelopes (T15)', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  it('takes the named list or a bare array, and refuses each other answer', () => {
+    expect(rowsOf({ jobs: [{ id: 1 }] }, 'jobs')).toEqual([{ id: 1 }])
+    expect(rowsOf({ jobs: [] }, 'jobs')).toEqual([])
+    expect(rowsOf([{ id: 2 }], 'jobs')).toEqual([{ id: 2 }])
+    for (const answer of [{ datasets: [] }, { jobs: {} }, { jobs: null }, null, 'text', 3]) {
+      expect(() => rowsOf(answer, 'jobs')).toThrow(ApiError)
+    }
+  })
+
+  it('names the path when the answer is not JSON, and keeps the status of an error answer', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('<html>', { status: 200 }))
+    await expect(getList('/classifiers', 'classifiers')).rejects.toThrow('/classifiers is not JSON')
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('{"error":"no"}', { status: 403 }))
+    await expect(getList('/classifiers', 'classifiers')).rejects.toMatchObject({ status: 403, message: 'no' })
   })
 })
