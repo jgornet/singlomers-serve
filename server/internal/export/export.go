@@ -23,6 +23,7 @@ type RunExportInput struct {
 	Task                     string
 	ArtifactGeneration       string
 	SampleArtifactGeneration string
+	CoordinatesKey           string // the obsm key of x and y
 }
 
 func startLeaseRenewer(ctx context.Context, st *store.Store, lease store.ReaderLease, every time.Duration) func() {
@@ -65,7 +66,8 @@ func readFloat32s(ctx context.Context, obj *storage.ObjectStore, key string) ([]
 	return out, nil
 }
 
-func readInt32s(ctx context.Context, obj *storage.ObjectStore, key string) ([]int32, error) {
+// readCodes reads cluster.bin. The worker writes uint16, and an older release wrote int32.
+func readCodes(ctx context.Context, obj *storage.ObjectStore, key string, cells int) ([]int32, error) {
 	if key == "" {
 		return nil, nil
 	}
@@ -73,10 +75,18 @@ func readInt32s(ctx context.Context, obj *storage.ObjectStore, key string) ([]in
 	if err != nil {
 		return nil, err
 	}
-	n := len(raw) / 4
-	out := make([]int32, n)
-	for i := range n {
-		out[i] = int32(binary.LittleEndian.Uint32(raw[i*4 : i*4+4]))
+	out := make([]int32, cells)
+	switch len(raw) {
+	case cells * 2:
+		for i := range out {
+			out[i] = int32(binary.LittleEndian.Uint16(raw[i*2:]))
+		}
+	case cells * 4:
+		for i := range out {
+			out[i] = int32(binary.LittleEndian.Uint32(raw[i*4:]))
+		}
+	default:
+		return nil, fmt.Errorf("%s has %d bytes for %d cells", key, len(raw), cells)
 	}
 	return out, nil
 }
@@ -126,7 +136,7 @@ func StreamRunTableCSV(ctx context.Context, w io.Writer, st *store.Store, obj *s
 	if err != nil {
 		return err
 	}
-	clusters, err := readInt32s(ctx, obj, genMan.Files["cluster.bin"])
+	clusters, err := readCodes(ctx, obj, genMan.Files["cluster.bin"], len(cellIDs))
 	if err != nil {
 		return err
 	}
@@ -167,7 +177,7 @@ func StreamRunRecordsJSONL(ctx context.Context, w io.Writer, obj *storage.Object
 	if err != nil {
 		return err
 	}
-	clusters, err := readInt32s(ctx, obj, genMan.Files["cluster.bin"])
+	clusters, err := readCodes(ctx, obj, genMan.Files["cluster.bin"], len(cellIDs))
 	if err != nil {
 		return err
 	}

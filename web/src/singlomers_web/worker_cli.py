@@ -220,7 +220,7 @@ def build_sample_artifacts(adata: anndata.AnnData, gen_prefix: str) -> tuple[dic
         ser = adata.obs[col_name]
         key = f"{prefix}/columns/col_{col_idx:04d}.bin"
         col_idx += 1
-        if pd.api.types.is_numeric_dtype(ser):
+        if pd.api.types.is_numeric_dtype(ser) and not pd.api.types.is_bool_dtype(ser):  # as obs_column()
             files[key] = np.ascontiguousarray(ser.to_numpy(dtype=np.float32), dtype="<f4").tobytes()
             obs_meta[str(col_name)] = {"key": key, "dtype": "float32"}
         else:

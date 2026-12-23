@@ -79,6 +79,28 @@ func ParseNpyHeader(raw []byte) (NpyHeader, error) {
 	}, nil
 }
 
+// ReadNpySlice reads the elements [from, to) of a 1-dimensional .npy file on GCS with range reads. It returns their
+// bytes and the size of 1 element.
+func (o *ObjectStore) ReadNpySlice(ctx context.Context, key string, from, to int64) ([]byte, int, error) {
+	head, err := o.ReadRangeGCS(ctx, key, 0, 255) // numpy pads the header of a 1-dimensional array to 128 bytes
+	if err != nil {
+		return nil, 0, err
+	}
+	hdr, err := ParseNpyHeader(head)
+	if err != nil {
+		return nil, 0, err
+	}
+	if hdr.ItemSize == 0 || len(hdr.Shape) != 1 || from < 0 || to <= from || to > hdr.Shape[0] {
+		return nil, 0, fmt.Errorf("%w: elements %d to %d of %s", ErrInvalidNpy, from, to, key)
+	}
+	size := int64(hdr.ItemSize)
+	raw, err := o.ReadRangeGCS(ctx, key, hdr.HeaderBytes+from*size, hdr.HeaderBytes+to*size-1)
+	if err == nil && int64(len(raw)) != (to-from)*size {
+		err = fmt.Errorf("short range read of %s", key)
+	}
+	return raw, hdr.ItemSize, err
+}
+
 // ReadGeneColumn reads a single sparse gene column using HTTP Range GETs on GCS X.csc/*.npy.
 func (o *ObjectStore) ReadGeneColumn(ctx context.Context, sampleGen string, geneIdx int) ([]float32, error) {
 	man, err := o.ReadSampleManifest(ctx, sampleGen)
@@ -113,10 +135,11 @@ func (o *ObjectStore) ReadGeneColumn(ctx context.Context, sampleGen string, gene
 	if err != nil {
 		return nil, err
 	}
-	return scatterFloat32(out, idxRaw, idxItem, valRaw, dataItem)
+	return ScatterFloat32(out, idxRaw, idxItem, valRaw, dataItem)
 }
 
-func scatterFloat32(out []float32, idxRaw []byte, idxItem int, valRaw []byte, dataItem int) ([]float32, error) {
+// ScatterFloat32 puts the values of 1 sparse column at their rows in `out`.
+func ScatterFloat32(out []float32, idxRaw []byte, idxItem int, valRaw []byte, dataItem int) ([]float32, error) {
 	nnz := len(idxRaw) / idxItem
 	if len(valRaw)/dataItem < nnz {
 		return nil, fmt.Errorf("short range read: idx=%d val=%d", nnz, len(valRaw)/dataItem)

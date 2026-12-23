@@ -4,14 +4,15 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/jgornet/singlomers-serve/server/internal/export"
 	"github.com/jgornet/singlomers-serve/server/internal/sanity"
+	"github.com/jgornet/singlomers-serve/server/internal/storage"
 	"github.com/jgornet/singlomers-serve/server/internal/store"
 )
 
@@ -326,9 +327,9 @@ func (s *HTTPServer) loadRunExportInput(r *http.Request) (export.RunExportInput,
 	var in export.RunExportInput
 	in.RunID = id
 	err = s.store.Pool().QueryRow(r.Context(), `
-		SELECT r.model, r.task, r.artifact_generation, s.artifact_generation
+		SELECT r.model, r.task, r.artifact_generation, s.artifact_generation, COALESCE(r.input->>'coordinates_key', '')
 		FROM runs r JOIN samples s ON s.id = r.sample_id WHERE r.id = $1`, id).Scan(
-		&in.Model, &in.Task, &in.ArtifactGeneration, &in.SampleArtifactGeneration)
+		&in.Model, &in.Task, &in.ArtifactGeneration, &in.SampleArtifactGeneration, &in.CoordinatesKey)
 	return in, err
 }
 
@@ -429,43 +430,18 @@ func (s *HTTPServer) handleRunColumn(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "unknown run")
 		return
 	}
-	name := r.PathValue("name")
-	if man, err := s.obj.ReadGenerationManifest(r.Context(), in.ArtifactGeneration); err == nil {
-		for _, cand := range []string{name + ".bin", "columns/" + name + ".bin", name, "columns/" + name} {
-			if key := man.Files[cand]; key != "" {
-				if raw, err := s.obj.GetBytes(r.Context(), s.obj.GCSBucket(), key); err == nil {
-					w.Header().Set("Content-Type", "application/octet-stream")
-					_, _ = w.Write(raw)
-					return
-				}
-			}
-		}
+	raw, err := export.RunColumn(r.Context(), s.obj, in, r.PathValue("name"))
+	writeColumn(w, raw, err)
+}
+
+func writeColumn(w http.ResponseWriter, raw []byte, err error) {
+	switch {
+	case errors.Is(err, export.ErrNoColumn) || errors.Is(err, storage.ErrObjectNotFound):
+		writeJSONError(w, http.StatusNotFound, "column missing")
+	case err != nil:
+		writeJSONError(w, http.StatusBadGateway, "the column cannot be read: "+err.Error())
+	default:
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(raw)
 	}
-	// Fall back to sample manifest for x, y, obs:<col> columns.
-	if sman, err := s.obj.ReadSampleManifest(r.Context(), in.SampleArtifactGeneration); err == nil {
-		if name == "x" || name == "y" {
-			for _, coord := range sman.Obsm {
-				key := coord.XKey
-				if name == "y" {
-					key = coord.YKey
-				}
-				if raw, err := s.obj.GetBytes(r.Context(), s.obj.GCSBucket(), key); err == nil {
-					w.Header().Set("Content-Type", "application/octet-stream")
-					_, _ = w.Write(raw)
-					return
-				}
-				break
-			}
-		}
-		if col, ok := strings.CutPrefix(name, "obs:"); ok {
-			if entry, exists := sman.Obs[col]; exists {
-				if raw, err := s.obj.GetBytes(r.Context(), s.obj.GCSBucket(), entry.Key); err == nil {
-					w.Header().Set("Content-Type", "application/octet-stream")
-					_, _ = w.Write(raw)
-					return
-				}
-			}
-		}
-	}
-	writeJSONError(w, http.StatusNotFound, "column missing")
 }

@@ -349,22 +349,29 @@ func (s *HTTPServer) handleBatchColumn(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "unknown batch")
 		return
 	}
-	man, err := s.obj.ReadGenerationManifest(r.Context(), gen)
+	rows, err := s.store.Pool().Query(r.Context(), `
+		SELECT r.id, r.artifact_generation, s.artifact_generation
+		FROM runs r JOIN samples s ON s.id = r.sample_id WHERE r.batch_id = $1`, id)
 	if err != nil {
-		writeJSONError(w, http.StatusNotFound, "batch manifest unavailable")
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	name := r.PathValue("name")
-	for _, cand := range []string{name + ".bin", "columns/" + name + ".bin", name, "columns/" + name} {
-		if key := man.Files[cand]; key != "" {
-			if raw, err := s.obj.GetBytes(r.Context(), s.obj.GCSBucket(), key); err == nil {
-				w.Header().Set("Content-Type", "application/octet-stream")
-				_, _ = w.Write(raw)
-				return
-			}
+	defer rows.Close()
+	runs := map[int64]export.RunExportInput{}
+	for rows.Next() {
+		var in export.RunExportInput
+		if err := rows.Scan(&in.RunID, &in.ArtifactGeneration, &in.SampleArtifactGeneration); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
 		}
+		runs[in.RunID] = in
 	}
-	writeJSONError(w, http.StatusNotFound, "column missing")
+	if err := rows.Err(); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	raw, err := export.BatchColumn(r.Context(), s.obj, gen, runs, r.PathValue("name"))
+	writeColumn(w, raw, err)
 }
 
 func (s *HTTPServer) handleBatchSummaryCSV(w http.ResponseWriter, r *http.Request) {
