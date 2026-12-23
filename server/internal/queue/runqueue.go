@@ -212,7 +212,7 @@ func (q *RunQueue) dispatchOne(leaderCtx context.Context, run store.Run) {
 		}
 		if leaderCtx.Err() != nil {
 			// Planned leader SIGTERM handover: requeue via epoch CAS without burning an attempt.
-			_, _ = q.store.RequeueRunPlannedCAS(context.Background(), run.ID, run.DispatchEpoch)
+			_, _ = q.store.RequeueRunPlannedCAS(context.Background(), run.ID, run.DispatchEpoch, 0)
 			return
 		}
 		retryable := res.StatusCode == 0 || res.StatusCode >= 500 || res.StatusCode == 429

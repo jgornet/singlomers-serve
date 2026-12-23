@@ -125,25 +125,46 @@ func (s *Store) ClaimNextRun(ctx context.Context, model string, leaseTTL time.Du
 	return &r, nil
 }
 
+// RenewRunLease extends the lease of a run that the leader holds, during a GPU call or during a wake wait.
 func (s *Store) RenewRunLease(ctx context.Context, runID, epoch int64, ttl time.Duration) (bool, error) {
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE runs SET lease_until = $1
-		WHERE id = $2 AND state = 'running' AND dispatch_epoch = $3`,
+		WHERE id = $2 AND state IN ('running', 'waiting') AND dispatch_epoch = $3`,
 		time.Now().UTC().Add(ttl), runID, epoch)
 	return tag.RowsAffected() == 1, err
 }
 
-// RequeueRunPlannedCAS returns a GPU run to 'queued' on planned leader SIGTERM without burning an attempt.
-func (s *Store) RequeueRunPlannedCAS(ctx context.Context, runID, epoch int64) (bool, error) {
+// SetRunWaitingCAS moves a run from running to waiting for a model that has no capacity yet. The epoch and the lease
+// stay. wait_seconds counts the whole wake: postSeconds is the time that Switchyard held the refused call.
+func (s *Store) SetRunWaitingCAS(ctx context.Context, runID, epoch int64, postSeconds float64) (bool, error) {
 	tag, err := s.pool.Exec(ctx, `
-		UPDATE runs
-		SET state = 'queued', attempts = GREATEST(attempts - 1, 0), lease_until = NULL
+		UPDATE runs SET state = 'waiting', wait_seconds = wait_seconds + $3
 		WHERE id = $1 AND state = 'running' AND dispatch_epoch = $2 AND cancel_requested = FALSE`,
-		runID, epoch)
+		runID, epoch, postSeconds)
 	return tag.RowsAffected() == 1, err
 }
 
-// RecoverExpiredRunLeases bumps dispatch_epoch and requeues crashed running runs whose lease expired.
+// ResumeRunCAS moves a run from waiting back to running after a delay of delaySeconds.
+func (s *Store) ResumeRunCAS(ctx context.Context, runID, epoch int64, delaySeconds float64) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE runs SET state = 'running', wait_seconds = wait_seconds + $3
+		WHERE id = $1 AND state = 'waiting' AND dispatch_epoch = $2 AND cancel_requested = FALSE`,
+		runID, epoch, delaySeconds)
+	return tag.RowsAffected() == 1, err
+}
+
+// RequeueRunPlannedCAS returns a GPU run to 'queued' on planned leader SIGTERM without burning an attempt. It adds
+// unsavedWaitSeconds, the part of the wake that no other call wrote, so the next leader keeps the same wake budget.
+func (s *Store) RequeueRunPlannedCAS(ctx context.Context, runID, epoch int64, unsavedWaitSeconds float64) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE runs
+		SET state = 'queued', attempts = GREATEST(attempts - 1, 0), lease_until = NULL, wait_seconds = wait_seconds + $3
+		WHERE id = $1 AND state IN ('running', 'waiting') AND dispatch_epoch = $2 AND cancel_requested = FALSE`,
+		runID, epoch, unsavedWaitSeconds)
+	return tag.RowsAffected() == 1, err
+}
+
+// RecoverExpiredRunLeases bumps dispatch_epoch and requeues crashed running and waiting runs whose lease expired.
 func (s *Store) RecoverExpiredRunLeases(ctx context.Context, maxAttempts int, minCreatedAt *time.Time) (int64, error) {
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE runs
@@ -152,7 +173,7 @@ func (s *Store) RecoverExpiredRunLeases(ctx context.Context, maxAttempts int, mi
 		    finished_at = CASE WHEN attempts >= $1 THEN now() ELSE finished_at END,
 		    dispatch_epoch = dispatch_epoch + 1,
 		    lease_until = NULL
-		WHERE state = 'running' AND lease_until IS NOT NULL AND lease_until < now()
+		WHERE state IN ('running', 'waiting') AND lease_until IS NOT NULL AND lease_until < now()
 		  AND ($2::timestamptz IS NULL OR created_at >= $2)`,
 		maxAttempts, minCreatedAt)
 	return tag.RowsAffected(), err
