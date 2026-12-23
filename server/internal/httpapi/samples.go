@@ -15,51 +15,44 @@ import (
 
 const maxPreviewPoints = 4000
 
-// handleListSamples executes 1 PostgreSQL LEFT JOIN query, caps compact=0 previews at 4,000 points,
-// and omits preview on compact=1.
+// previewPage is the number of samples whose previews are in memory at the same time. 422 samples of production have
+// 41 MB of previews, and a server pod has 512 MiB.
+const previewPage = 32
+
+// handleListSamples reads the rows of all samples, then writes them with the previews of 1 page at a time. A preview
+// stays the JSON text of PostgreSQL, cut to 4,000 points. compact=1 has no preview. No connection is held while the
+// client reads.
 func (s *HTTPServer) handleListSamples(w http.ResponseWriter, r *http.Request) {
 	compact := r.URL.Query().Get("compact") == "1"
 	rows, err := s.store.Pool().Query(r.Context(), `
 		SELECT s.id, s.name, s.source, COALESCE(s.conversion, ''), s.bytes, s.cells, s.genes,
-		       s.summary, CASE WHEN $1 THEN NULL ELSE s.preview END, s.artifact_generation,
-		       s.storage_bytes, s.parent_sample_id, s.preprocessing, s.created_at,
-		       COUNT(r.id) AS run_count
+		       s.summary, s.storage_bytes, s.parent_sample_id, s.created_at, COUNT(r.id) AS run_count
 		FROM samples s
 		LEFT JOIN runs r ON r.sample_id = s.id
 		GROUP BY s.id
-		ORDER BY s.created_at DESC`, compact)
+		ORDER BY s.created_at DESC`)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	defer rows.Close()
 
-	out := []map[string]any{}
+	ids, out := []string{}, []map[string]any{}
 	for rows.Next() {
-		var id, name, source, conv, gen string
+		var id, name, source, conv string
 		var bytesSz, storageBytes int64
 		var cells, genes, runCount int
-		var summaryRaw, previewRaw, preprocRaw []byte
+		var summaryRaw []byte
 		var parentID *string
 		var createdAt time.Time
 		if err := rows.Scan(&id, &name, &source, &conv, &bytesSz, &cells, &genes,
-			&summaryRaw, &previewRaw, &gen, &storageBytes, &parentID, &preprocRaw, &createdAt, &runCount); err != nil {
+			&summaryRaw, &storageBytes, &parentID, &createdAt, &runCount); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		summary := map[string]any{}
 		_ = json.Unmarshal(summaryRaw, &summary)
-		if !compact && len(previewRaw) > 0 {
-			var pts []any
-			if json.Unmarshal(previewRaw, &pts) == nil {
-				if len(pts) > maxPreviewPoints {
-					pts = pts[:maxPreviewPoints]
-				}
-				summary["preview"] = pts
-			}
-		} else {
-			delete(summary, "preview")
-		}
+		delete(summary, "preview")
 		item := map[string]any{
 			"id": id, "name": name, "source": source, "bytes": bytesSz, "cells": cells, "genes": genes,
 			"summary": summary, "storage_bytes": storageBytes, "run_count": runCount, "created_at": createdAt,
@@ -70,9 +63,73 @@ func (s *HTTPServer) handleListSamples(w http.ResponseWriter, r *http.Request) {
 		if parentID != nil {
 			item["parent_sample_id"] = *parentID
 		}
-		out = append(out, item)
+		ids, out = append(ids, id), append(out, item)
 	}
-	writeJSON(w, http.StatusOK, out)
+	if err := rows.Err(); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if compact || len(out) == 0 {
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+
+	for from := 0; from < len(out); from += previewPage {
+		to := min(from+previewPage, len(out))
+		previews, err := s.samplePreviews(r.Context(), ids[from:to])
+		if err != nil {
+			if from == 0 {
+				writeJSONError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			panic(http.ErrAbortHandler) // the status is sent: a broken connection is the only error that a client sees
+		}
+		if from == 0 {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+		}
+		for i := from; i < to; i++ {
+			if preview, ok := previews[ids[i]]; ok {
+				out[i]["summary"].(map[string]any)["preview"] = preview
+			}
+			raw, err := json.Marshal(out[i])
+			if err != nil {
+				panic(http.ErrAbortHandler)
+			}
+			out[i] = nil
+			lead := ","
+			if i == 0 {
+				lead = "["
+			}
+			if _, err := w.Write(append([]byte(lead), raw...)); err != nil {
+				return
+			}
+		}
+	}
+	_, _ = w.Write([]byte("]\n"))
+}
+
+// samplePreviews returns the preview of each sample as JSON text, with no entry for a sample that has none.
+func (s *HTTPServer) samplePreviews(ctx context.Context, ids []string) (map[string]json.RawMessage, error) {
+	rows, err := s.store.Pool().Query(ctx, `
+		SELECT id, CASE WHEN jsonb_array_length(preview) > $2
+		                THEN jsonb_path_query_array(preview, '$[0 to $last]', jsonb_build_object('last', $2::int - 1))
+		                ELSE preview END
+		FROM samples WHERE id = ANY($1) AND jsonb_typeof(preview) = 'array'`, ids, maxPreviewPoints)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]json.RawMessage, len(ids))
+	for rows.Next() {
+		var id string
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, err
+		}
+		out[id] = raw
+	}
+	return out, rows.Err()
 }
 
 // handleUploadSample streams upload bytes directly into Wasabi staging and returns 202 Accepted with job_id.
