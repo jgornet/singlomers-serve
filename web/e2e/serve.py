@@ -11,9 +11,11 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
+from xml.sax.saxutils import escape
 
 import anndata
 import numpy as np
@@ -64,89 +66,156 @@ class _FakeS3Store:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.objects: dict[tuple[str, str], bytes] = {}
+        self.uploads: dict[str, tuple[tuple[str, str], dict[int, bytes]]] = {}
 
 
 def _start_fake_s3(port: int) -> ThreadingHTTPServer:
+    """An S3 stand-in with what the server and the worker use: objects, ranges, copies, lists and multipart uploads."""
     store = _FakeS3Store()
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return
 
-        def _parse_key(self) -> tuple[str, str]:
-            path = urlparse(self.path).path.lstrip("/")
-            parts = path.split("/", 1)
-            return parts[0], (parts[1] if len(parts) > 1 else "")
+        def _target(self) -> tuple[tuple[str, str], dict[str, str]]:
+            url = urlparse(self.path)
+            bucket, _, key = unquote(url.path).lstrip("/").partition("/")
+            query = {name: values[0] for name, values in parse_qs(url.query, keep_blank_values=True).items()}
+            return (bucket, key), query
+
+        def _body(self) -> bytes:
+            length = int(self.headers.get("Content-Length") or 0)
+            return self.rfile.read(length) if length > 0 else b""
+
+        def _answer(self, status: int, body: bytes = b"", headers: dict[str, str] | None = None) -> None:
+            self.send_response(status)
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
+            if status != 204:
+                self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _xml(self, status: int, body: str) -> None:
+            self._answer(status, body.encode(), {"Content-Type": "application/xml"})
+
+        def _missing(self, code: str = "NoSuchKey") -> None:
+            self._xml(404, f"<Error><Code>{code}</Code><Message>not found</Message></Error>")
+
+        def _etag(self, data: bytes) -> str:
+            return f'"{hashlib.md5(data).hexdigest()}"'  # noqa: S324
 
         def do_PUT(self) -> None:  # noqa: N802
-            bucket, key = self._parse_key()
-            copy_src = self.headers.get("x-amz-copy-source")
-            if copy_src:
-                src_parts = copy_src.lstrip("/").split("/", 1)
+            target, query = self._target()
+            data = self._body()
+            source = self.headers.get("x-amz-copy-source")
+            if source:
+                bucket, _, key = unquote(source).lstrip("/").partition("/")
                 with store.lock:
-                    data = store.objects.get((src_parts[0], src_parts[1]), b"")
-                    store.objects[(bucket, key)] = data
-                etag = hashlib.md5(data).hexdigest()  # noqa: S324
-                body = f'<CopyObjectResult><ETag>"{etag}"</ETag></CopyObjectResult>'.encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/xml")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                    found = store.objects.get((bucket, key))
+                if found is None:
+                    self._missing()
+                    return
+                data = found
+                span = self.headers.get("x-amz-copy-source-range")
+                if span:
+                    first, last = span.removeprefix("bytes=").split("-", 1)
+                    data = data[int(first) : int(last) + 1]
+            if "uploadId" in query:
+                with store.lock:
+                    upload = store.uploads.get(query["uploadId"])
+                    if upload is not None:
+                        upload[1][int(query["partNumber"])] = data
+                if upload is None:
+                    self._missing("NoSuchUpload")
+                    return
+            else:
+                with store.lock:
+                    store.objects[target] = data
+            if source:
+                kind = "CopyPartResult" if "uploadId" in query else "CopyObjectResult"
+                self._xml(200, f"<{kind}><ETag>{self._etag(data)}</ETag></{kind}>")
                 return
-            length = int(self.headers.get("Content-Length", "0"))
-            data = self.rfile.read(length) if length > 0 else b""
+            self._answer(200, headers={"ETag": self._etag(data)})
+
+        def do_POST(self) -> None:  # noqa: N802
+            target, query = self._target()
+            self._body()  # the complete call lists each part, and this fake keeps only parts that the caller sent
+            if "uploads" in query:
+                upload_id = uuid.uuid4().hex
+                with store.lock:
+                    store.uploads[upload_id] = (target, {})
+                self._xml(
+                    200,
+                    f"<InitiateMultipartUploadResult><UploadId>{upload_id}</UploadId></InitiateMultipartUploadResult>",
+                )
+                return
             with store.lock:
-                store.objects[(bucket, key)] = data
-            etag = hashlib.md5(data).hexdigest()  # noqa: S324
-            self.send_response(200)
-            self.send_header("ETag", f'"{etag}"')
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+                upload = store.uploads.pop(query.get("uploadId", ""), None)
+                if upload is not None:
+                    data = b"".join(upload[1][number] for number in sorted(upload[1]))
+                    store.objects[target] = data
+            if upload is None:
+                self._missing("NoSuchUpload")
+                return
+            self._xml(
+                200,
+                f"<CompleteMultipartUploadResult><ETag>{self._etag(data)}</ETag></CompleteMultipartUploadResult>",
+            )
+
+        def _list(self, bucket: str, prefix: str) -> None:
+            with store.lock:
+                found = sorted((key, len(data)) for (b, key), data in store.objects.items() if b == bucket)
+            rows = "".join(
+                f"<Contents><Key>{escape(key)}</Key><Size>{size}</Size>"
+                f"<LastModified>{time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime())}</LastModified></Contents>"
+                for key, size in found
+                if key.startswith(prefix)
+            )
+            self._xml(200, f"<ListBucketResult><IsTruncated>false</IsTruncated>{rows}</ListBucketResult>")
 
         def do_GET(self) -> None:  # noqa: N802
-            bucket, key = self._parse_key()
+            target, query = self._target()
+            if not target[1]:
+                self._list(target[0], query.get("prefix", ""))
+                return
             with store.lock:
-                data = store.objects.get((bucket, key))
+                data = store.objects.get(target)
             if data is None:
-                self.send_response(404)
-                self.end_headers()
+                self._missing()
                 return
-            rng_hdr = self.headers.get("Range")
-            if rng_hdr and rng_hdr.startswith("bytes="):
-                start_s, end_s = rng_hdr[6:].split("-", 1)
-                start = int(start_s)
-                end = int(end_s) if end_s else len(data) - 1
-                chunk = data[start : end + 1]
-                self.send_response(206)
-                self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
-                self.send_header("Content-Length", str(len(chunk)))
-                self.end_headers()
-                self.wfile.write(chunk)
+            span = self.headers.get("Range")
+            if span and span.startswith("bytes="):
+                first, last = span[6:].split("-", 1)
+                start = int(first)
+                end = min(int(last) if last else len(data) - 1, len(data) - 1)
+                if start > end:
+                    self._xml(416, "<Error><Code>InvalidRange</Code><Message>out of range</Message></Error>")
+                    return
+                self._answer(206, data[start : end + 1], {"Content-Range": f"bytes {start}-{end}/{len(data)}"})
                 return
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+            self._answer(200, data, {"ETag": self._etag(data)})
 
         def do_HEAD(self) -> None:  # noqa: N802
-            bucket, key = self._parse_key()
+            target, _ = self._target()
             with store.lock:
-                data = store.objects.get((bucket, key))
+                data = store.objects.get(target)
             if data is None:
-                self.send_response(404)
-                self.end_headers()
+                self._answer(404)
                 return
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
+            self._answer(200, data, {"ETag": self._etag(data)})
 
         def do_DELETE(self) -> None:  # noqa: N802
-            bucket, key = self._parse_key()
+            target, query = self._target()
             with store.lock:
-                store.objects.pop((bucket, key), None)
-            self.send_response(204)
-            self.end_headers()
+                if "uploadId" in query:
+                    store.uploads.pop(query["uploadId"], None)
+                else:
+                    store.objects.pop(target, None)
+            self._answer(204)
 
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -262,6 +331,8 @@ def main() -> None:
     os.environ.setdefault("NUMBA_CACHE_DIR", str(tmp / "numba-cache"))
 
     fake = make_fake(key="e2e-key", aliases=("cifm-v1-100m-data-v1-23m",))
+    # The first task call finds no GPU worker, as a scale from zero does. T24 checks that the run waits and then ends.
+    fake.state.script = [(503, {"retry-after": "1"})]
     fake_cfg = uvicorn.Config(fake, host="127.0.0.1", port=fake_port, log_level="warning")
     fake_srv = uvicorn.Server(fake_cfg)
     t = threading.Thread(target=fake_srv.run, daemon=True)
