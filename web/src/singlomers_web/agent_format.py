@@ -21,7 +21,7 @@ import scipy.sparse
 from scipy.spatial import cKDTree
 
 from singlomers_web.derive import run_x_csc
-from singlomers_web.samples import gene_slice, read_csc
+from singlomers_web.samples import gene_slice, read_csc, text_values
 from singlomers_web.settings import Settings
 from singlomers_web.store import Store
 from singlomers_web.training import format_training_job
@@ -183,10 +183,10 @@ def embedding_payload(
     counts, lin_total = np.bincount(cluster, minlength=n_cl), lin_sums.sum(axis=0)
     cat_cols = categorical_obs(obs_df, 4)
     nmi = {
-        sanitize_label(c): round(float(normalized_mutual_info_score(obs_df[c].astype(str), cluster)), 4)
+        sanitize_label(c): round(float(normalized_mutual_info_score(text_values(obs_df[c]), cluster)), 4)
         for c in cat_cols
     }
-    obs_values = {c: obs_df[c].astype(str).to_numpy(dtype=object) for c in cat_cols[:3]}
+    obs_values = {c: text_values(obs_df[c]) for c in cat_cols[:3]}
     items = []
     for cid in range(min(n_cl, 32)):  # the labels are in the order of the size: 0 is the largest cluster
         c_n, out_n = int(counts[cid]), max(1, cells - int(counts[cid]))
@@ -237,7 +237,7 @@ def cell_r_by_obs(cell_r: np.ndarray, obs_df: pd.DataFrame, sample_key: str | No
         names.append(sample_key)
     out = []
     for name in names:  # 4 columns or fewer
-        values = obs_df[name].astype(str).to_numpy(dtype=object)
+        values = text_values(obs_df[name])
         groups = [
             {"value": sanitize_label(v), "cells": int(n), "median_cell_r": median_or_none(cell_r[values == v])}
             for v, n in pd.Series(values).value_counts().head(12).items()
@@ -532,7 +532,7 @@ def build_run_digest(data_dir: Path, run: dict, sample: dict, classifier: dict |
         obs_df = anndata.io.read_elem(h5["obs"])
         xy = np.asarray(h5["obsm"][inp["coordinates_key"]][:, :2], dtype=np.float32)
     sample_key = inp.get("sample_key") if inp.get("sample_key") in obs_df.columns else None
-    sections = obs_df[sample_key].astype(str).to_numpy(dtype=object) if sample_key else None
+    sections = text_values(obs_df[sample_key]) if sample_key else None
     gene_ids = [g["id"] for g in view["genes"]]
     symbols = {g["id"]: g["symbol"] for g in view["genes"] if g.get("symbol")}
     if run["task"] == "embedding":
@@ -917,11 +917,11 @@ def collect_cell_records(
         cols["pred_class"] = np.asarray(view["classification"]["labels"], dtype=object)[cols["pred_class"]]
     sample_key = inp.get("sample_key")
     if sample_key in obs.columns:
-        cols["section"] = obs[sample_key].astype(str).to_numpy(dtype=object)
+        cols["section"] = text_values(obs[sample_key])
     if q.obs_filter:
         if q.obs_filter[0] not in obs.columns:
             raise ValueError(f"unknown obs column {q.obs_filter[0]!r}")
-        cols[f"obs:{q.obs_filter[0]}"] = obs[q.obs_filter[0]].astype(str).to_numpy(dtype=object)
+        cols[f"obs:{q.obs_filter[0]}"] = text_values(obs[q.obs_filter[0]])
     if len(q.genes) > 8:
         raise ValueError("scope=cells takes 8 genes or fewer")
     lookup: dict[str, int] = {}

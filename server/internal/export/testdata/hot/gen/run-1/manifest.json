@@ -1,5 +1,6 @@
 {
  "files": {
+  "agent.json": "gen/run-1/agent.json",
   "columns/cluster.bin": "gen/run-1/columns/cluster.bin",
   "columns/pca_1.bin": "gen/run-1/columns/pca_1.bin",
   "columns/pca_2.bin": "gen/run-1/columns/pca_2.bin",

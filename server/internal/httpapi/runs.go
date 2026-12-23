@@ -333,21 +333,30 @@ func (s *HTTPServer) loadRunExportInput(r *http.Request) (export.RunExportInput,
 	in.RunID = id
 	err = s.store.Pool().QueryRow(r.Context(), `
 		SELECT r.state, r.model, r.task, r.artifact_generation, s.name, s.artifact_generation,
-		       COALESCE(r.input->>'coordinates_key', '')
+		       COALESCE(r.input->>'coordinates_key', ''), COALESCE(r.input->>'sample_key', '')
 		FROM runs r JOIN samples s ON s.id = r.sample_id WHERE r.id = $1`, id).Scan(
 		&in.State, &in.Model, &in.Task, &in.ArtifactGeneration, &in.SampleName, &in.SampleArtifactGeneration,
-		&in.CoordinatesKey)
+		&in.CoordinatesKey, &in.SampleKey)
 	return in, err
 }
 
-func (s *HTTPServer) handleRunTableCSV(w http.ResponseWriter, r *http.Request) {
+// loadDoneRun reads a run in the state done. Another run has its answer already: 404.
+func (s *HTTPServer) loadDoneRun(w http.ResponseWriter, r *http.Request) (export.RunExportInput, bool) {
 	in, err := s.loadRunExportInput(r)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "unknown run")
-		return
+		return in, false
 	}
 	if in.State != "done" {
 		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("no run %d in the state done", in.RunID))
+		return in, false
+	}
+	return in, true
+}
+
+func (s *HTTPServer) handleRunTableCSV(w http.ResponseWriter, r *http.Request) {
+	in, ok := s.loadDoneRun(w, r)
+	if !ok {
 		return
 	}
 	step, ok := readStep(w, r)
@@ -371,23 +380,28 @@ func (s *HTTPServer) handleRunCompare(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *HTTPServer) handleRunRecordsJSONL(w http.ResponseWriter, r *http.Request) {
-	in, err := s.loadRunExportInput(r)
-	if err != nil {
-		writeJSONError(w, http.StatusNotFound, "unknown run")
+	in, ok := s.loadDoneRun(w, r)
+	if !ok {
 		return
 	}
-	w.Header().Set("Content-Type", "application/x-ndjson")
-	_ = export.StreamRunRecordsJSONL(r.Context(), w, s.obj, in)
+	q, err := export.ParseRecordQuery(r.URL.Query())
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	streamExport(w, "application/x-ndjson", "", func(out io.Writer) error {
+		return export.StreamRunRecordsJSONL(r.Context(), out, s.store, s.obj, in, q)
+	})
 }
 
 func (s *HTTPServer) handleRunReportMD(w http.ResponseWriter, r *http.Request) {
-	in, err := s.loadRunExportInput(r)
-	if err != nil {
-		writeJSONError(w, http.StatusNotFound, "unknown run")
+	in, ok := s.loadDoneRun(w, r)
+	if !ok {
 		return
 	}
-	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
-	_ = export.WriteRunReportMD(r.Context(), w, s.obj, in)
+	streamExport(w, "text/markdown; charset=utf-8", "", func(out io.Writer) error {
+		return export.WriteRunReportMD(r.Context(), out, s.store, s.obj, in)
+	})
 }
 
 func (s *HTTPServer) handleRunView(w http.ResponseWriter, r *http.Request) {

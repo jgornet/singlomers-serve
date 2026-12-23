@@ -77,11 +77,13 @@ func goldenRuns(t *testing.T) map[int64]export.RunExportInput {
 	for _, r := range rows.Runs {
 		var input struct {
 			CoordinatesKey string `json:"coordinates_key"`
+			SampleKey      string `json:"sample_key"`
 		}
 		_ = json.Unmarshal([]byte(r.Input), &input)
 		out[r.ID] = export.RunExportInput{
 			RunID: r.ID, Task: r.Task, ArtifactGeneration: fmt.Sprintf("run-%d", r.ID),
-			SampleArtifactGeneration: r.SampleID + "-gen", CoordinatesKey: input.CoordinatesKey,
+			SampleArtifactGeneration: r.SampleID + "-gen", CoordinatesKey: input.CoordinatesKey, SampleKey: input.SampleKey,
+			State: "done",
 		}
 	}
 	return out

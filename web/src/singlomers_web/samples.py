@@ -364,6 +364,11 @@ def normalize(x: csr_matrix) -> csr_matrix:
     return out
 
 
+def text_values(column: pd.Series) -> np.ndarray:
+    """The text of each value. A missing value is "nan": astype(str) of pandas 3 keeps it as a float."""
+    return column.astype(str).fillna("nan").to_numpy(dtype=object)
+
+
 def request_body(
     sample: Path,
     out: Path,
@@ -395,7 +400,7 @@ def request_body(
     if sample_key is not None:
         if sample_key not in obs.columns:
             raise BadSample(f"obs has no column {sample_key!r}")
-        columns[sample_key] = obs[sample_key].astype(str).to_numpy()
+        columns[sample_key] = text_values(obs[sample_key])
     for key in keep_obs_keys or []:
         if key not in obs.columns:
             raise BadSample(f"obs has no column {key!r}")

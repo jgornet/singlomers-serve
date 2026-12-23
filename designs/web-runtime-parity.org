@@ -17,8 +17,8 @@ As of 2026-12-23. Step numbers are those of the Work plan. The branch is =feat/w
 | 5    | Run table                              | Done, =8a28026= |
 | 6    | Batch summary and table                | Done, =67a0cb8= |
 | 7    | Raw archive                            | Done, =35de006= |
-| 8    | Comparison                             | Done          |
-| 9    | Records and report                     | Not started   |
+| 8    | Comparison                             | Done, =12eb65b= |
+| 9    | Records and report                     | Done          |
 | 10   | =gene_stats.npy=                         | Not started   |
 | 11   | Functions with no store                | Not started   |
 | 12   | Specifications and admission           | Not started   |
@@ -42,6 +42,8 @@ Not verified:
 - Step 5: numpy 2.5 writes a =float32= from =1e6= with an exponent, for example =1e+06=. The Go text follows it, so a value of a coordinate table can have an exponent only in the columns with the shortest text.
 - Step 5: the helpers of a download are in the new file =server/internal/httpapi/stream.go=. A table smaller than 64 KiB is complete before its first byte, so a fault in it gives a JSON error.
 - Step 8: a comparison has at most 1,000 labels. More labels give 400, because the matrix has a value for each pair of labels, and a column of cell names has 1 label for each cell. The Python function has no limit.
+- Step 9: =text_values()= of =samples.py= gives the text of an =obs= column in the digest, the records and the request body. =astype(str)= of pandas 3 keeps a missing value as a float, so the digest of an embedding failed for a sample with a missing label. The run then had no =agent.json= and no report.
+- Step 9: a number column of =obs= is stored as =float32=. A filter compares the numbers, so =obs_filter=x:7= and =obs_filter=x:7.0= give the same rows. A section with whole numbers has the text of an integer.
 
 * Summary
 

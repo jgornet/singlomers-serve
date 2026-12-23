@@ -1,5 +1,10 @@
 {
  "files": {
+  "agent.json": "gen/run-10/agent.json",
+  "columns/baseline_cell_r.bin": "gen/run-10/columns/baseline_cell_r.bin",
+  "columns/cell_r.bin": "gen/run-10/columns/cell_r.bin",
+  "columns/neighbours.bin": "gen/run-10/columns/neighbours.bin",
+  "gene_r.npy": "gen/run-10/gene_r.npy",
   "view.json": "gen/run-10/view.json"
  },
  "kind": "run",

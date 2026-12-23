@@ -170,9 +170,4 @@ func TestRunAndBatchColumns(t *testing.T) {
 	if _, err := export.BatchColumn(ctx, obj, "b1", runs, "gene:nope"); !errors.Is(err, export.ErrNoColumn) {
 		t.Errorf("batch gene:nope got %v", err)
 	}
-
-	var table bytes.Buffer // the uint16 codes of cluster.bin
-	if err := export.StreamRunRecordsJSONL(ctx, &table, obj, run); err != nil || !strings.Contains(table.String(), `{"cell_id":"c2","cluster":2}`) {
-		t.Errorf("records: %v %s", err, table.String())
-	}
 }

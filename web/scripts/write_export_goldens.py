@@ -10,11 +10,13 @@ fails when this script gives other bytes.
 from __future__ import annotations
 
 import base64
+import io
 import json
 import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qsl
 
 import anndata
 import h5py
@@ -22,6 +24,12 @@ import numpy as np
 import pandas as pd
 import scipy.sparse
 
+from singlomers_web.agent_format import (
+    build_run_digest,
+    iter_run_records_jsonl,
+    parse_record_query,
+    render_run_markdown,
+)
 from singlomers_web.app import _iter_table_csv
 from singlomers_web.batch_derive import compare_batch_classification_obs, gene_leaderboard
 from singlomers_web.batches import download_name, iter_batch_summary_csv, iter_batch_table_csv
@@ -145,6 +153,12 @@ def sample_goldens(directory: Path) -> dict[str, bytes]:
     }
 
 
+def npy(array: np.ndarray) -> bytes:
+    out = io.BytesIO()
+    np.save(out, array)
+    return out.getvalue()
+
+
 LABELS = ["B", "T", 'T, "naive"']
 
 
@@ -207,30 +221,51 @@ class World:
             for gene, symbol in zip(var.index, symbols, strict=True)
         ]
         view = {"cells": cells, "task": task, "genes": genes}
-        files = {f"columns/{key}.bin": raw for key, raw in getattr(self, task)(run_id, cells, view).items()}
+        folder = self.settings.data_dir / "runs" / str(run_id)
+        folder.mkdir(parents=True)
+        files = getattr(self, task)(run_id, cells, view, folder)
+        files = {name if "." in name else f"columns/{name}.bin": raw for name, raw in files.items()}
         files["view.json"] = json.dumps(view).encode()
-        self.put(self.settings.data_dir / "runs" / str(run_id), f"run-{run_id}", files, "run")
-        self.runs[run_id] = {
+        warnings = [{"level": "warning", "code": "few", "message": "few\ncells"}] if name == "three" else []
+        run = {
             "id": run_id,
             "sample_id": name,
             "batch_id": (run_id + 2) // 3 if run_id < 10 else None,
             "batch_order": (run_id - 1) % 3,
             "model": "cifm-v1",
             "task": task,
-            "input": json.dumps({"coordinates_key": "X_umap" if run_id == 1 else "spatial", "gene_key": "index"}),
+            "input": json.dumps(
+                {
+                    "coordinates_key": "X_umap" if run_id == 1 else "spatial",
+                    "gene_key": "index",
+                    "sample_key": {2: "section", 4: "type"}.get(run_id),
+                }
+            ),
             "arguments": json.dumps({"num_steps": "2"} if task == "simulation" and run_id < 10 else {}),
+            "sanity_report": json.dumps({"passed": True, "checks": warnings}),
+            "created_at": "2026-12-01T10:00:00+00:00",
             "state": "done",
         }
+        self.put(folder, f"run-{run_id}", files, "run")
+        files["agent.json"] = json.dumps(build_run_digest(self.settings.data_dir, run, sample, None)).encode()
+        self.put(folder, f"run-{run_id}", files, "run")
+        self.runs[run_id] = run
 
-    def embedding(self, run_id: int, cells: int, view: dict) -> dict[str, bytes]:
+    def embedding(self, run_id: int, cells: int, view: dict, folder: Path) -> dict[str, bytes]:
         view["clusters"] = {"count": 3, "resolution": 1.0}
         values = np.array(FLOATS, dtype="<f4")
         out = {"cluster": np.resize([0, 2, 1, 0], cells).astype("<u2").tobytes()}
         for i, name in enumerate(("umap_1", "umap_2", "pca_1", "pca_2")):
             out[name] = np.roll(values, -(i * 6 + run_id))[:cells].tobytes()
+        # The files that only the digest reads.
+        np.save(folder / "output.npy", np.arange(cells * 4, dtype=np.float32).reshape(cells, 4) / 8)
+        np.save(folder / "umap.npy", np.arange(cells * 2, dtype=np.float32).reshape(cells, 2))
+        np.save(folder / "pca_var.npy", np.array([0.5, 0.25], np.float32))
+        ring = scipy.sparse.csr_matrix(np.roll(np.eye(cells, dtype=np.float32), 1, axis=0))
+        scipy.sparse.save_npz(folder / "graph.npz", ring)
         return out
 
-    def simulation(self, run_id: int, cells: int, view: dict) -> dict[str, bytes]:
+    def simulation(self, run_id: int, cells: int, view: dict, folder: Path) -> dict[str, bytes]:
         def scores(shift: int) -> list[float | None]:
             values = [0.1234, None, 1.0, -0.05, 0.5, 1e-05, 0.7501, 0.33335]
             return [values[(i * 3 + shift) % len(values)] for i in range(len(view["genes"]))]
@@ -240,13 +275,22 @@ class World:
             view["num_steps"] = 2
             view["gene_r"]["mean"] = [round(0.7 * i + run_id / 7, 4) for i in range(len(view["genes"]))]
             view["steps"] = [{"step": s, "gene_r": {"model": scores(run_id + 4 - 2 * s)}} for s in (1, 2)]
-        return {}
+        gene_r = [view["gene_r"]["model"], view["gene_r"]["baseline"]]
+        cell_r = np.resize(np.array([0.9, np.nan, 0.25, 0.9, -0.125], "<f4"), cells)
+        return {
+            "gene_r.npy": npy(np.array(gene_r, dtype=np.float64).astype("<f4")),
+            "cell_r": cell_r.tobytes(),
+            "baseline_cell_r": np.roll(cell_r, 1).tobytes(),
+            "neighbours": np.resize([3, 0, 12, 40], cells).astype("<u2").tobytes(),
+        }
 
-    def classification(self, run_id: int, cells: int, view: dict) -> dict[str, bytes]:
+    def classification(self, run_id: int, cells: int, view: dict, folder: Path) -> dict[str, bytes]:
         view["classification"] = {"labels": LABELS}
         out = {"pred_class": np.resize([0, 1, 2, 1, 1], cells).astype("<u2").tobytes()}
         for i, name in enumerate(("confidence", "margin", "prob_0", "prob_1", "prob_2")):
             out[name] = (np.arange(cells, dtype="<f4") / 7 + i / 3 + run_id / 1e6).astype("<f4").tobytes()
+        scores = np.resize(np.array([0.5, 0.375, 0.125, 0.25, 0.625], "<f4"), (cells, 3))
+        np.savez(folder / "output.npz", scores=scores, labels=np.array(LABELS))
         return out
 
     def members(self, batch_id: int) -> list[dict]:
@@ -396,6 +440,68 @@ def compare_goldens(world: World) -> dict[str, bytes]:
     return {"expected/compare_runs.json": dumps(runs), "expected/compare_batch_3.json": dumps(batches)}
 
 
+# The queries of records.jsonl by run. Runs 1 and 2 are embeddings, 4, 5 and 10 simulations, and 7 a classification.
+QUERIES = {
+    1: ["", "cluster=0", "cluster=9", "sort=y:desc&limit=2&offset=1", "sort=x", "genes=TP53,g3,G/4&sort=gene:g/4:desc"]
+    + ["bbox=2,3,8,9", "obs_filter=type:T", "obs_filter=layer:L1&cluster=2", "obs_filter=tumour:True", "limit=500"]
+    + ["obs_filter=type:nan", "obs_filter=x:7", "sort=umap_1:asc", "sort=umap_2:desc", "offset=99", "bbox=nan,0,9,9"],
+    2: ["section=b", "sort=section:desc", "obs_filter=section:a&genes=sox2", "bbox=0,0,1.25,1e9"],
+    4: ["", "scope=cells", "scope=cells&section=T", "scope=cells&sort=section:desc", "scope=cells&min_cell_r=0.9"]
+    + ["scope=cells&min_cell_r=-0.2&max_cell_r=0.5&sort=neighbours:desc", "min_mean=0.9", "min_r_model=0.5"]
+    + ["min_delta_r=0", "genes=malat1,g1", "genes=nothing", "sort=symbol:asc", "sort=gene_id:desc&limit=2&offset=1"]
+    + ["sort=delta_r:asc", "sort=r_baseline:desc", "scope=genes&cluster=1"],
+    5: ["sort=mean:desc", "scope=cells&genes=G9"],
+    7: ["", "pred_class=T", 'pred_class=T, "naive"', "min_confidence=0.5&max_confidence=0.9", "max_margin=0.7"]
+    + ["sort=pred_class:desc", "min_confidence=1e400"],
+}
+BAD_QUERIES = {
+    1: ["limit=0", "limit=501", "offset=-1", "limit=x", "cluster=1.5", "scope=other", "sort=nope", "sort=nope:asc"]
+    + ["obs_filter=type", "obs_filter=:T", "obs_filter=nope:1", "bbox=1,2,3", "bbox=1,2,3,x", "genes=nope"]
+    + ["genes=g1,g2,g3,g/4,g:5,g1,g1,g1,g1", "pred_class=T", "section=b", "min_confidence=0.5", "max_margin=1"]
+    + ["min_cell_r=0", "min_cell_r=x"],
+    4: ["scope=cells&cluster=1", "sort=pct:desc", "sort=cell_r:asc", "min_mean=x"],
+}
+
+
+def record_goldens(world: World) -> dict[str, bytes]:
+    def lines(run_id: int, query: str) -> list[dict]:
+        run = world.runs[run_id]
+        parsed = parse_record_query(dict(parse_qsl(query, keep_blank_values=True)))
+        rows = iter_run_records_jsonl(world.settings, run, world.samples[run["sample_id"]], parsed)
+        return [json.loads(line) for line in rows]
+
+    def fault(run_id: int, query: str) -> str:
+        try:
+            lines(run_id, query)
+        except ValueError as error:
+            return str(error)
+        raise AssertionError(f"run {run_id} accepts {query}")
+
+    good = [{"run": r, "query": q, "lines": lines(r, q)} for r, queries in QUERIES.items() for q in queries]
+    bad = [{"run": r, "query": q, "error": fault(r, q)} for r, queries in BAD_QUERIES.items() for q in queries]
+    return {"expected/records.json": dumps(good), "expected/records_bad.json": dumps(bad)}
+
+
+def report_goldens(world: World) -> dict[str, bytes]:
+    """report.md of a digest of each task, of a digest that is cut to its envelope, and of one with long names."""
+
+    def report(digest: dict) -> bytes:
+        return render_run_markdown({**digest, "run": {**digest["run"], "state": "done"}}).encode()
+
+    digests = {run_id: json.loads(world.objects[f"gen/run-{run_id}/agent.json"]) for run_id in world.runs}
+    keep = ("schema", "run", "sample", "anomalies", "artifacts")
+    cut = {**{key: digests[1][key] for key in keep}, "truncated": True}
+    name = "a|b`c\\d \u00e4\u00f6" * 9
+    cluster = {"cells": 10, "spatial": {"same_cluster_spatial_15nn_median": None}, "top_genes": [{"gene": name}] * 5}
+    long = {**digests[1], "sample": {**digests[1]["sample"], "name": name}, "anomalies": ["one", name * 90]}
+    long["embedding"] = {"clustering": {"clusters": [{"cluster": str(i), **cluster} for i in range(32)]}}
+    long["artifacts"] = {"agent": {str(i): "/" + "p" * 90 for i in range(60)}}
+    out = {f"expected/report_{run_id}.md": report(digest) for run_id, digest in digests.items()}
+    for key, digest in (("cut", cut), ("long", long)):
+        out |= {f"expected/report_{key}.json": json.dumps(digest).encode(), f"expected/report_{key}.md": report(digest)}
+    return out
+
+
 def argument_types() -> dict:
     """The answer of /api/config for the arguments of a run."""
     return {
@@ -414,6 +520,8 @@ def goldens() -> dict[str, bytes]:
         out |= run_table_goldens(world)
         out |= batch_table_goldens(world)
         out |= compare_goldens(world)
+        out |= record_goldens(world)
+        out |= report_goldens(world)
     out |= {f"hot/{key}": raw for key, raw in world.objects.items()}
     out["rows.json"] = dumps(world.rows())
     out["expected/argument_types.json"] = dumps(argument_types())

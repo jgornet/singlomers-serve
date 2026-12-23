@@ -1,0 +1,127 @@
+[
+ {
+  "error": "limit must be 1..500 and offset >= 0",
+  "query": "limit=0",
+  "run": 1
+ },
+ {
+  "error": "limit must be 1..500 and offset >= 0",
+  "query": "limit=501",
+  "run": 1
+ },
+ {
+  "error": "limit must be 1..500 and offset >= 0",
+  "query": "offset=-1",
+  "run": 1
+ },
+ {
+  "error": "limit is not a number",
+  "query": "limit=x",
+  "run": 1
+ },
+ {
+  "error": "cluster is not a number",
+  "query": "cluster=1.5",
+  "run": 1
+ },
+ {
+  "error": "scope must be 'genes' or 'cells'",
+  "query": "scope=other",
+  "run": 1
+ },
+ {
+  "error": "sort is <field>:asc|desc, and the fields are index, x, y, cluster, umap_1, umap_2",
+  "query": "sort=nope",
+  "run": 1
+ },
+ {
+  "error": "sort is <field>:asc|desc, and the fields are index, x, y, cluster, umap_1, umap_2",
+  "query": "sort=nope:asc",
+  "run": 1
+ },
+ {
+  "error": "obs_filter is <column>:<value>",
+  "query": "obs_filter=type",
+  "run": 1
+ },
+ {
+  "error": "obs_filter is <column>:<value>",
+  "query": "obs_filter=:T",
+  "run": 1
+ },
+ {
+  "error": "unknown obs column 'nope'",
+  "query": "obs_filter=nope:1",
+  "run": 1
+ },
+ {
+  "error": "bbox is min_x,min_y,max_x,max_y",
+  "query": "bbox=1,2,3",
+  "run": 1
+ },
+ {
+  "error": "bbox is min_x,min_y,max_x,max_y",
+  "query": "bbox=1,2,3,x",
+  "run": 1
+ },
+ {
+  "error": "unknown gene 'nope'",
+  "query": "genes=nope",
+  "run": 1
+ },
+ {
+  "error": "scope=cells takes 8 genes or fewer",
+  "query": "genes=g1,g2,g3,g/4,g:5,g1,g1,g1,g1",
+  "run": 1
+ },
+ {
+  "error": "pred_class is not a field of the cells of this run",
+  "query": "pred_class=T",
+  "run": 1
+ },
+ {
+  "error": "section is not a field of the cells of this run",
+  "query": "section=b",
+  "run": 1
+ },
+ {
+  "error": "confidence is not a field of the cells of this run",
+  "query": "min_confidence=0.5",
+  "run": 1
+ },
+ {
+  "error": "margin is not a field of the cells of this run",
+  "query": "max_margin=1",
+  "run": 1
+ },
+ {
+  "error": "cell_r is not a field of the cells of this run",
+  "query": "min_cell_r=0",
+  "run": 1
+ },
+ {
+  "error": "min_cell_r is not a number",
+  "query": "min_cell_r=x",
+  "run": 1
+ },
+ {
+  "error": "cluster is not a field of the cells of this run",
+  "query": "scope=cells&cluster=1",
+  "run": 4
+ },
+ {
+  "error": "sort is <field>:asc|desc, and the fields are gene_id, symbol, mean, r_model, r_baseline, delta_r",
+  "query": "sort=pct:desc",
+  "run": 4
+ },
+ {
+  "error": "sort is <field>:asc|desc, and the fields are gene_id, symbol, mean, r_model, r_baseline, delta_r",
+  "query": "sort=cell_r:asc",
+  "run": 4
+ },
+ {
+  "error": "min_mean is not a number",
+  "query": "min_mean=x",
+  "run": 4
+ }
+]

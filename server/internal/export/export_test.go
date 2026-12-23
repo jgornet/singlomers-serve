@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"math"
 	"strings"
 	"testing"
@@ -81,19 +82,15 @@ func TestT15ExportCSVJSONLAndReport(t *testing.T) {
 		t.Fatalf("CSV mismatch:\ngot:\n%s\nwant:\n%s", csvBuf.String(), wantCSV)
 	}
 
-	var jsonlBuf bytes.Buffer
-	if err := export.StreamRunRecordsJSONL(ctx, &jsonlBuf, obj, in); err != nil {
+	cluster := 1
+	var records bytes.Buffer
+	if err := export.StreamRunRecordsJSONL(ctx, &records, nil, obj, in, export.RecordQuery{Cluster: &cluster, Limit: 50}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(jsonlBuf.String(), `"cell_id":"c2"`) {
-		t.Fatalf("unexpected JSONL: %s", jsonlBuf.String())
+	if _, rows, _ := strings.Cut(records.String(), "\n"); rows != `{"index":1,"x":2,"y":2,"cluster":1,"umap_1":-0.5,"umap_2":2}`+"\n" {
+		t.Fatalf("records: %s", records.String())
 	}
-
-	var mdBuf bytes.Buffer
-	if err := export.WriteRunReportMD(ctx, &mdBuf, obj, in); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(mdBuf.String(), "Run #42") {
-		t.Fatalf("unexpected report.md: %s", mdBuf.String())
+	if err := export.WriteRunReportMD(ctx, &records, nil, obj, in); !errors.Is(err, storage.ErrObjectNotFound) {
+		t.Fatalf("a run with no agent.json: %v", err)
 	}
 }

@@ -1,5 +1,6 @@
 {
  "files": {
+  "agent.json": "gen/run-7/agent.json",
   "columns/confidence.bin": "gen/run-7/columns/confidence.bin",
   "columns/margin.bin": "gen/run-7/columns/margin.bin",
   "columns/pred_class.bin": "gen/run-7/columns/pred_class.bin",

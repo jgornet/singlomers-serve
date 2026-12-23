@@ -44,8 +44,10 @@ func streamExport(w http.ResponseWriter, contentType, filename string, write fun
 
 func writeExportError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, export.ErrBadStep):
+	case errors.Is(err, export.ErrBadStep), errors.Is(err, export.ErrBadQuery):
 		writeJSONError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, export.ErrNoGeneStats):
+		writeJSONError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, export.ErrNoColumn), errors.Is(err, storage.ErrObjectNotFound):
 		writeJSONError(w, http.StatusNotFound, "a stored file of the result is missing: "+err.Error())
 	default:
