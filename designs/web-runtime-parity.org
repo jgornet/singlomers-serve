@@ -18,8 +18,8 @@ As of 2026-12-23. Step numbers are those of the Work plan. The branch is =feat/w
 | 6    | Batch summary and table                | Done, =67a0cb8= |
 | 7    | Raw archive                            | Done, =35de006= |
 | 8    | Comparison                             | Done, =12eb65b= |
-| 9    | Records and report                     | Done          |
-| 10   | =gene_stats.npy=                         | Not started   |
+| 9    | Records and report                     | Done, =f48cecb= |
+| 10   | =gene_stats.npy=                         | Done          |
 | 11   | Functions with no store                | Not started   |
 | 12   | Specifications and admission           | Not started   |
 | 13   | Worker handlers                        | Not started   |

@@ -34,7 +34,7 @@ from singlomers_web.app import _iter_table_csv
 from singlomers_web.batch_derive import compare_batch_classification_obs, gene_leaderboard
 from singlomers_web.batches import download_name, iter_batch_summary_csv, iter_batch_table_csv
 from singlomers_web.clamps import sample_genes
-from singlomers_web.derive import compare_classification_obs
+from singlomers_web.derive import compare_classification_obs, write_gene_stats
 from singlomers_web.runs import ARGUMENTS, TASK_ARGUMENTS
 from singlomers_web.samples import format_sample, sample_column, summarize, write_csc
 from singlomers_web.worker_cli import build_sample_artifacts
@@ -247,6 +247,9 @@ class World:
             "state": "done",
         }
         self.put(folder, f"run-{run_id}", files, "run")
+        if run_id != 3 and task != "simulation":  # an older worker derived run 3
+            write_gene_stats(folder, run)
+            files["gene_stats.npy"] = (folder / "gene_stats.npy").read_bytes()
         files["agent.json"] = json.dumps(build_run_digest(self.settings.data_dir, run, sample, None)).encode()
         self.put(folder, f"run-{run_id}", files, "run")
         self.runs[run_id] = run
@@ -444,6 +447,8 @@ def compare_goldens(world: World) -> dict[str, bytes]:
 QUERIES = {
     1: ["", "cluster=0", "cluster=9", "sort=y:desc&limit=2&offset=1", "sort=x", "genes=TP53,g3,G/4&sort=gene:g/4:desc"]
     + ["bbox=2,3,8,9", "obs_filter=type:T", "obs_filter=layer:L1&cluster=2", "obs_filter=tumour:True", "limit=500"]
+    + ["scope=genes", "scope=genes&cluster=0", "scope=genes&cluster=1&sort=pct_out:asc", "scope=genes&min_mean=0.3"]
+    + ["scope=genes&cluster=2&genes=TP53,g:5", "scope=genes&cluster=0&sort=mean_log1p_in:desc&limit=2"]
     + ["obs_filter=type:nan", "obs_filter=x:7", "sort=umap_1:asc", "sort=umap_2:desc", "offset=99", "bbox=nan,0,9,9"],
     2: ["section=b", "sort=section:desc", "obs_filter=section:a&genes=sox2", "bbox=0,0,1.25,1e9"],
     4: ["", "scope=cells", "scope=cells&section=T", "scope=cells&sort=section:desc", "scope=cells&min_cell_r=0.9"]
@@ -452,13 +457,15 @@ QUERIES = {
     + ["sort=delta_r:asc", "sort=r_baseline:desc", "scope=genes&cluster=1"],
     5: ["sort=mean:desc", "scope=cells&genes=G9"],
     7: ["", "pred_class=T", 'pred_class=T, "naive"', "min_confidence=0.5&max_confidence=0.9", "max_margin=0.7"]
-    + ["sort=pred_class:desc", "min_confidence=1e400"],
+    + ["sort=pred_class:desc", "min_confidence=1e400"]
+    + ["scope=genes", "scope=genes&cluster=1&sort=pct:asc"],
 }
 BAD_QUERIES = {
     1: ["limit=0", "limit=501", "offset=-1", "limit=x", "cluster=1.5", "scope=other", "sort=nope", "sort=nope:asc"]
     + ["obs_filter=type", "obs_filter=:T", "obs_filter=nope:1", "bbox=1,2,3", "bbox=1,2,3,x", "genes=nope"]
     + ["genes=g1,g2,g3,g/4,g:5,g1,g1,g1,g1", "pred_class=T", "section=b", "min_confidence=0.5", "max_margin=1"]
-    + ["min_cell_r=0", "min_cell_r=x"],
+    + ["min_cell_r=0", "min_cell_r=x", "scope=genes&cluster=3", "scope=genes&cluster=-1"]
+    + ["scope=genes&min_r_model=0", "scope=genes&sort=log2_fc:desc"],
     4: ["scope=cells&cluster=1", "sort=pct:desc", "sort=cell_r:asc", "min_mean=x"],
 }
 

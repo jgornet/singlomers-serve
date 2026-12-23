@@ -105,6 +105,26 @@
   "run": 1
  },
  {
+  "error": "cluster 3 has no cell",
+  "query": "scope=genes&cluster=3",
+  "run": 1
+ },
+ {
+  "error": "cluster -1 has no cell",
+  "query": "scope=genes&cluster=-1",
+  "run": 1
+ },
+ {
+  "error": "r_model is not a field of the genes of a run of embedding",
+  "query": "scope=genes&min_r_model=0",
+  "run": 1
+ },
+ {
+  "error": "sort is <field>:asc|desc, and the fields are gene_id, symbol, mean, pct",
+  "query": "scope=genes&sort=log2_fc:desc",
+  "run": 1
+ },
+ {
   "error": "cluster is not a field of the cells of this run",
   "query": "scope=cells&cluster=1",
   "run": 4

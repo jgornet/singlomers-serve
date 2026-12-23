@@ -6,6 +6,7 @@
   "columns/pca_2.bin": "gen/run-1/columns/pca_2.bin",
   "columns/umap_1.bin": "gen/run-1/columns/umap_1.bin",
   "columns/umap_2.bin": "gen/run-1/columns/umap_2.bin",
+  "gene_stats.npy": "gen/run-1/gene_stats.npy",
   "view.json": "gen/run-1/view.json"
  },
  "kind": "run",

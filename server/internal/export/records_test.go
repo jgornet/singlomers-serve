@@ -81,7 +81,7 @@ func TestRecordBadQueries(t *testing.T) {
 			t.Errorf("run %d, %q: %v with %d bytes; Python says %s", c.Run, c.Query, err, len(got), c.Error)
 		}
 	}
-	if _, err := queryRecords(obj, runs[1], "scope=genes"); !errors.Is(err, export.ErrNoGeneStats) {
+	if _, err := queryRecords(obj, runs[3], "scope=genes"); !errors.Is(err, export.ErrNoGeneStats) {
 		t.Errorf("the genes of an embedding with no statistics: %v", err)
 	}
 }

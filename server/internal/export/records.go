@@ -596,10 +596,16 @@ func geneRecords(
 	cols := fields{
 		{name: "gene_id", text: func(i int) (string, bool) { return v.Genes[i].ID, true }}, {name: "symbol", text: symbol},
 	}
+	order, scores := "r_model:desc", simulationScores
 	if run.Task != "simulation" {
-		return nil, nil, "", ErrNoGeneStats
+		order, scores = "mean:desc", storedStatistics
+		if run.Task != "embedding" {
+			q.Cluster = nil
+		} else if q.Cluster != nil {
+			order = "log2_fc:desc"
+		}
 	}
-	if err := simulationScores(ctx, obj, files, v, &cols); err != nil {
+	if err := scores(ctx, obj, files, v, q.Cluster, &cols); err != nil {
 		return nil, nil, "", err
 	}
 	var tests []func(i int) bool
@@ -624,14 +630,55 @@ func geneRecords(
 		if err != nil {
 			return nil, nil, "", err
 		}
-		tests = append(tests, func(i int) bool { return one.number(i) >= *bound.low })
+		low := *bound.low
+		if run.Task != "simulation" { // the statistics are float32, and the scores of a simulation are not
+			low = float64(float32(low))
+		}
+		tests = append(tests, func(i int) bool { return one.number(i) >= low })
 	}
-	return cols, match(len(v.Genes), tests), "r_model:desc", nil
+	return cols, match(len(v.Genes), tests), order, nil
+}
+
+// storedStatistics adds the fields of gene_stats.npy, which has blocks of 1 value for each gene: mean and pct, then 4
+// blocks for each cluster. write_gene_stats() of derive.py writes them.
+func storedStatistics(
+	ctx context.Context, obj *storage.ObjectStore, files map[string]string, v tableView, cluster *int, cols *fields,
+) error {
+	key, genes := files["gene_stats.npy"], int64(len(v.Genes))
+	if key == "" {
+		return ErrNoGeneStats
+	}
+	read := func(block int, names ...string) error {
+		raw, size, err := obj.ReadNpySlice(ctx, key, int64(block)*genes, int64(block+len(names))*genes)
+		if err != nil {
+			return err
+		}
+		if size != 4 {
+			return fmt.Errorf("%w: %s", storage.ErrInvalidNpy, key)
+		}
+		for i, name := range names {
+			cols.set(floatField(name, raw[int64(i)*genes*4:]))
+		}
+		return nil
+	}
+	if err := read(0, "mean", "pct"); err != nil || cluster == nil {
+		return err
+	}
+	if *cluster < 0 || *cluster >= v.Clusters.Count {
+		return badQuery("cluster %d has no cell", *cluster)
+	}
+	if err := read(2+4**cluster, "log2_fc", "pct_in", "pct_out", "mean_log1p_in"); err != nil {
+		return err
+	}
+	if inside, _ := cols.find("pct_in", "genes"); math.IsNaN(inside.number(0)) {
+		return badQuery("cluster %d has no cell", *cluster)
+	}
+	return nil
 }
 
 // simulationScores adds the mean of view.json and the correlations of gene_r.npy, which has 2 rows of genes.
 func simulationScores(
-	ctx context.Context, obj *storage.ObjectStore, files map[string]string, v tableView, cols *fields,
+	ctx context.Context, obj *storage.ObjectStore, files map[string]string, v tableView, _ *int, cols *fields,
 ) error {
 	if files["gene_r.npy"] == "" {
 		return fmt.Errorf("%w: gene_r.npy", storage.ErrObjectNotFound)

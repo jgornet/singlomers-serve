@@ -20,7 +20,7 @@ from scipy.spatial import cKDTree
 
 from singlomers_web.clamps import SYMBOL_COLUMNS, parse_clamps
 from singlomers_web.client import RunFailed
-from singlomers_web.samples import gene_slice, sample_column, write_csc
+from singlomers_web.samples import gene_slice, read_csc, sample_column, write_csc
 from singlomers_web.settings import Settings
 from singlomers_web.store import Store
 
@@ -175,6 +175,48 @@ def clusters_again(
     if settings is not None and store is not None and run_id is not None:
         write_digest_or_log(settings, store, run_id)
     return view["clusters"]
+
+
+def gene_stats(x: scipy.sparse.csc_matrix, cluster: np.ndarray | None) -> np.ndarray:
+    """The gene fields of the records that need the matrix, as 1 array of blocks. Each block has 1 value for each gene.
+
+    The blocks are `mean` and `pct`, then `log2_fc`, `pct_in`, `pct_out` and `mean_log1p_in` of each cluster from 0. A
+    cluster with no cell has NaN. The formulas are those of cluster_gene_columns() of agent_format.py.
+    """
+    cells, genes = x.shape
+    detected = np.diff(x.indptr)
+    head = [np.asarray(x.mean(axis=0), dtype=np.float64).ravel(), detected / max(1, cells)]
+    if cluster is None:
+        return np.concatenate(head).astype("<f4")
+    count = int(cluster.max()) + 1
+    member = scipy.sparse.csr_matrix((np.ones(cells), (cluster, np.arange(cells))), shape=(count, cells))
+    n_in = np.bincount(cluster, minlength=count).astype(np.float64)[:, None]
+    n_out = np.maximum(1, cells - n_in)
+    out = np.empty((count, 4, genes), dtype="<f4")
+    for start in range(0, genes, 1_000):  # a copy of the counts of all genes can have some GB
+        part = slice(start, start + 1_000)
+        block = x[:, part].astype(np.float64)
+        counts, positive = block.copy(), block.copy()
+        with np.errstate(over="ignore"):
+            counts.data = np.minimum(np.expm1(counts.data), 1e6)
+        positive.data = (positive.data > 0).astype(np.float64)
+        lin_in, det_in, log_in = ((member @ m).toarray() for m in (counts, positive, block))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            mean_in, mean_out = lin_in / n_in, (np.asarray(counts.sum(axis=0)) - lin_in) / n_out
+            out[:, 0, part] = np.log2((mean_in + 0.1) / (mean_out + 0.1))
+            out[:, 1, part] = det_in / n_in
+            out[:, 2, part] = (detected[part] - det_in) / n_out
+            out[:, 3, part] = log_in / n_in
+    out[n_in.ravel() == 0] = np.nan
+    return np.concatenate([np.concatenate(head).astype("<f4"), out.ravel()])
+
+
+def write_gene_stats(folder: Path, run: dict) -> None:
+    """Write gene_stats.npy of an embedding or a classification, for the records of its genes."""
+    if run["task"] == "simulation":  # gene_r.npy has its scores
+        return
+    labels = np.fromfile(folder / "columns" / "cluster.bin", dtype="<u2") if run["task"] == "embedding" else None
+    np.save(folder / "gene_stats.npy", gene_stats(read_csc(run_x_csc(folder, run)), labels))
 
 
 def dense(matrix, start: int, stop: int) -> np.ndarray:

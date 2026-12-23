@@ -527,6 +527,296 @@
    {
     "_meta": {
      "offset": 0,
+     "returned": 5,
+     "run_id": 1,
+     "scope": "genes",
+     "sort": null,
+     "task": "embedding",
+     "total_matching": 5
+    }
+   },
+   {
+    "gene_id": "g/4",
+    "mean": 1.6667,
+    "pct": 0.3333,
+    "symbol": null
+   },
+   {
+    "gene_id": "g2",
+    "mean": 0.5833,
+    "pct": 0.3333,
+    "symbol": "MALAT1"
+   },
+   {
+    "gene_id": "g:5",
+    "mean": 0.5417,
+    "pct": 0.5,
+    "symbol": null
+   },
+   {
+    "gene_id": "g1",
+    "mean": 0.1833,
+    "pct": 0.3333,
+    "symbol": "TP53"
+   },
+   {
+    "gene_id": "g3",
+    "mean": 0.0,
+    "pct": 0.0,
+    "symbol": "MALAT1"
+   }
+  ],
+  "query": "scope=genes",
+  "run": 1
+ },
+ {
+  "lines": [
+   {
+    "_meta": {
+     "offset": 0,
+     "returned": 5,
+     "run_id": 1,
+     "scope": "genes",
+     "sort": null,
+     "task": "embedding",
+     "total_matching": 5
+    }
+   },
+   {
+    "gene_id": "g/4",
+    "log2_fc": 5.821,
+    "mean": 1.6667,
+    "mean_log1p_in": 2.3333,
+    "pct": 0.3333,
+    "pct_in": 0.3333,
+    "pct_out": 0.3333,
+    "symbol": null
+   },
+   {
+    "gene_id": "g2",
+    "log2_fc": 5.0833,
+    "mean": 0.5833,
+    "mean_log1p_in": 1.1667,
+    "pct": 0.3333,
+    "pct_in": 0.6667,
+    "pct_out": 0.0,
+    "symbol": "MALAT1"
+   },
+   {
+    "gene_id": "g:5",
+    "log2_fc": 1.5387,
+    "mean": 0.5417,
+    "mean_log1p_in": 0.6667,
+    "pct": 0.5,
+    "pct_in": 0.3333,
+    "pct_out": 0.6667,
+    "symbol": null
+   },
+   {
+    "gene_id": "g3",
+    "log2_fc": 0.0,
+    "mean": 0.0,
+    "mean_log1p_in": 0.0,
+    "pct": 0.0,
+    "pct_in": 0.0,
+    "pct_out": 0.0,
+    "symbol": "MALAT1"
+   },
+   {
+    "gene_id": "g1",
+    "log2_fc": -2.3165,
+    "mean": 0.1833,
+    "mean_log1p_in": 0.0333,
+    "pct": 0.3333,
+    "pct_in": 0.3333,
+    "pct_out": 0.3333,
+    "symbol": "TP53"
+   }
+  ],
+  "query": "scope=genes&cluster=0",
+  "run": 1
+ },
+ {
+  "lines": [
+   {
+    "_meta": {
+     "offset": 0,
+     "returned": 5,
+     "run_id": 1,
+     "scope": "genes",
+     "sort": "pct_out:asc",
+     "task": "embedding",
+     "total_matching": 5
+    }
+   },
+   {
+    "gene_id": "g3",
+    "log2_fc": 0.0,
+    "mean": 0.0,
+    "mean_log1p_in": 0.0,
+    "pct": 0.0,
+    "pct_in": 0.0,
+    "pct_out": 0.0,
+    "symbol": "MALAT1"
+   },
+   {
+    "gene_id": "g1",
+    "log2_fc": 3.9091,
+    "mean": 0.1833,
+    "mean_log1p_in": 1.0,
+    "pct": 0.3333,
+    "pct_in": 1.0,
+    "pct_out": 0.2,
+    "symbol": "TP53"
+   },
+   {
+    "gene_id": "g2",
+    "log2_fc": -4.3744,
+    "mean": 0.5833,
+    "mean_log1p_in": 0.0,
+    "pct": 0.3333,
+    "pct_in": 0.0,
+    "pct_out": 0.4,
+    "symbol": "MALAT1"
+   },
+   {
+    "gene_id": "g/4",
+    "log2_fc": -11.1231,
+    "mean": 1.6667,
+    "mean_log1p_in": 0.0,
+    "pct": 0.3333,
+    "pct_in": 0.0,
+    "pct_out": 0.4,
+    "symbol": null
+   },
+   {
+    "gene_id": "g:5",
+    "log2_fc": -2.1644,
+    "mean": 0.5417,
+    "mean_log1p_in": 0.25,
+    "pct": 0.5,
+    "pct_in": 1.0,
+    "pct_out": 0.4,
+    "symbol": null
+   }
+  ],
+  "query": "scope=genes&cluster=1&sort=pct_out:asc",
+  "run": 1
+ },
+ {
+  "lines": [
+   {
+    "_meta": {
+     "offset": 0,
+     "returned": 3,
+     "run_id": 1,
+     "scope": "genes",
+     "sort": null,
+     "task": "embedding",
+     "total_matching": 3
+    }
+   },
+   {
+    "gene_id": "g/4",
+    "mean": 1.6667,
+    "pct": 0.3333,
+    "symbol": null
+   },
+   {
+    "gene_id": "g2",
+    "mean": 0.5833,
+    "pct": 0.3333,
+    "symbol": "MALAT1"
+   },
+   {
+    "gene_id": "g:5",
+    "mean": 0.5417,
+    "pct": 0.5,
+    "symbol": null
+   }
+  ],
+  "query": "scope=genes&min_mean=0.3",
+  "run": 1
+ },
+ {
+  "lines": [
+   {
+    "_meta": {
+     "offset": 0,
+     "returned": 2,
+     "run_id": 1,
+     "scope": "genes",
+     "sort": null,
+     "task": "embedding",
+     "total_matching": 2
+    }
+   },
+   {
+    "gene_id": "g:5",
+    "log2_fc": -0.8825,
+    "mean": 0.5417,
+    "mean_log1p_in": 0.5,
+    "pct": 0.5,
+    "pct_in": 0.5,
+    "pct_out": 0.5,
+    "symbol": null
+   },
+   {
+    "gene_id": "g1",
+    "log2_fc": -2.4747,
+    "mean": 0.1833,
+    "mean_log1p_in": 0.0,
+    "pct": 0.3333,
+    "pct_in": 0.0,
+    "pct_out": 0.5,
+    "symbol": "TP53"
+   }
+  ],
+  "query": "scope=genes&cluster=2&genes=TP53,g:5",
+  "run": 1
+ },
+ {
+  "lines": [
+   {
+    "_meta": {
+     "offset": 0,
+     "returned": 2,
+     "run_id": 1,
+     "scope": "genes",
+     "sort": "mean_log1p_in:desc",
+     "task": "embedding",
+     "total_matching": 5
+    }
+   },
+   {
+    "gene_id": "g/4",
+    "log2_fc": 5.821,
+    "mean": 1.6667,
+    "mean_log1p_in": 2.3333,
+    "pct": 0.3333,
+    "pct_in": 0.3333,
+    "pct_out": 0.3333,
+    "symbol": null
+   },
+   {
+    "gene_id": "g2",
+    "log2_fc": 5.0833,
+    "mean": 0.5833,
+    "mean_log1p_in": 1.1667,
+    "pct": 0.3333,
+    "pct_in": 0.6667,
+    "pct_out": 0.0,
+    "symbol": "MALAT1"
+   }
+  ],
+  "query": "scope=genes&cluster=0&sort=mean_log1p_in:desc&limit=2",
+  "run": 1
+ },
+ {
+  "lines": [
+   {
+    "_meta": {
+     "offset": 0,
      "returned": 2,
      "run_id": 1,
      "scope": "cells",
@@ -2038,6 +2328,100 @@
    }
   ],
   "query": "min_confidence=1e400",
+  "run": 7
+ },
+ {
+  "lines": [
+   {
+    "_meta": {
+     "offset": 0,
+     "returned": 5,
+     "run_id": 7,
+     "scope": "genes",
+     "sort": null,
+     "task": "classification",
+     "total_matching": 5
+    }
+   },
+   {
+    "gene_id": "g/4",
+    "mean": 1.6667,
+    "pct": 0.3333,
+    "symbol": null
+   },
+   {
+    "gene_id": "g2",
+    "mean": 0.5833,
+    "pct": 0.3333,
+    "symbol": "MALAT1"
+   },
+   {
+    "gene_id": "g:5",
+    "mean": 0.5417,
+    "pct": 0.5,
+    "symbol": null
+   },
+   {
+    "gene_id": "g1",
+    "mean": 0.1833,
+    "pct": 0.3333,
+    "symbol": "TP53"
+   },
+   {
+    "gene_id": "g3",
+    "mean": 0.0,
+    "pct": 0.0,
+    "symbol": "MALAT1"
+   }
+  ],
+  "query": "scope=genes",
+  "run": 7
+ },
+ {
+  "lines": [
+   {
+    "_meta": {
+     "offset": 0,
+     "returned": 5,
+     "run_id": 7,
+     "scope": "genes",
+     "sort": "pct:asc",
+     "task": "classification",
+     "total_matching": 5
+    }
+   },
+   {
+    "gene_id": "g3",
+    "mean": 0.0,
+    "pct": 0.0,
+    "symbol": "MALAT1"
+   },
+   {
+    "gene_id": "g1",
+    "mean": 0.1833,
+    "pct": 0.3333,
+    "symbol": "TP53"
+   },
+   {
+    "gene_id": "g2",
+    "mean": 0.5833,
+    "pct": 0.3333,
+    "symbol": "MALAT1"
+   },
+   {
+    "gene_id": "g/4",
+    "mean": 1.6667,
+    "pct": 0.3333,
+    "symbol": null
+   },
+   {
+    "gene_id": "g:5",
+    "mean": 0.5417,
+    "pct": 0.5,
+    "symbol": null
+   }
+  ],
+  "query": "scope=genes&cluster=1&sort=pct:asc",
   "run": 7
  }
 ]

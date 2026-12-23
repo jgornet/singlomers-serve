@@ -18,6 +18,8 @@ import pytest
 import scipy.sparse
 
 from singlomers_web import batch_derive, derive, worker_cli
+from singlomers_web.agent_format import RecordQuery, collect_gene_records
+from singlomers_web.samples import write_csc
 from singlomers_web.training import validate_skops_bytes
 from tests.conftest import make_h5ad
 
@@ -314,7 +316,7 @@ def test_t20_recluster_and_annotated(lab: Lab) -> None:
         {"kind": "recluster", "run_id": 1, "resolution": 3.0, "prior_generation": first, **member},
     )
     changed = {name for name in after if after[name] != before.get(name)}
-    assert changed == {"view.json", "agent.json", "cluster.bin", "columns/cluster.bin"}
+    assert changed == {"view.json", "agent.json", "gene_stats.npy", "cluster.bin", "columns/cluster.bin"}
     assert set(after) == set(before) and after["umap_1.bin"].startswith(f"gen/{first}/")
     view = json.loads(lab.read(after, "view.json"))
     assert view["clusters"]["resolution"] == 3.0 == payload["clusters"]["resolution"]
@@ -327,6 +329,50 @@ def test_t20_recluster_and_annotated(lab: Lab) -> None:
     out = anndata.read_h5ad(io.BytesIO(lab.tr.objects[(COLD, payload["download_object_key"])]))
     np.testing.assert_array_equal(out.obsm["X_singlomers"], np.load(io.BytesIO(embedding(45))))
     assert out.obs["singlomers_leiden"].nunique() == view["clusters"]["count"]
+
+
+def test_t13_gene_stats_equal_the_gene_records(lab: Lab, tmp_path: Path) -> None:
+    """T13: gene_stats.npy has the values of collect_gene_records(), also after a recluster to more clusters."""
+    sample = lab.sample("s1", cells=45)
+    matrix = anndata.read_h5ad(io.BytesIO(lab.tr.objects[(COLD, "samples/s1/sample.h5ad")])).X
+    write_csc(tmp_path / "ref" / "samples" / "s1" / "columns" / "X.csc", scipy.sparse.csr_matrix(matrix))
+    counts = []
+
+    def check(member: dict, files: dict[str, str], task: str) -> None:
+        folder = tmp_path / "ref" / "runs" / "1"
+        (folder / "columns").mkdir(parents=True, exist_ok=True)
+        view, stats = json.loads(lab.read(files, "view.json")), np.load(io.BytesIO(lab.read(files, "gene_stats.npy")))
+        clusters = view["clusters"]["count"] if task == "embedding" else 0
+        counts.append(clusters)
+        genes = len(view["genes"])
+        assert stats.dtype == np.dtype("<f4") and stats.shape == ((2 + 4 * clusters) * genes,)
+        blocks = stats.reshape(-1, genes)
+        if clusters:
+            (folder / "columns" / "cluster.bin").write_bytes(lab.read(files, "cluster.bin"))
+        run = {"id": 1, "sample_id": "s1", "task": task}
+        for cluster in range(max(1, clusters)):
+            query = RecordQuery(cluster=cluster, limit=500, sort="gene_id:asc")
+            _, rows = collect_gene_records(folder, view, run, query)
+            order = np.argsort([gene["id"] for gene in view["genes"]])
+            names = {"mean": 0, "pct": 1}
+            if clusters:
+                names |= {
+                    name: 2 + 4 * cluster + i
+                    for i, name in enumerate(("log2_fc", "pct_in", "pct_out", "mean_log1p_in"))
+                }
+            for name, block in names.items():
+                np.testing.assert_allclose(blocks[block][order], [row[name] for row in rows], atol=6e-5, err_msg=name)
+
+    member = lab.run(sample, "embedding", embedding(45))
+    files = lab.derive(member)
+    check(member, files, "embedding")
+    prior = member["run"]["artifact_generation"]
+    _, files = lab.ok({"kind": "recluster", "run_id": 1, "resolution": 3.0, "prior_generation": prior, **member})
+    check(member, files, "embedding")
+    assert counts[1] > counts[0]
+    check(member, lab.derive(lab.run(sample, "classification", npz(45))), "classification")
+    empty = derive.gene_stats(scipy.sparse.csc_matrix(np.eye(3, dtype=np.float32)), np.array([0, 2, 2]))
+    assert np.isnan(empty.reshape(-1, 3)[6:10]).all() and np.isfinite(empty.reshape(-1, 3)[10:]).all()
 
 
 def test_t23_a_failed_part_aborts_the_multipart_upload(lab: Lab) -> None:

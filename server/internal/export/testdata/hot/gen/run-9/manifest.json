@@ -7,6 +7,7 @@
   "columns/prob_0.bin": "gen/run-9/columns/prob_0.bin",
   "columns/prob_1.bin": "gen/run-9/columns/prob_1.bin",
   "columns/prob_2.bin": "gen/run-9/columns/prob_2.bin",
+  "gene_stats.npy": "gen/run-9/gene_stats.npy",
   "view.json": "gen/run-9/view.json"
  },
  "kind": "run",

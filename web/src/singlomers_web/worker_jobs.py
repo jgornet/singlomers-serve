@@ -123,13 +123,14 @@ def derive_run(ws: Workspace) -> dict[str, Any]:
     ws.output(run)
     start = time.perf_counter()
     derive.derive_run_from_paths(ws.root, run, sample, classifier)
+    derive.write_gene_stats(ws.root / "runs" / str(run["id"]), run)
     seconds = time.perf_counter() - start
     return {**ws.publish(ws.root / "runs" / str(run["id"]), "run"), "derive_seconds": round(seconds, 3)}
 
 
 def publish_clusters(ws: Workspace, folder: Path, kind: str, files: dict[str, str]) -> dict[str, Any]:
     """A new generation with the files that the clusters change. The other keys stay those of the older generation."""
-    changed = ("view.json", "agent.json", "columns/cluster.bin")
+    changed = ("view.json", "agent.json", "gene_stats.npy", "columns/cluster.bin")
     for path in [p for p in folder.rglob("*") if p.is_file() and p.relative_to(folder).as_posix() not in changed]:
         path.unlink()
     files.pop("agent.json", None)  # publish() adds the new one. Without it no digest of the older clusters stays.
@@ -146,6 +147,7 @@ def recluster(ws: Workspace) -> dict[str, Any]:
     if not own_genes:
         derive.sample_x_csc(ws.root / "samples" / sample["id"])
     clusters = derive.recluster_run_from_paths(ws.root, run, sample, classifier, float(ws.spec["resolution"]))
+    derive.write_gene_stats(folder, run)
     return {**publish_clusters(ws, folder, "run", files), "clusters": clusters}
 
 

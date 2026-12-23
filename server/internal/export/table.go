@@ -322,6 +322,9 @@ type tableView struct {
 	Classification struct {
 		Labels []string `json:"labels"`
 	} `json:"classification"`
+	Clusters struct {
+		Count int `json:"count"`
+	} `json:"clusters"`
 }
 
 // modelScores are the scores of a step, or of the last step for 0.
