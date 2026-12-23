@@ -6,7 +6,7 @@
 
 * Progress
 
-As of 2026-12-23. Step numbers are those of the Work plan. The branch is =fix/web-runtime-runs= of =singlomers-serve=, from =c28ec42=. There is no pull request. 2 commits are not in the work plan. =b28c38c= makes the Go exports read the columns that the worker writes. =45a8354= corrects finding 11.
+As of 2026-12-23. Step numbers are those of the Work plan. The branch is =fix/web-runtime-runs= of =singlomers-serve=, from =c28ec42=. There is no pull request. 3 commits are not in the work plan. =b28c38c= makes the Go exports read the columns that the worker writes. =45a8354= corrects finding 11, and =9453525= corrects finding 12.
 
 | Step | What                                                     | State                                                                                                                          |
 |------+----------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------|
@@ -105,6 +105,7 @@ These faults are in the code of =c28ec42= and stay open. The first 3 break funct
 9. The first URI runs after the first Spot wake on staging failed. Refer to Measurement, Staging results. A =5xx= from the model is retried with no delay, so a short fault uses all the attempts of a run.
 10. =records.jsonl= of a run ignores its query parameters, and =report.md= has no result table. This is from the code only, with no test.
 11. =GET /api/samples= decoded the previews of all samples into Go values. Production has 422 samples with 41 MB of previews, and the pages Samples, New Run and Training call this route. The kernel stopped a server pod for its memory limit of 512 MiB at 18:10 UTC with =681e9cd8= and at 20:53 UTC with =e0d9f9a=. Corrected in =45a8354=: =TestListSamplesPreviews= makes 4 lists at the same time, and the peak heap is 32 MiB. The older code uses 774 MiB in the same test. The link between the 2 stops and this route is an inference: a browser session was active 5 s before the second stop, and the server does not log requests of the UI.
+12. The page Samples showed "No samples uploaded yet." during the download of the list. The list had about 40 MB in production, because it included each preview. A user saw this on 2026-12-23, and no sample was lost. Corrected in =9453525=: the pages read the list with =compact=1=, 1 preview is read when the user selects a sample, and the page shows that it loads. In a local test with 422 samples at 25 Mbit/s, the list shows after 3.3 s, and after 18.7 s with the older page. =9453525= is not deployed.
 
 The staging trial of 2026-12-23 showed faults 1 to 4 on real data. =designs/web-runtime-parity.org= has a draft design for faults 1 to 8 and 10, and for the retry delay of fault 9.
 
