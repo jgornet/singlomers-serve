@@ -1,0 +1,1132 @@
+#+TITLE: The Go runtime of singlomers-web gives the results of the FastAPI application for samples, preprocessing, exports and training inputs
+#+DATE: 2026-12-23
+#+STATUS: Final, 2026-12-23: Ready for implementation.
+#+OPTIONS: toc:2 num:nil ^:nil
+#+HTML_HEAD: <link rel="stylesheet" href="file:///Users/jamesgornet/Dropbox/GitHub/orgcss/build/org.css"/>
+
+* Summary
+
+=designs/web-runtime-run-fixes.org= repairs the run path of the Go runtime. Its section "Findings outside this design" lists faults that stay open. This design corrects those faults. The FastAPI application in =web/src/singlomers_web/= is the reference for each contract.
+
+The design covers 11 faults. A trial on =singlomers-web-staging= on 2026-12-23 showed faults 1 to 4 and 11 with the images of =e0d9f9a=. The other faults come from the code only.
+
+| Fault | What a user sees                                                                      | Evidence         |
+|-------+---------------------------------------------------------------------------------------+------------------|
+| 1     | The simulation form stops when the user adds a gene perturbation                      | Browser, staging |
+| 2     | Preprocess & QC fails, for a preview and for a run                                    | Staging          |
+| 3     | A GPU training job fails before the training starts                                   | Staging          |
+| 4     | The CSV files, the archive and the comparison of runs and batches are wrong or absent | Staging, tests   |
+| 5     | A batch has no default for =min_cells_per_sample=                                       | Code             |
+| 6     | A sample cannot be coloured by a coordinate, an =obs:= name or a gene ID                | Code             |
+| 7     | An agent of a revoked user gets a temporary error in place of a refusal               | Code             |
+| 8     | A Xenium archive cannot be uploaded                                                   | Code             |
+| 9     | The agent tool that queries the cells or genes of a run ignores its filters           | Code             |
+| 10    | =report.md= of a run has 4 lines and no result                                          | Code             |
+| 11    | A run uses all its attempts in about 1 s when the model has a short fault             | Staging          |
+
+The design has 4 parts:
+
+1. *Go serves what is stored.* The genes, the sample columns, the CSV files, the raw archive, the comparison and the report come from files that the workers already wrote. Go streams them and holds no matrix.
+2. *Python does the matrix work.* =preprocess=, =preprocess_dry_run=, the Xenium conversion and =build_request= become worker handlers with no store. They call the functions of the FastAPI application.
+3. *Go builds each job specification.* The body of a client never becomes a specification. Each specification lists the exact objects that the job can read.
+4. *Golden files hold the contract.* The Python functions write the expected bytes, and the Go tests compare with them.
+
+This design does not make GPU training work from end to end. After fault 3 is corrected, the start of the training job on the spoke still has no working contract (open question 2).
+
+* Background
+
+** What exists today
+
+The Go server replaced the FastAPI server at the cutover of =designs/web-runtime.org=. Go owns PostgreSQL, admission, the job queue and HTTP. Python workers run as Kubernetes Jobs. A worker has no database access and no storage credentials: it asks the signer of Go for a signed URL for each object. Each of the 2 server pods has a memory limit of 512 MiB.
+
+The branch =fix/web-runtime-runs= at =bf1b17f= has steps 1-14 of =designs/web-runtime-run-fixes.org=. Production runs the image of =e0d9f9a= in admin-only mode since 2026-12-23. The statements below are for =bf1b17f=. Commit =45a8354= changed =handleListSamples= after that: it reads the previews of 32 samples at a time, because the previews of all samples stopped a server pod.
+
+1. *Genes.* =handleSampleGenes= in =server/internal/httpapi/samples.go= returns the list of strings of the manifest. The UI reads objects with =id= and =symbol=. =NewRun.svelte= uses =g.id= as the key of its list, so each key is =undefined= and Svelte stops with =each_key_duplicate=.
+2. *Preprocessing.* =handlePreprocessSample= writes the body of the client as the job specification. The worker runs the =ingest= branch, which needs a =staging_key=. The dry run needs an =input_key=. Neither field exists, so both jobs exit with code 1. The =ingest= branch also has no QC and no normalization.
+3. *Training inputs.* =server/internal/training/manager.go= writes the =build_request= specification with 2 fields and no =allowed_reads=. The signer refuses each sample. The worker does not catch that refusal, so the Job crashes 2 times.
+4. *Exports.*
+   - =handleBatchTableCSV= calls =handleBatchSummaryCSV=. Both return the same 5 columns, and =cells= prints a memory address, for example =0x2c3fde038220=.
+   - =archive.tar= holds only =README.txt= for each kind except =annotated=. An unknown kind also gives 200.
+   - =table.csv= of a run has the 4 columns of an embedding for each task. It has no =step=.
+   - =GET /api/runs/{id}/compare= and =GET /api/batches/{id}/compare= do not exist. The UI calls both.
+5. *Batch default.* The FastAPI application writes =min_cells_per_sample = 100= into a batch with no value. The Go server writes nothing. =/api/config= gives example values in =arguments=, and the FastAPI application gives the type of each argument.
+6. *Sample columns.* =handleSampleColumn= accepts a raw =obs= name or the number of a gene. The grammar of the FastAPI application is =x=, =y=, =obs:<name>= and =gene:<id>=.
+7. *Revocation.* The server sends =X-Singlomers-Revoked: 1=. The MCP client reads =X-Singlomers-User: revoked=, which is what the FastAPI application sends (=app.py= line 1359). The fake server of the MCP tests sends the header that the client expects, so the tests pass.
+8. *Xenium.* The UI and the MCP upload tool send Xenium archives with their content type and =min_counts=. The Go handler puts both values in the specification. The worker ignores them and opens the archive as =.h5ad=.
+9. *Records.* =GET /api/runs/{id}/records.jsonl= returns =cell_id= and =cluster= of each cell. It reads no query parameter and sends no =_meta= line. The MCP tool =singlomers_query_run_records= sends 18 possible parameters to it.
+10. *Report.* =WriteRunReportMD= writes a title, the number of cells and the generation. The FastAPI application writes 4 sections with a result table.
+11. *Retry.* =FailOrRetryRunCAS= puts a run with a retryable =5xx= back in =queued= at once. On staging, 2 runs used both attempts within about 1 s after a cold wake.
+
+** Why the design changes
+
+- Faults 1, 2, 3, 4, 8 and 9 stop functions that the UI and the MCP tools offer.
+- The tests did not find them. The Go tests check each handler alone, and the browser test of the workflow does not touch these functions. =web/e2e/app.spec.ts= does touch them, but the workflow does not run it.
+- Most answers need no new computation. =derive_run= already stores =prob_<k>.bin=, =pca_1.bin= and the gene scores of each step. The per-step leaderboard needs only the =view.json= of each member.
+
+* Architecture
+
+The boundaries of =designs/web-runtime.org= stay. Go owns admission, rows, specifications and HTTP. Python owns each operation that reads a matrix.
+
+** Components
+
+#+begin_src mermaid :file web-runtime-parity-components.png :cmdline --scale 5
+flowchart LR
+    UI["Svelte UI"]
+    MCP["MCP tools"]
+    subgraph Web["singlomers-web, 512 MiB"]
+        API["httpapi<br/>genes, columns, preprocess,<br/>config, compare [changed]"]
+        EXP["export<br/>CSV, tar, records, report [changed]"]
+        SPEC["store/jobspec.go<br/>3 new builders [changed]"]
+        JC["JobController<br/>lineage and conversion [changed]"]
+        SIG["signer :8081"]
+    end
+    PG[("PostgreSQL")]
+    GCS[("GCS<br/>gen/")]
+    WAS[("Wasabi<br/>samples/, runs/, training/")]
+    WK["Worker Job<br/>ingest, preprocess,<br/>build_request [changed]"]
+    UI --> API
+    MCP --> API
+    API --> EXP
+    API --> SPEC
+    SPEC --> PG
+    EXP -->|"range reads"| GCS
+    EXP -->|"stream"| WAS
+    JC --> PG
+    JC -->|"launch"| WK
+    WK -->|"sign"| SIG
+    WK -.->|"signed GET and PUT"| GCS
+    WK -.->|"signed GET and PUT"| WAS
+    style API fill:#fff2cc,stroke:#b8860b,color:#000
+    style EXP fill:#fff2cc,stroke:#b8860b,color:#000
+    style SPEC fill:#fff2cc,stroke:#b8860b,color:#000
+    style JC fill:#fff2cc,stroke:#b8860b,color:#000
+    style WK fill:#fff2cc,stroke:#b8860b,color:#000
+#+end_src
+
+#+ATTR_ORG: :width 100%
+#+RESULTS:
+[[file:web-runtime-parity-components.png]]
+
+Yellow parts change. The other parts stay as they are.
+
+** End-to-end flow of a preprocess job
+
+#+begin_src mermaid :file web-runtime-parity-flow.png :cmdline --scale 5
+sequenceDiagram
+    participant C as UI or MCP tool
+    participant H as httpapi
+    participant P as PostgreSQL
+    participant W as worker Job
+    participant S as signer
+    participant J as JobController
+    C->>H: POST /api/samples/{id}/preprocess
+    H->>P: read the parent row
+    H->>H: check source, layer, size, budget
+    H->>P: enqueue the specification with dedupe_key
+    H-->>C: 202 job_id
+    J->>W: launch
+    W->>S: sign the read of the parent
+    W->>W: preprocess_file()
+    alt dry run
+        W->>S: put result.json with report
+    else run
+        W->>S: put sample.h5ad and the generation
+        W->>S: put result.json with provenance
+        J->>P: promote, insert the derived row
+    end
+    C->>H: GET /api/jobs/{id}
+    H->>P: read the job and the sample row
+    H-->>C: report, or the full Sample
+#+end_src
+
+#+ATTR_ORG: :width 100%
+#+RESULTS:
+[[file:web-runtime-parity-flow.png]]
+
+** Types and interfaces
+
+#+begin_src mermaid :file web-runtime-parity-types.png :cmdline --scale 5
+classDiagram
+    class PreprocessRequest {
+        server/internal/httpapi, new
+        Name, Preset, CoordinatesKey string [new]
+        GeneKey, SampleKey, TargetModel string [new]
+        QC, Normalization RawMessage [new]
+        DryRun bool [new]
+    }
+    class JobSpecBuilders {
+        server/internal/store/jobspec.go, changed
+        BuildIngestSpec() [new]
+        BuildPreprocessSpec() [new]
+        BuildTrainingInputsSpec() [new]
+    }
+    class SampleFormat {
+        server/internal/httpapi, new
+        formatSampleRow() Sample [new]
+    }
+    class Export {
+        server/internal/export, changed
+        SampleGenes() [new]
+        SampleColumn() [new]
+        StreamRunTableCSV(step) [changed]
+        StreamBatchSummaryCSV() [new]
+        StreamBatchTableCSV(step) [new]
+        StreamBatchOutputTar() [new]
+        CompareRun(), CompareBatch() [new]
+        QueryRecords(), WriteRunReportMD() [changed]
+    }
+    class WorkerHandlers {
+        web/src/singlomers_web/worker_jobs.py, changed
+        ingest(ws) [new]
+        preprocess(ws) [new]
+        build_request(ws) [new]
+    }
+    class PureFunctions {
+        samples.py and xenium.py, changed
+        preprocess_file() [new]
+        convert_archive() [new]
+    }
+    PreprocessRequest --> JobSpecBuilders
+    JobSpecBuilders ..> WorkerHandlers : specification
+    WorkerHandlers --> PureFunctions
+    SampleFormat ..> Export
+    style PreprocessRequest fill:#d9f2d9,stroke:#2d7a2d,color:#000
+    style SampleFormat fill:#d9f2d9,stroke:#2d7a2d,color:#000
+    style JobSpecBuilders fill:#fff2cc,stroke:#b8860b,color:#000
+    style Export fill:#fff2cc,stroke:#b8860b,color:#000
+    style WorkerHandlers fill:#fff2cc,stroke:#b8860b,color:#000
+    style PureFunctions fill:#fff2cc,stroke:#b8860b,color:#000
+#+end_src
+
+#+ATTR_ORG: :width 100%
+#+RESULTS:
+[[file:web-runtime-parity-types.png]]
+
+Green types are new. Yellow types change.
+
+** Schema and messages
+
+No table changes. The columns =samples.conversion=, =samples.parent_sample_id= and =samples.preprocessing= exist in =001_init.sql=, and the Go server does not write them today.
+
+#+begin_src mermaid :file web-runtime-parity-schema.png :cmdline --scale 5
+erDiagram
+    preprocess_spec {
+        int spec_version "NEW: 1"
+        json parent "NEW: the row of the parent"
+        json payload "NEW: checked fields of the request"
+        string vocabulary_key "NEW: config.json of a trained model"
+        json allowed_reads "CHANGED: parent and vocabulary"
+    }
+    build_request_spec {
+        int spec_version "NEW: 1"
+        json training "NEW: the row of the training job"
+        json samples "NEW: the rows of the samples"
+        json sample_ids "unchanged: the delete of a sample reads it"
+        json allowed_reads "NEW: 1 exact key for each sample"
+    }
+    ingest_spec {
+        int spec_version "NEW: 1"
+        string staging_key "unchanged"
+        string content_type "unchanged, now read"
+        int min_counts "CHANGED: a number, 20 by default"
+    }
+    samples {
+        text source "CHANGED: h5ad, xenium or preprocessed"
+        text conversion "CHANGED: written for Xenium"
+        text parent_sample_id "CHANGED: written"
+        jsonb preprocessing "CHANGED: written"
+    }
+    job_result {
+        json report "NEW: dry run"
+        json sample "NEW: hydrated when the job is read, also at the top level"
+    }
+    preprocess_spec ||--|| job_result : gives
+    ingest_spec ||--|| job_result : gives
+    job_result ||--o| samples : inserts
+#+end_src
+
+#+ATTR_ORG: :width 100%
+#+RESULTS:
+[[file:web-runtime-parity-schema.png]]
+
+** States
+
+This design adds no state to =runs=, =batches=, =cpu_jobs= or =training_jobs=.
+
+* Goals and non-goals
+
+** Goals
+
+- G1. =GET /api/samples/{id}/genes= returns ={gene_key, genes: [{id, symbol}]}=, and the simulation form accepts perturbations.
+- G2. A dry run of Preprocess & QC returns the report. A run creates a derived sample with its parent and its provenance. Both work from the UI and from the MCP tool.
+- G3. A =build_request= job reads the samples of its training job and no other object.
+- G4. The run table, the batch summary, the batch table, the raw archive, the comparison, the records and the report equal those of the FastAPI application.
+- G5. A batch with no value stores =min_cells_per_sample = 100=, and =/api/config= gives the types of the arguments.
+- G6. The sample column route serves the grammar of the FastAPI application as little-endian bytes.
+- G7. The MCP client recognizes a revoked user and a deleted user.
+- G8. A Xenium archive becomes a sample with its =conversion=.
+- G9. A run does not use its next attempt directly after a =5xx=.
+- G10. No request holds a matrix or a whole output file in the memory of a server pod.
+- G11. Each fault has a test that fails before its correction, on an assertion.
+
+** Non-goals
+
+- The start of a GPU training job on the spoke, and the routes to download, delete, deploy and undeploy a trained model (open question 2).
+- A change of the scientific functions in =singlomers=.
+- A change of Switchyard, of =singlomers-serve= or of the GPU node pools.
+- A repair of rows that are in the database today.
+- The cause of the missing credentials file after a cold wake. It is in =designs/web-runtime-run-fixes.org=.
+
+* Design
+
+** Sample genes
+
+=handleSampleGenes= takes =gene_key= from the query, then from =summary.gene_key=, then ="index"=. =SampleGenes= pairs each ID with the first column of =symbol=, =gene_names=, =gene_symbol= and =feature_name= that is not the gene key. An unknown =gene_key= gives 400.
+
+The manifest stores a missing symbol as ="nan"= or ="None"=. =SampleGenes= returns =null= for these values and for an empty string. The Python function =sample_genes()= returns ="nan"= for a missing value of pandas, so step 1 changes it to return =None= also. =NewRun.svelte= uses the position as part of the key of its list, because a =gene_key= column can repeat an ID (open question 14).
+
+** Sample rows and sample columns
+
+=formatSampleRow= builds the =Sample= object for the list, for 1 sample and for a completed job. It has the fields of =format_sample()= in =samples.py=, which include =ready_for_inference=, =needs_preprocess=, =conversion=, =parent_sample_id=, =preprocessing= and =runs=. The Go server sends =run_count= today, and =Samples.svelte= reads =runs=, so the column of the runs is empty. =run_count= stays for 1 release. The list keeps the pages of 32 previews of =45a8354=, and =formatSampleRow= does not decode a preview.
+
+=samples.conversion= is a =TEXT= column with JSON text. The controller writes the JSON text, and =formatSampleRow= returns an object, or =null= for an empty value. The Go server sends the text as a string today.
+
+=GET /api/jobs/{id}= of a completed job with a =sample_id= adds the =Sample= object to =result= 2 times: its fields at the top level for the UI, and the object in =sample= for the MCP tool (open question 13). A dry run has no =sample_id=, so its result does not change. The MCP tool =singlomers_preprocess_sample= removes =summary.preview= from both places. The pages of the UI read the list with =compact=1= since =9453525=.
+
+=SampleColumn= reads these names:
+
+| Name       | Source in the manifest                                        | Bytes | Error                               |
+|------------+---------------------------------------------------------------+-------+-------------------------------------|
+| =x=, =y=     | =obsm= entry of =coordinates_key=, else of =summary.coordinates[0]= | =<f4=   | 404 for an unknown key              |
+| =obs:<name>= | Number column                                                 | =<f4=   | 404 for an unknown name             |
+| =obs:<name>= | Category column, codes mapped to the order of =summary.obs=     | =<u2=   | 404 for more than 65,535 categories |
+| =gene:<id>=  | Position of =id= in =var.index=, then range reads of =X.csc=        | =<f4=   | 404 for an unknown gene             |
+
+The functions =obsColumn=, =cscColumn= and =float32Bytes= of =export/columns.go= already do most of this work for runs. The older names stay for 1 release (open question 8). The names =x= and =y= are an exception: they are always coordinates, as in the FastAPI application. Today they give a raw =obs= column with that name, and the new name for it is =obs:x=. Another bare name is first a raw =obs= name, then a gene position, and a gene position keeps its JSON answer.
+
+The manifest has the text =nan= or =None= for a missing category. Go gives the code of the name =""= to this text when =summary.obs= has no category with the text itself. This is the rule of =obsColumn= today. When a column has missing values and also a real category =nan=, the 2 are 1 category in the manifest. Go then shows them as =nan=.
+
+** Preprocess and QC
+
+=handlePreprocessSample= decodes the body into =PreprocessRequest= and refuses an unknown field with 400. It then makes these checks in order:
+
+1. The sample exists. If not, the answer is 404.
+2. The source is raw. A =preprocessed= sample gives 400 (open question 18).
+3. A layer that is not =null= is in =summary.raw_layers=. If not, the answer is 400. The value =null= or no value selects =X=, and it is the default of the modal.
+4. When the layer is =null=, =summary.nnz= is not more than =--max-preprocess-nnz=. If it is, the answer is 413. Go does not check a selected layer, because the row does not have its size. The worker checks it. The Go server has no such flag and no check today, and =/api/config= shows the limit 0. Step 12 adds the flag with the default of 240,000,000, sets it from =maxPreprocessNnz= of the chart, and writes the limit into the specification for the worker.
+5. The storage budget has space. If not, a run gives 507. A dry run does not check this.
+6. For a =target_model= of =training_jobs.deployed_model=, the training row has a =model_uri=. If not, the answer is 400. For another name, the worker looks in the =singlomers= package, and an unknown name fails the job with 400 (open questions 5 and 22).
+
+=BuildPreprocessSpec= writes the parent row, the checked fields and the exact reads. The =dedupe_key= is the SHA-256 of the sample ID, the kind and the canonical fields. Equal requests share 1 job, and different presets run at the same time (open question 15). =EnqueueCPUJob= gives 409 today when 2 equal requests insert at the same time.
+
+The admission locks the row of the parent and inserts the job in 1 transaction. The new function =EnqueueCPUJobTx= uses =INSERT ... ON CONFLICT DO NOTHING= on the index =cpu_jobs_active_dedupe=, then reads the active row and returns its =job_id=. An insert that fails would stop the transaction, so the function does not wait for the error =23505=. =DeleteSampleTx= takes a lock on the same row before its checks (open question 24).
+
+The worker calls =preprocess_file()=. This new function has the body of =preprocess_sample()= with no =Store=. The FastAPI function becomes a caller of it, so the reference tests cover the shared code. The function reads the vocabulary of a CIFM model from the =singlomers= package. For a trained model, it reads =config.json= from the key in the specification.
+
+- A dry run returns ={dry_run: true, report}= and writes no object except =result.json=.
+- A run writes =sample.h5ad=, the generation of =build_sample_artifacts()= and the provenance. The provenance has the preset, the QC and normalization fields, the target model, the report and the name of the parent.
+
+The controller inserts the derived row in the transaction that settles the job. In the same transaction, it finds a free name: =name=, then =name (#2)=. When the sample ID exists, the row keeps its name, its source and its parent.
+
+** Upload of a Xenium archive
+
+=handleUploadSample= refuses a content type that is not =.h5ad= or an archive with 415. It removes the parameters of the content type first, for example =charset=. It refuses =min_counts= outside 0 to 1,000,000 with 400, and an absent or empty value is 20. An upload of more than 4 GiB gives 413 before or during the stream, and no job starts. =BuildIngestSpec= writes the content type and =min_counts=.
+
+The worker handler =ingest= selects the conversion from =content_type=. For an archive it calls =convert_archive()=, which has the body of =add_xenium()= with no =Store=. The sample ID is the SHA-256 of the 2 member hashes and =min_counts=, as in the FastAPI application, but with all 64 characters (open question 9). The result has =source= and =conversion=, and the controller writes both.
+
+An =.h5ad= file with the provenance of =preprocess_adata()= gets the source =preprocessed=, as =store_sample_file()= does.
+
+** Training inputs
+
+=BuildTrainingInputsSpec= reads the training row and the sample rows, and adds 1 exact read for each sample. The specification keeps the list =sample_ids= at its top level, because =checkSampleDeleteConflicts= uses it to refuse the delete of a sample. The builder locks the sample rows, and =EnqueueCPUJobTx= inserts the job in the same transaction. A delete at the same time then gives 409, or the training job fails with the message. A sample that does not exist fails the training job with a message, before a CPU job starts.
+
+The worker handler =build_request= downloads 1 sample at a time to a file and stages it. A refused read becomes a typed failure with code 422. In a second step, the handler calls =samples.request_body()= to keep only the necessary columns, as the FastAPI application does (open question 19). It selects the arguments as =_upload_inputs()= of =training.py=:
+
+| Argument        | First source                              | Then                   | Then    |
+|-----------------+-------------------------------------------+------------------------+---------|
+| =coordinates_key= | =hyperparams.coordinates_key=               | =summary.coordinates[0]= | =spatial= |
+| =gene_key=        | =hyperparams.gene_key=                      | =summary.gene_key=       | =index=   |
+| =sample_key=      | =hyperparams.sample_key=                    | no value               |         |
+| =keep_obs_keys=   | =hyperparams.label_key= of a =classifier-fit= | no value               |         |
+
+** Tables, archive and comparison
+
+Go writes the CSV files from stored columns (open question 1). =encoding/csv= quotes each field.
+
+| File                      | Columns                                                                                                                       | Source                                        |
+|---------------------------+-------------------------------------------------------------------------------------------------------------------------------+-----------------------------------------------|
+| Run table, embedding      | =cell_id=, =x=, =y=, =cluster=, =umap_1=, =umap_2=, =pca_1=, =pca_2=                                                                        | Columns of the run and the sample             |
+| Run table, classification | =cell_id=, =x=, =y=, =pred_class=, =confidence=, =margin=, =prob:<label>=                                                                 | Columns of the run, =prob_<k>.bin=              |
+| Run table, simulation     | =gene_id=, =symbol=, =r_model=, =r_baseline=, =mean=                                                                                    | =view.json=, with =step=                          |
+| Batch summary             | 1 of 3 forms, as =iter_batch_summary_csv()=                                                                                     | =view.json= of the batch                        |
+| Batch table, simulation   | =gene_id=, =symbol=, =samples_present=, 4 cohort scores, =r_model:<run>=                                                              | =view.json= of each member, with =step=           |
+| Batch table, other tasks  | =run_id=, =sample_id=, =sample_name=, =cell_id=, =x=, =y=, then =cluster=, =umap_1=, =umap_2=, =pca_1=, =pca_2= or =pred_class=, =confidence=, =margin= | Columns of the batch, cell IDs of each sample |
+
+These rules apply to each file:
+
+- The resource is =done=. A batch in another state gives 409, and a run gives 404.
+- Go checks =step= before the first byte. A bad =step= gives 400.
+- A number of =view.json= keeps its text. =x= and =y= have 4 decimals in each table. =confidence=, =margin= and =prob:<label>= have 6 decimals in the run table. Each other =float32= value has the text of numpy, which =strconv= does not give for all values (consideration 21).
+- Go reads the columns in blocks of 65,536 cells. The reader lease of the generation stays active during the stream. When a renewal changes no row, or fails until the lease is near its end, Go stops the stream.
+- An error after the first byte stops the connection. The client then sees an incomplete transfer, not a short file.
+
+=archive.tar= accepts =kind=output=, =kind=annotated= and no =kind=. Another value gives 400. For =output=, Go streams =manifest.json=, =summary.csv= and the output object of each done member (open question 6). =manifest.json= has the new key =excluded=, a list of ={run_id, sample_id, sample_name, state, error}= for each member that is not done (open question 16). The list is empty when each member is done. The sizes come from the object store, so no member is in memory.
+
+=CompareRun= and =CompareBatch= read =pred_class.bin= and the category column of the sample manifest. They return the confusion matrix, the accuracy, the macro-F1 and the scores of each class.
+
+** Records and report of a run
+
+=QueryRecords= reads the 18 parameters of =parse_record_query()=. It sends the =_meta= line and at most 500 rows.
+
+- =scope=cells= uses the columns of the run, the coordinates, 1 =obs= column for the filter and at most 8 genes. All of these are stored.
+- =scope=genes= of a simulation uses =view.json= and =gene_r.npy=.
+- =scope=genes= of the other tasks needs the mean and the detection rate of each gene, and the fold change for a cluster. These values need the matrix. =derive_run= and =recluster= write them to =gene_stats.npy= (open question 20).
+
+=gene_stats.npy= is 1 array of 1 dimension and type =<f4=, with =(2 + 4 * clusters) * genes= values (open question 23). It has these blocks of =genes= values, in the gene order of =view.json=: =mean=, =pct=, then =log2_fc=, =pct_in=, =pct_out= and =mean_log1p_in= for each cluster ID from 0. A classification has only the first 2 blocks. A cluster with no cell has =NaN=, and a query for it gives 400. Go reads at most 6 blocks with =ReadNpySlice=. =publish_clusters()= keeps the new file, because it deletes each file that is not in its list.
+
+=WriteRunReportMD= builds the 4 sections of =render_run_markdown()= from =agent.json=, and takes the state and the times from the row of the run.
+
+** Batch default and configuration
+
+=readBatchRequest= writes =min_cells_per_sample = 100= when the value is absent, null or empty. It accepts 2 to 64 different samples. =batches/check= and =POST /api/batches= share this function.
+
+=/api/config= returns the type of each argument, as the FastAPI application does (open question 7).
+
+** Revocation
+
+=AccessGuard= sends =X-Singlomers-User: revoked= for a revoked user and for a user that does not exist (open question 10). These are only the errors =ErrUserRevoked= and =ErrNotFound= of =ResolveActiveUser=. A database fault gives 503 with no header, and a malformed user ID gives 403 with no header. The client deletes all grants of the user when it sees the header, so a short database fault must not send it. The MCP client then deletes the grants of that user, and =POST /oauth/token= gives =400 invalid_grant=. The fake server of the MCP tests stays, and 1 new test connects the real =AccessGuard= with the real client.
+
+=RevokeUserTx= already deletes the sessions, the grant tokens and the tickets. The fault therefore shows only for a revocation that does not use this function, for example an SQL statement.
+
+** Delay after a fault of the model
+
+=FailOrRetryRunCAS= keeps the run in =queued= and sets =lease_until= to the time of the next attempt. =ClaimNextRun= does not take a queued run before that time, by the clock of the database. The other runs of the model do not wait. A cancel ends the queued run at once, and =POST /api/runs/{id}/retry= removes the time. The delay is 15 s with jitter (open question 21). It is the field =RetryDelay= of =queue.Config=, and the store takes it as a parameter, so a test uses a short value.
+
+** Alternatives considered
+
+The draft round of 2026-12-23 gave 5 designs. The sources are the agents =claude-draft=, =codex-draft= and =agy-draft=.
+
+- **A1. Go streams stored columns, and Python jobs do the matrix work (recommended, sources: claude-draft, agy-draft):** Go serves each answer that stored files can give. CPU jobs run =preprocess= and =build_request= from trusted specifications. Done batches work with no new computation, and a download stays 1 request. The CSV code exists in 2 languages, so golden files are necessary (open questions 1 and 6).
+- **A2. Workers publish the missing results, and Go streams them (recommended by its source, sources: codex-draft):** The derivation jobs write the cohort results of each step as new files. The Python functions stay the only source of the numbers. Old generations need a second path. The code shows that the results of each step are already in =view.json=, so this design uses A2 only for =gene_stats.npy= (open questions 1, 12 and 20).
+- **A3. Workers write each export as a complete file (not recommended, sources: claude-draft):** Go copies 1 object for each download. The bytes are equal by construction. Existing batches need a new derivation, and each batch stores a table for each step (open question 1).
+- **A4. Each export is a job on demand (not recommended, sources: agy-draft, claude-draft, codex-draft):** The route gives 202, and the client reads the job until the file is ready. Python makes all bytes. Each download link, the step slider and the MCP tools must change, and a small CSV waits for a pod (open questions 1 and 6).
+- **A5. A Python process in the server pod (not recommended, sources: agy-draft):** The FastAPI read code runs beside Go and serves the reads and the dry run. A matrix of 240 million values does not fit in 512 MiB, and a fault of this process stops the control plane (open question 4).
+
+** What is not covered
+
+- The Scavenger contract of the spoke. Go sends 5 flat fields to =/v1/scavengers=. The FastAPI application sends a full specification to =/v1/scavengers/<namespace>/<name>=.
+- A cancel of a GPU training job that also deletes its Scavenger.
+- The routes =GET /api/training/{id}/download=, =DELETE /api/training/{id}=, and =POST= and =DELETE= on =/api/training/{id}/deploy=.
+- A backfill of =gene_stats.npy= for old runs (open question 12).
+
+* Migration
+
+There is no change of the database schema. The server image and the worker image change together, and 1 Helm release installs both.
+
+| Data or caller of the old version                                          | After the change                                                                                                                                                             |
+|----------------------------------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =samples.source = upload=                                                    | The preprocess route reads it as =h5ad=. New rows have =h5ad= or =xenium= (open question 18)                                                                                       |
+| Manifests with ="nan"= symbols                                               | =SampleGenes= returns =null=. No manifest changes                                                                                                                                |
+| =ingest=, =preprocess=, =preprocess_dry_run= and =build_request= jobs in the queue | The new worker gives a typed failure for a specification with no =spec_version=. The user uploads the file again, starts the preprocess job again, or makes a new training job |
+| Batches with no =min_cells_per_sample=                                       | The stored arguments stay. The default applies to new batches                                                                                                                |
+| Runs with no =gene_stats.npy=                                                | =scope=genes= gives 409 with the message to recluster the run or to run it again                                                                                               |
+| Generations of the backfill                                                | Their columns have the names of the FastAPI application. The inventory of 2026-12-23 found no missing file (open question 12)                                                |
+| Callers of the older column names                                          | They work for 1 release (open question 8)                                                                                                                                    |
+
+** Rollout and rollback
+
+1. Release =designs/web-runtime-run-fixes.org= first (open question 11).
+2. Build both images from 1 commit, and install them in =singlomers-web-staging=.
+3. Run T18 on staging.
+4. Install the release in production with =smokeAdminOnly=true=, run the checks as an administrator, then permit writes. No generation needs a rebuild (open question 12, consideration 36).
+5. For a rollback, cancel the active =preprocess=, =ingest= and =build_request= jobs, then run =helm rollback=. The old server can read all rows that the new server wrote.
+
+* Edge cases
+
+- A =gene_key= column repeats an ID. The route returns each row, and the UI list has a key for each position (open question 14).
+- The sample has no symbol column. Each =symbol= is =null=.
+- An =obs= name has =/= or =:=. The route takes the rest of the path as the name, and the split uses only the first =:=.
+- The sample manifest is missing. The genes and column routes give 404, as today.
+- 2 users start equal preprocess jobs. The second request returns the =job_id= of the first (open question 15).
+- The derived content equals an existing sample with another parent. The existing row stays, and the job returns it.
+- A user deletes the parent during a run. The delete gives 409, also when it starts at the same time as the run (open question 24). During a dry run, the delete succeeds and cancels the job, as =DeleteSampleTx= does today.
+- No cell passes the QC. The job fails with 400 and the message of the pipeline.
+- The parent has more values than the limit in the selected layer. The worker fails the job with 413.
+- A Xenium archive has no =cells.csv.gz=. The job fails with 400.
+- 2 uploads of 1 archive with different =min_counts= give 2 samples.
+- A batch is =done= and some members failed. The table and the archive have the done members, and =manifest.json= lists the others (open question 16).
+- A label or a sample name has a comma or a quote. =encoding/csv= quotes it.
+- The truth column of a comparison has numbers. The route gives 400, because the manifest stores numbers as =float32= and their text is not that of the source.
+- The client closes the connection during a table. Go releases the reader lease.
+- A query of records matches more than the page. =_meta.total_matching= has the full number.
+- The model fails for longer than 15 s. The run uses its second attempt and fails, and =POST /api/runs/{id}/retry= starts it again.
+
+* Bugs and design considerations
+
+** Review passes
+
+| Pass                           | Date       | What was read or run                                                                                                                                                                                                                                                                   | Entries                |
+|--------------------------------+------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+------------------------|
+| Code of today                  | 2026-12-23 | =httpapi/{samples,batches,runs,server,jobs}.go=, =export/=, =store/{jobspec,queue,store}.go=, =jobs/controller.go=, =training/manager.go=, =worker_cli.py=, =worker_jobs.py= and the FastAPI modules at =bf1b17f=                                                                                      | 1-15                   |
+| Data of today                  | 2026-12-23 | Staging: genes, both preprocess jobs, batch CSV files, archive, run CSV files, =build_request=, with a sample of 1,000 cells. Production data is not read                                                                                                                                | 1-4, 11                |
+| Inputs and formats             | 2026-12-23 | Content types, =min_counts=, =gene_key=, =step=, =kind=, column names, label text, missing values                                                                                                                                                                                              | 8, 12, 20-22           |
+| State and versions             | 2026-12-23 | Old manifests, old generations, =samples.source=, queued jobs of the old server                                                                                                                                                                                                          | 18, 19                 |
+| Concurrency and order          | 2026-12-23 | Equal and different preprocess jobs, name allocation, delete during a job, recluster during a stream                                                                                                                                                                                   | 16, 17, 23             |
+| Failure and partial completion | 2026-12-23 | Refused signer reads, a fault after the first byte, a crash between promotion and commit                                                                                                                                                                                               | 3, 11, 13, 24          |
+| Limits and performance         | 2026-12-23 | 512 MiB of the server, 16 GiB of the worker, 1,000,000 cells of a batch, 240,000,000 stored values                                                                                                                                                                                     | 15, 25, 26             |
+| Security and trust             | 2026-12-23 | Body of the client in a specification, exact reads, revocation header                                                                                                                                                                                                                  | 2, 7, 14               |
+| Compatibility and migration    | 2026-12-23 | Callers in =web/ui/src=, =server/internal/mcp= and =web/e2e=                                                                                                                                                                                                                                 | 18, 27                 |
+| Operation                      | 2026-12-23 | Staging deploy with =helm=, rollback of 2 images, checks through a port-forward                                                                                                                                                                                                          | 19                     |
+| The human loop                 | 2026-12-23 | Time of a preview in the modal, text of the refusals, incomplete downloads                                                                                                                                                                                                             | 24, 28                 |
+| Trial                          | 2026-12-23 | Staging trial of the faults. No prototype of the new code                                                                                                                                                                                                                              | 1-4, 11                |
+| Agent draft                    | 2026-12-23 | =dd-draft=, task =web-runtime--web-runtime-parity--draft=, round 01, sources =claude-draft=, =codex-draft=, =agy-draft=: 72 facts, 5 designs, 21 questions                                                                                                                                       | Q1-Q19                 |
+| Agent grill                    | 2026-12-23 | =dd-grill=, task =web-runtime--web-runtime-parity--grill=, round 01, sources =claude-grill=, =codex-grill=, =agy-grill=: 21 findings, all folded, 3 as open questions                                                                                                                            | 29-34, questions 22-24 |
+| Agent review                   | 2026-12-23 | =dd-review=, task =web-runtime--web-runtime-parity--review=, rounds 01 and 02, sources =claude-review=, =codex-review=, =agy-review=: 18 and 12 findings, all folded                                                                                                                             | 29, 35, 36             |
+| Implementer's read             | 2026-12-23 | Each file and function of the work plan at =c212499=: =store/{queue,conflicts}.go=, =jobs/controller.go=, =training/manager.go=, =httpapi/=, =export/=, =derive.py=, =batch_derive.py=, =samples.py=, =001_init.sql= and the modal. The files that change exist, and the new files do not. No new question | 23                     |
+
+** Bugs in what exists
+
+1. The genes route returns strings, and the simulation form stops.
+   - Evidence :: =server/internal/httpapi/samples.go= =handleSampleGenes=; =NewRun.svelte:727=. Staging returned =["ENSG00000196460", ...]=.
+   - Resolution :: Design, Sample genes. Step 1.
+   - Test :: T1, T17.
+   - State :: addressed.
+2. The preprocess route writes the body of the client as the job specification. A client can set =staging_key=, =result_key= or a bucket name.
+   - Evidence :: =samples.go= =handlePreprocessSample=. Both jobs failed on staging with exit code 1.
+   - Resolution :: Design, Preprocess and QC. Steps 11 to 14.
+   - Test :: T3, T4, T5, T6.
+   - State :: addressed.
+3. The =build_request= specification has no =allowed_reads=, and the refused read crashes the worker.
+   - Evidence :: =training/manager.go=, =SubmitOrAdvance=. Training job 2 on staging failed after 2 attempts.
+   - Resolution :: Design, Training inputs. Step 15.
+   - Test :: T10.
+   - State :: addressed.
+4. The CSV files and the archive of a batch have wrong content, and the comparison routes do not exist.
+   - Evidence :: =httpapi/batches.go= lines 377-397 and 473-502. Staging returned =0x2c3fde038220= as =cells= and an archive of 2,048 bytes.
+   - Resolution :: Design, Tables, archive and comparison. Steps 5 to 8.
+   - Test :: T7, T8, T9.
+   - State :: addressed.
+5. A batch stores no default for =min_cells_per_sample=, and =/api/config= gives values in place of types.
+   - Evidence :: =readBatchRequest=; =server.go:347=; =app.py:166=.
+   - Resolution :: Design, Batch default and configuration. Step 3.
+   - Test :: T11.
+   - State :: addressed.
+6. The sample column route does not accept =x=, =y=, =obs:<name>= or =gene:<id>=. A gene answer is JSON.
+   - Evidence :: =samples.go= =handleSampleColumn=.
+   - Resolution :: Design, Sample rows and sample columns. Step 2.
+   - Test :: T2.
+   - State :: addressed.
+7. The server and the MCP client use different headers for a revoked user. A deleted user has no header.
+   - Evidence :: =server.go:173=; =webclient/user.go:38=; =webtest/fake.go:103=; =app.py:1359=.
+   - Resolution :: Design, Revocation. Step 4.
+   - Test :: T12.
+   - State :: addressed.
+8. The worker reads a Xenium archive as =.h5ad=.
+   - Evidence :: =worker_cli.py:299=. No Go or worker file reads =content_type= or =min_counts=.
+   - Resolution :: Design, Upload of a Xenium archive. Steps 11 and 13.
+   - Test :: T5, T6.
+   - State :: addressed.
+9. =records.jsonl= ignores its query, so =singlomers_query_run_records= returns rows that do not match.
+   - Evidence :: =export.go= =StreamRunRecordsJSONL=; =mcp/tools/runs.go:223=.
+   - Resolution :: Design, Records and report of a run. Steps 9 and 10.
+   - Test :: T13.
+   - State :: addressed.
+10. =report.md= has no result.
+    - Evidence :: =export.go= =WriteRunReportMD=.
+    - Resolution :: Design, Records and report of a run. Step 9.
+    - Test :: T13.
+    - State :: addressed.
+11. A retryable =5xx= has no delay before the next attempt.
+    - Evidence :: =store/queue.go:184=. Runs 3 and 4 on staging failed at 20:10:14 UTC with 2 attempts each.
+    - Resolution :: Design, Delay after a fault of the model. Step 16.
+    - Test :: T14.
+    - State :: addressed.
+12. A missing gene symbol is the text ="nan"= or ="None"= in the manifest.
+    - Evidence :: =worker_cli.py=, =build_sample_artifacts=, step 4.
+    - Resolution :: Design, Sample genes. Step 1.
+    - Test :: T1.
+    - State :: addressed.
+13. The export handlers drop an error that occurs after the status 200.
+    - Evidence :: =httpapi/runs.go=, =_ = export.Stream...=.
+    - Resolution :: Design, Tables, archive and comparison. Steps 5 to 7.
+    - Test :: T7.
+    - State :: addressed.
+14. The controller writes =upload= as the source, and it writes no parent, no provenance and no conversion. A second upload of equal content changes the name of the sample.
+    - Evidence :: =jobs/controller.go=, case ="ingest", "preprocess"=.
+    - Resolution :: Design, Preprocess and QC; Upload of a Xenium archive. Step 14.
+    - Test :: T6.
+    - State :: addressed.
+15. =ingest= and =build_request= hold whole files in memory.
+    - Evidence :: =worker_cli.py= =get_bytes=. =ingest= of a 310 MB file used 1,115 MB on staging.
+    - Resolution :: Design, Upload of a Xenium archive; Training inputs. Steps 13 and 15.
+    - Test :: T5, T10.
+    - State :: addressed.
+
+** Hazards of the design
+
+16. 2 jobs select the same free name for 2 derived samples.
+    - Evidence :: The worker has no database, and a name from the specification can be old.
+    - Resolution :: Design, Preprocess and QC. The controller selects the name in its transaction, under an advisory lock on the name. Step 14.
+    - Test :: T6.
+    - State :: addressed.
+17. A recluster replaces the generation of a run during a download.
+    - Evidence :: =artifact_readers= holds a generation for the reader.
+    - Resolution :: Design, Tables, archive and comparison. A stream reads 1 generation from start to end. A batch export holds a lease for each generation.
+    - Test :: T7, T8.
+    - State :: addressed.
+18. A caller that this repository does not have uses the older column names.
+    - Evidence :: A search of =web/ui/src= and =server/internal/mcp= found no caller of the older names. The plugin skills and scripts of users are not checked.
+    - Resolution :: Open question 8. Step 2.
+    - Test :: T2.
+    - State :: addressed.
+19. A new worker reads a specification of the old server after a rollback or during a release.
+    - Evidence :: The queue survives a release.
+    - Resolution :: Migration. The handler fails with 422 for a missing =spec_version=. Step 13.
+    - Test :: T5.
+    - State :: addressed.
+20. The category order of the sample manifest is not the order that the client reads.
+    - Evidence :: =build_sample_artifacts= sorts the categories. =category_codes()= uses the order of pandas.
+    - Resolution :: Design, Sample rows and sample columns. Go maps the codes to the order of =summary.obs=. Step 2.
+    - Test :: T2.
+    - State :: addressed.
+21. Go and Python write a number with different text. For example, Python writes =3.0= and =1000000.0=, and the shortest form of Go gives =3= and =1e+06=.
+    - Evidence :: =iter_batch_table_csv()= writes =float32= values with the text of numpy.
+    - Resolution :: Design, Tables, archive and comparison. 1 function gives the text of numpy, and the golden files have small, large and whole values. Step 5.
+    - Test :: T7.
+    - State :: addressed.
+22. The percentile and the rounding of the leaderboard differ from numpy.
+    - Evidence :: =gene_leaderboard()= uses linear interpolation and =round(value, 4)=.
+    - Resolution :: Design, Tables, archive and comparison. The golden files have even and odd numbers of members and missing values. Step 6.
+    - Test :: T7.
+    - State :: addressed.
+23. The delay of =lease_until= in the state =queued= changes the recovery of expired leases.
+    - Evidence :: =RecoverExpiredRunLeases= reads =lease_until= of active rows.
+    - Resolution :: Design, Delay after a fault of the model. The recovery reads only =running= and =waiting= rows, and a claim writes a new =lease_until=. The test covers a restart in the delay. Step 16.
+    - Test :: T14.
+    - State :: addressed.
+24. A crash between the promotion of =sample.h5ad= and the commit leaves an object with no row.
+    - Evidence :: The promotion runs before the transaction, also for =ingest= today.
+    - Resolution :: No change. The next attempt writes the same key, because the ID is the hash of the content.
+    - Test :: T6.
+    - State :: accepted.
+25. A table of 1,000,000 cells uses too much memory or time in the server.
+    - Evidence :: 64 probability columns of 1,000,000 cells have 256 MB.
+    - Resolution :: Design, Tables, archive and comparison. Go reads blocks of 65,536 cells, and M1 measures 2 streams with a slow client (open question 17).
+    - Test :: T7.
+    - State :: addressed.
+26. The cell IDs of a sample with 1,000,000 cells are 1 JSON file of about 40 MB.
+    - Evidence :: =readCellIDs= reads the full file.
+    - Resolution :: Step 5 reads the file as a stream of tokens. A batch table opens the file of 1 member at a time.
+    - Test :: T7.
+    - State :: addressed.
+
+** Considerations and trade-offs
+
+27. The CSV, the comparison and the report exist in Go and in Python.
+    - Evidence :: A1 against A3.
+    - Resolution :: Open question 1. =server/internal/export/testdata= has golden files from a script that calls the Python functions. The Python tests fail when the script gives other bytes.
+    - Test :: T7, T8, T9, T13.
+    - State :: addressed.
+28. A dry run waits for the start of a pod.
+    - Evidence :: On staging, a small upload took 6 s to 9 s on a warm node, and 140 s when the node was cold.
+    - Resolution :: Open question 4. M4 measures it. The modal shows the state of the job.
+    - Test :: none. The time is a measurement.
+    - State :: accepted.
+
+** Found by the grill pass
+
+29. The Go server has a limit of 0 for the size of a preprocess request. No route checks it today, and a check with this value refuses each request.
+    - Evidence :: =server.go= has the field =MaxPreprocessNnz=, and only =handleConfig= reads it. =main.go= has no flag for it, and no code gives a default. No template of the chart reads =maxPreprocessNnz=.
+    - Resolution :: Design, Preprocess and QC, check 4. Step 12.
+    - Test :: T4.
+    - State :: addressed.
+30. A check of the layer refuses =X=.
+    - Evidence :: =PreprocessModal.svelte= sends =layer: null= for =X=, and =samples.py= checks only a layer that is not =None=.
+    - Resolution :: Design, Preprocess and QC, check 3. Step 12.
+    - Test :: T4.
+    - State :: addressed.
+31. A short database fault deletes the grants of a valid user.
+    - Evidence :: =AccessGuard= has 1 branch for each error that is not =ErrUserRevoked=. The client deletes the grants when it sees the header.
+    - Resolution :: Design, Revocation. Step 4.
+    - Test :: T12.
+    - State :: addressed.
+32. A recluster deletes its new =gene_stats.npy=, and the older file stays in the manifest.
+    - Evidence :: =publish_clusters()= deletes each file that is not in its list of 3 names.
+    - Resolution :: Design, Records and report of a run. Step 10.
+    - Test :: T13.
+    - State :: addressed.
+33. A delete of the parent and a preprocess request succeed at the same time.
+    - Evidence :: =checkSampleDeleteConflicts= reads =cpu_jobs= with no lock on the sample, and =cpu_jobs.ref_id= has no foreign key.
+    - Resolution :: Open question 24. Step 12.
+    - Test :: T4.
+    - State :: addressed.
+34. GC removes a generation during a long download when the lease renewal fails.
+    - Evidence :: =startLeaseRenewer= ignores the error, and =RenewReaderLease= does not check the number of rows.
+    - Resolution :: Design, Tables, archive and comparison. Step 5.
+    - Test :: T7.
+    - State :: addressed.
+** Found by the review pass
+
+35. The new specification of =build_request= removes the protection of its samples.
+    - Evidence :: =checkSampleDeleteConflicts= finds a training job only by =spec->'sample_ids'=.
+    - Resolution :: Design, Training inputs. Step 15.
+    - Test :: T10.
+    - State :: addressed.
+36. A rebuild of a =done= run cannot publish its generation.
+    - Evidence :: =domainUpdater= changes a run for =derive_run= only in the state =deriving=.
+    - Resolution :: No rebuild is necessary. On 2026-12-23, the 134 embedding runs, the 9 simulation runs and the 2 embedding batches that are =done= in production, with no classification run, had each file of the exports, and each sample had its manifest. Step 18 counts again. If a file is missing then, the release stops for a decision of the user.
+    - Test :: none. The count is a step of the release.
+    - State :: addressed.
+
+* Testing
+
+A test of a Go route is in a new file that uses only existing helpers. A test of a worker handler is in =web/tests/test_worker_cli.py=. A test that uses the HTTP routes or the command line of the worker fails on =bf1b17f= with an assertion. A test of a new function cannot compile or import there, so this rule does not apply to it. "Golden" means bytes that the Python reference function wrote.
+
+| Id  | Level      | Check                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+|-----+------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| T1  | Go, UI     | Genes: golden of =sample_genes()= for the default key, another key, repeated symbols, and symbols that are =None=, =NaN= or empty. 400 for an unknown key. Vitest renders a list with repeated IDs with no error                                                                                                                                                                                                                                                                                                            |
+| T2  | Go         | Sample columns: bytes equal =sample_column()= for =x=, =y= with =coordinates_key=, a number, a category, a boolean, missing categories and a gene. 404 for an unknown name. The older names work. The =Sample= object equals =format_sample()=, with =conversion= as an object. The older names have the same bodies as before, except =x= and =y=, with JSON for a gene position. =x= is a coordinate when =obs= has a column =x=                                                                                                      |
+| T3  | Go         | Specifications of =ingest=, =preprocess= and =build_request=: exact =allowed_reads=, =spec_version=, no field from the client outside the payload                                                                                                                                                                                                                                                                                                                                                                               |
+| T4  | Go         | Preprocess admission: 404, 400 for a derived parent, an unknown field and an unknown layer, 413, 507. A =null= layer gives 202. The program =singlomers-web= with no flag has the limit 240,000,000. 2 equal requests at the same time share a job. Different presets run at the same time. A delete and a request at the same time never both succeed. An upload with no =min_counts= has 20, a content type with =charset= is accepted, and more than 4 GiB gives 413. A selected layer with an =X= above the limit gives 202 |
+| T5  | Python     | =preprocess_file()= equals =preprocess_sample()= in report and content. A dry run writes no object. A Xenium fixture gives the result of =add_xenium()=. An old specification gives 422. An unknown =target_model= gives 400. A signer that refuses other keys accepts each job. A selected layer above the limit gives 413, and a layer within the limit succeeds when =X= is above it                                                                                                                                         |
+| T6  | Go         | Controller: source, conversion, parent, provenance, free name with 2 jobs at the same time, equal content, stale attempt. =GET /api/jobs/{id}= returns the full =Sample=, at the top level and in =sample=, and the MCP tool returns no preview                                                                                                                                                                                                                                                                             |
+| T7  | Go         | Run table, batch summary and batch table equal their golden files for 3 tasks and each =step=. 400 for a bad =step=, 409 for a batch that is not done. A storage fault in the stream stops the connection, and a lease renewal that changes no row does also                                                                                                                                                                                                                                                              |
+| T8  | Go         | Archive: names, order, sizes and content for =output=, =annotated= gives 202, an unknown kind gives 400. A batch with a failed member lists it in =excluded= of =manifest.json=                                                                                                                                                                                                                                                                                                                                               |
+| T9  | Go         | Comparison of a run and a batch equals the golden of Python, with a sample that has no truth column. 404 for an unknown column, 400 for a number column                                                                                                                                                                                                                                                                                                                                                               |
+| T10 | Go, Python | =build_request=: a job reads its samples only. A missing sample fails the training job with a message. A refused read gives 422 and no crash. The staged file equals =request_body()=. The label column of a =classifier-fit= stays. A delete of a sample during an active job gives 409. A delete at the same time as the admission never leaves a job with a missing sample. An old specification gives 422                                                                                                               |
+| T11 | Go         | Batch: absent, null and empty values store 100 in the batch and in each run. An explicit value stays. 1, 65 or repeated samples give 400. =/api/config= equals the type map of Python                                                                                                                                                                                                                                                                                                                                   |
+| T12 | Go         | The real =AccessGuard= and the real MCP client: a revoked user and a deleted user give =ErrRevoked=, 1 call of =OnRevoked= and =400 invalid_grant=. Another 403 and a database fault do not                                                                                                                                                                                                                                                                                                                                   |
+| T13 | Go, Python | Records equal the golden for each filter, sort and scope. 400 for a bad parameter. The report equals the golden for 3 tasks and a truncated digest. =gene_stats.npy= gives the values of =collect_gene_records()=, also after a recluster that changes the number of clusters. =scope=genes= of an embedding with no =gene_stats.npy= gives 409                                                                                                                                                                               |
+| T14 | Go         | After a =500=, the run is not claimed before =RetryDelay=, which is 15 s by default. The second attempt succeeds. A restart in the delay does not use an attempt                                                                                                                                                                                                                                                                                                                                                          |
+| T15 | Chart, all | =gofmt=, =go vet=, =go test -race=, =ruff=, =pytest=, =npm run check=, =npm test=, =npm run build=, the chart scripts                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| T16 | Python     | The script of the golden files gives the bytes that are in =server/internal/export/testdata=                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| T17 | End to end | Playwright on the Go server: add 2 perturbations, preview and create a derived sample, download each CSV file and the archive, compare with a truth column, upload a Xenium archive                                                                                                                                                                                                                                                                                                                                   |
+| T18 | Staging    | The checks of T17 with a real sample, 1 training job that ends =build_request= with =done=, =singlomers_query_run_records= with a filter, and =singlomers_preprocess_sample= as a dry run and as a run                                                                                                                                                                                                                                                                                                                        |
+
+* Measurement
+
+Nothing is measured yet. The numbers below are targets.
+
+| Id | Target                                                                                                                             | How to measure                                                       |
+|----+------------------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------|
+| M1 | Peak RSS of a server pod less than 450 MiB with 2 batch tables of 1,000,000 cells and a slow client. No restart (open question 17) | A generated generation on staging, =kubectl top pod= each 5 s, Go heap |
+| M2 | Genes of a sample with 60,000 genes: p95 less than 1 s                                                                             | 20 requests on staging                                               |
+| M3 | =preprocess= of a matrix with 240,000,000 values: peak RSS less than 16 GiB and time less than 3,600 s                               | =cpu_jobs.peak_rss_bytes= and times                                    |
+| M4 | Dry run of a sample with 100,000 cells on a warm node: less than 30 s from the request to the report                               | 5 requests on staging                                                |
+| M5 | =build_request=: peak RSS does not grow with the number of samples                                                                   | 1 sample and 5 samples of 300 MB                                     |
+| M6 | Batch table of 1,000,000 cells: first byte in less than 2 s, and the end before the timeout of the gateway                         | =curl -w= on staging and through the gateway                           |
+
+* Open questions
+
+1. Where are the bytes of the CSV files made?
+   - Option A :: Go writes them from stored columns, with golden files of Python. Done batches work at once.
+   - Option B :: The derivation jobs write the missing results as files, and Go streams them. Old generations need a second path.
+   - Option C :: The derivation jobs write each complete CSV file. Old batches need a new derivation.
+   - Option D :: Go writes all that stored columns can give, and a job writes only what needs a matrix.
+   - Recommendation :: D. Each column of the 3 run tables, the batch summary and the batch table is stored today. Only the gene statistics of question 20 need a matrix.
+   - The body is written for D.
+   - Decision :: D.
+   - Reflected in :: Summary; Design, Tables, archive and comparison; Testing (T7, T9, T16); Work plan steps 5, 6 and 8. The body was written for D and matches.
+2. What is the scope?
+   - Option A :: The 7 faults of the list in =designs/web-runtime-run-fixes.org= only, with the 2 comparison routes of fault 4.
+   - Option B :: Option A and the faults that this draft and the staging trial found: Xenium upload, records, report and the retry delay.
+   - Option C :: Option B and the 4 routes for trained models (download, delete, deploy, undeploy).
+   - Option D :: Option C and the Scavenger contract, so that GPU training works from end to end.
+   - Recommendation :: B, and a separate design for the training routes and the Scavenger contract. That work needs mounts, credentials and a trial with a GPU. Without it, fault 3 is corrected and GPU training still stops at the next step.
+   - The body is written for B.
+   - Decision :: B.
+   - Reflected in :: Background; Goals and non-goals; Design, What is not covered; Work plan steps 9, 10, 13 and 16. The body was written for B and matches.
+3. What happens to =web/e2e/app.spec.ts=, which the workflow does not run?
+   - Option A :: Change it to run on the Go server, and run it in the workflow beside =runtime.spec.ts=.
+   - Option B :: Move its valid cases into =runtime.spec.ts=, then delete it and its FastAPI server entry.
+   - Option C :: Keep it as a test of the FastAPI application on demand.
+   - Recommendation :: B. 1 file on 1 server covers the functions that users have.
+   - The body is written for B.
+   - Decision :: B.
+   - Reflected in :: Testing (T17); Work plan step 17. The body was written for B and matches.
+4. Where does a dry run of the preprocessing run?
+   - Option A :: In a worker job on the lane =interactive=. The UI and the MCP tool already wait for a job.
+   - Option B :: In Go, as an estimate from the summary with no matrix. The report is not exact.
+   - Option C :: In a Python process in the server pod.
+   - Recommendation :: A. The function reads the matrix, which does not fit in the server pod.
+   - The body is written for A.
+   - Decision :: A.
+   - Reflected in :: Design, Preprocess and QC; Testing (T5); Work plan step 13. The body was written for A and matches.
+5. How does the worker get the gene vocabulary of =target_model=?
+   - Option A :: The worker reads the vocabulary of a CIFM model from the =singlomers= package. For a trained model, Go adds =config.json= of its =model_uri= to =allowed_reads=. A model with no source gives 400.
+   - Option B :: Go finds the vocabulary, writes it as an object of the job and lists it.
+   - Option C :: Only =target_model = null= works in this design.
+   - Recommendation :: A. The package is in the worker image, and it is the first source of the FastAPI application. Go has no copy of these vocabularies. The provenance records the SHA-256 of the vocabulary.
+   - The body is written for A.
+   - Decision :: A.
+   - Reflected in :: Design, Preprocess and QC; Work plan steps 12 and 13. The body was written for A and matches.
+6. How is =archive.tar?kind=output= made?
+   - Option A :: Go streams the tar and copies each output object in blocks.
+   - Option B :: A job writes 1 tar object, and the route gives 202.
+   - Option C :: The route gives a list of signed URLs.
+   - Recommendation :: A. The objects exist and their sizes are known. The route stays a direct download.
+   - The body is written for A.
+   - Decision :: A.
+   - Reflected in :: Design, Tables, archive and comparison; Testing (T8); Work plan step 7. The body was written for A and matches.
+7. What do the batch default and =/api/config= give?
+   - Option A :: The FastAPI contract: 100 for an absent, null or empty value, 2 to 64 samples, and a map of types in =/api/config=.
+   - Option B :: The same default, and =/api/config= keeps values and shows ="100"=.
+   - Option C :: Option A, and a value below a limit gives 400.
+   - Recommendation :: A. The body of =runtime.spec.ts= then puts =min_cells_per_sample= in =arguments=, because its samples have 48 cells.
+   - The body is written for A.
+   - Decision :: A.
+   - Reflected in :: Design, Batch default and configuration; Testing (T11); Work plan step 3. The body was written for A and matches.
+8. Do the older names of the sample columns stay?
+   - Option A :: Remove them now.
+   - Option B :: Keep them for 1 release with a log line, then remove them.
+   - Option C :: Keep them.
+   - Recommendation :: B. This repository has no caller, but scripts of users are not known. A name with a prefix always has priority.
+   - The body is written for B.
+   - Decision :: B.
+   - Reflected in :: Design, Sample rows and sample columns; Migration; Testing (T2); Work plan step 2. The body was written for B and matches.
+9. Which ID does a derived sample or a Xenium sample have?
+   - Option A :: The full SHA-256 of 64 characters, as each upload of the Go server.
+   - Option B :: The first 16 characters, as the FastAPI application.
+   - Recommendation :: A. Existing IDs do not change. Equal content from the time before the cutover then has a second row.
+   - The body is written for A.
+   - Decision :: A.
+   - Reflected in :: Design, Upload of a Xenium archive; Testing (T6); Work plan steps 13 and 14. The body was written for A and matches.
+10. Which header tells the MCP client that a user is revoked, and does a deleted user get it?
+    - Option A :: The server sends =X-Singlomers-User: revoked= for a revoked user and for a deleted user.
+    - Option B :: Option A for a revoked user only.
+    - Option C :: The client changes to =X-Singlomers-Revoked: 1=.
+    - Option D :: Both headers for 1 release.
+    - Recommendation :: A. The FastAPI application, the client and the fake server use this header. The server and the client are 1 binary, so a transition has no use.
+    - The body is written for A.
+    - Decision :: A.
+    - Reflected in :: Design, Revocation; Testing (T12); Work plan step 4. The body was written for A and matches.
+11. When does this work start, and when is it released?
+    - Option A :: Start now on a branch from =fix/web-runtime-runs=. Release the run fixes first.
+    - Option B :: Start now, and release both together.
+    - Option C :: Wait until the run fixes are released and merged.
+    - Recommendation :: A. The run path in production fails today, and it must not wait for this work.
+    - The body is written for A.
+    - Decision :: A.
+    - Reflected in :: Migration, Rollout and rollback; Work plan step 18. The body was written for A and matches.
+12. What happens with generations that do not have the necessary files?
+    - Option A :: Count them first. Rebuild only those that miss a file, into new generations.
+    - Option B :: Rebuild all generations before the release.
+    - Option C :: Build a missing file on the first request, in a job.
+    - Recommendation :: A. The columns of question 1 are in each generation of =derive_run=. The number of old generations in production with a missing file is not known.
+    - The body is written for A.
+    - Decision :: A.
+    - Reflected in :: Design, What is not covered; Migration; Work plan step 18. The body was written for A and matches.
+13. How does the client get the new =Sample= from a completed job?
+    - Option A :: =GET /api/jobs/{id}= reads the row of =sample_id= and adds the =Sample= to the answer.
+    - Option B :: The controller stores the full =Sample= in =cpu_jobs.result=.
+    - Recommendation :: A. The stored result stays small, and the client gets the current row. The fields are at the top level for the UI and in =sample= for the MCP tool.
+    - The body is written for A.
+    - Decision :: A.
+    - Reflected in :: Design, Sample rows and sample columns; Testing (T6); Work plan step 14. The body was written for A and matches.
+14. What happens with a repeated gene ID?
+    - Option A :: The route returns each row, and the UI uses the position in the key of its list.
+    - Option B :: The route returns an ID 1 time.
+    - Option C :: The route refuses the =gene_key=.
+    - Recommendation :: A. This is the answer of the FastAPI application, and the UI cannot stop.
+    - The body is written for A.
+    - Decision :: A.
+    - Reflected in :: Design, Sample genes; Edge cases; Testing (T1); Work plan step 1. The body was written for A and matches.
+15. What happens when 2 preprocess requests for 1 sample are active?
+    - Option A :: Equal requests share 1 job. Different options run at the same time.
+    - Option B :: Each request has its own job.
+    - Option C :: The second request gives 409, as the index gives today.
+    - Recommendation :: A. A user who changes the preset gets a new preview at once, and a double click does not start 2 large jobs.
+    - The body is written for A.
+    - Decision :: A.
+    - Reflected in :: Design, Preprocess and QC; Edge cases; Testing (T4); Work plan step 12. The body was written for A and matches.
+16. Which members are in the exports of a done batch with failed members?
+    - Option A :: The done members. =manifest.json= lists the members that are not in the archive.
+    - Option B :: The export gives an error when a member failed.
+    - Option C :: The done members with no list, as the FastAPI application.
+    - Recommendation :: A. The CSV files stay equal to those of the FastAPI application, and the archive hides nothing.
+    - The body is written for A.
+    - Decision :: A.
+    - Reflected in :: Design, Tables, archive and comparison; Edge cases; Testing (T8); Work plan step 7. The body was written for A and matches.
+17. What is the memory limit of the exports in the test M1?
+    - Option A :: Peak RSS of the pod less than 450 MiB, with 2 streams of 1,000,000 cells and a slow client.
+    - Option B :: Less than 32 MiB of Go heap for each stream.
+    - Option C :: Less than the pod limit of 512 MiB.
+    - Recommendation :: A. It is the value that Kubernetes acts on, and it has a margin. The heap of each stream is recorded also.
+    - The body is written for A.
+    - Decision :: A.
+    - Reflected in :: Bugs and design considerations; Measurement (M1). The body was written for A and matches.
+18. Which value of =samples.source= does an upload have, and which values are raw?
+    - Option A :: New uploads get =h5ad= or =xenium=. The preprocess route also accepts =upload= as raw.
+    - Option B :: New uploads keep =upload=, and the route accepts =h5ad=, =xenium= and =upload=.
+    - Option C :: Option A, and 1 SQL statement changes =upload= to =h5ad= in the existing rows.
+    - Recommendation :: A. The UI shows the source of a Xenium sample. No existing row changes.
+    - The body is written for A.
+    - Decision :: A.
+    - Reflected in :: Design, Preprocess and QC; Migration; Testing (T6); Work plan steps 12 and 14. The body was written for A and matches.
+19. Does =build_request= also reduce the training inputs with =request_body()=?
+    - Option A :: First the access and the streaming, then =request_body()= in the same step of the plan, with its own test.
+    - Option B :: Access and streaming only. The training reads the full samples.
+    - Option C :: No change to =build_request= until the Scavenger contract is designed.
+    - Recommendation :: A. The training image expects the files of the FastAPI application: =obsm["spatial"]= and gene IDs as the index. Without GPU training, only the files can be tested.
+    - The body is written for A.
+    - Decision :: A.
+    - Reflected in :: Design, Training inputs; Testing (T10); Work plan step 15. The body was written for A and matches.
+20. How do the gene records of an embedding or a classification get the statistics that need the matrix?
+    - Option A :: =derive_run= and =recluster= write =gene_stats.npy= with the mean, the detection rate and the values of each cluster. A run with no such file gives 409 with a message.
+    - Option B :: Go reads all of =X.csc= for each query.
+    - Option C :: =scope=genes= gives 400 for these 2 tasks.
+    - Option D :: A job for each query.
+    - Recommendation :: A. The file has about 10 MB for 30 clusters and 20,000 genes. Option B can read 1 GB for 1 query.
+    - The body is written for A.
+    - Decision :: A.
+    - Reflected in :: Design, Records and report of a run; Testing (T13); Work plan step 10. The body was written for A and matches.
+21. How long does a run wait after a retryable =5xx=?
+    - Option A :: 15 s with jitter before the second attempt.
+    - Option B :: No delay, as today. The user starts the run again.
+    - Option C :: 30 s, and a third attempt.
+    - Recommendation :: A. The fault on staging was gone 2 minutes later, and its true duration is not known. A delay costs little when the run would fail.
+    - The body is written for A.
+    - Decision :: A.
+    - Reflected in :: Design, Delay after a fault of the model; Testing (T14); Work plan step 16. The body was written for A and matches.
+22. Where does an unknown =target_model= get its 400?
+    - Option A :: In Go, with a list of the CIFM models in the Go code. The answer is immediate, and each new base model needs a change of Go.
+    - Option B :: In the worker. Go checks only the trained models, and an unknown name fails the job with 400.
+    - Recommendation :: B. The modal gives only models that exist, and Go keeps no copy of the names of the =singlomers= package.
+    - Raised on 2026-12-23 by the grill pass (=dd-grill=: =agy-grill=).
+    - The body is written for B.
+    - Decision :: B.
+    - Reflected in :: Design, Preprocess and QC (check 6); Testing (T5); Work plan steps 12 and 13. The body was written for B and matches.
+23. What is the layout of =gene_stats.npy=?
+    - Option A :: 1 array of 2 dimensions, with 1 row for each statistic. =ReadNpySlice= must learn 2 dimensions.
+    - Option B :: 1 file for the run and 1 file for each cluster. A run with 200 clusters gets 201 files.
+    - Option C :: 1 array of 1 dimension with the same rows, 1 after the other. =ReadNpySlice= reads it with no change.
+    - Recommendation :: C. It has the size of option A, 1 object, and no new code in =storage/npy.go=.
+    - Raised on 2026-12-23 by the grill pass (=dd-grill=: =agy-grill=).
+    - The body is written for C.
+    - Decision :: C.
+    - Reflected in :: Design, Records and report of a run; Bugs and design considerations (32); Testing (T13); Work plan step 10. The body was written for C and matches.
+24. What happens when a user deletes a sample while a preprocess request for it starts?
+    - Option A :: Both take a lock on the row of the sample. The delete gives 409, or the request gives 404.
+    - Option B :: No lock. Both can succeed, and the job then fails with a message that the parent is not there.
+    - Recommendation :: A. The design promises a 409, and the lock is held only for the insert of 1 job.
+    - Raised on 2026-12-23 by the grill pass (=dd-grill=: =codex-grill=).
+    - The body is written for A.
+    - Decision :: A.
+    - Reflected in :: Design, Preprocess and QC; Edge cases; Bugs and design considerations (33); Testing (T4); Work plan step 12. The body was written for A and matches.
+
+* Work plan
+
+The steps are in order. Each step is 1 commit on =feat/web-runtime-parity= in =singlomers-serve=, from =fix/web-runtime-runs=.
+
+1. =singlomers-serve=, genes: return ={id, symbol}= records and use a safe list key in the UI; tests.
+2. =singlomers-serve=, samples: the full =Sample= object and the column grammar; tests.
+3. =singlomers-serve=, batches: the default of 100, the sample limits and the types in =/api/config=; tests.
+4. =singlomers-serve=, revocation: 1 header for the server and the MCP client; tests.
+5. =singlomers-serve=, export: the text of numbers, the block reader and the run table; golden files; tests.
+6. =singlomers-serve=, export: the batch summary and the batch table; golden files; tests.
+7. =singlomers-serve=, export: the raw archive and the refusal of an unknown kind; tests.
+8. =singlomers-serve=, export: the comparison of a run and a batch; golden files; tests.
+9. =singlomers-serve=, export: the records from stored columns and the report; golden files; tests.
+10. =singlomers-serve=, worker: =gene_stats.npy= and the gene records of embedding and classification; tests.
+11. =singlomers-serve=, python: =preprocess_file()= and =convert_archive()= with no store; tests.
+12. =singlomers-serve=, store and httpapi: the specifications and the admission of =ingest= and =preprocess=; tests.
+13. =singlomers-serve=, worker: the handlers =ingest=, =preprocess= and =preprocess_dry_run=; tests.
+14. =singlomers-serve=, jobs: lineage, conversion, free names and the =Sample= of a completed job; tests.
+15. =singlomers-serve=, training: the specification and the handler of =build_request=; tests.
+16. =singlomers-serve=, queue: the delay after a retryable =5xx=; tests.
+17. =singlomers-serve=, e2e: the browser cases on the Go server, and the end of =app.spec.ts=.
+18. =singlomers-serve=, release: the inventory of old generations, staging T18, M1-M6, then production after an approval.
+
+* Work plan details
+
+** Step 1: =singlomers-serve=, genes
+
+- Repo :: =singlomers-serve=, branch =feat/web-runtime-parity=.
+- Depends on :: none.
+- Files :: =server/internal/export/samples.go= (new), =server/internal/httpapi/samples.go= (changed), =server/internal/httpapi/genes_test.go= (new), =web/ui/src/views/NewRun.svelte= (changed), 1 Vitest file (new), =web/src/singlomers_web/clamps.py= (changed), =web/scripts/write_export_goldens.py=, =server/internal/export/testdata/=, =web/tests/test_export_goldens.py= (new).
+- Tests :: T1, T16 for genes.
+- Verify :: =cd server && go test -race ./internal/httpapi -run Genes=; =npm test= in =web/ui=; =cd web && uv run pytest tests/test_export_goldens.py=. Expected: pass, and both new tests fail on =bf1b17f=.
+- Done when :: The simulation form accepts a gene perturbation on the local server.
+- Rollback :: Revert the commit.
+
+** Step 2: =singlomers-serve=, samples
+
+- Repo :: =singlomers-serve=, branch =feat/web-runtime-parity=.
+- Depends on :: step 1.
+- Files :: =server/internal/export/samples.go= (changed), =server/internal/httpapi/samples.go= (changed), =server/internal/httpapi/sample_format.go= (new), =server/internal/httpapi/server.go= (changed: the column route takes the rest of the path), =web/scripts/write_export_goldens.py= (changed), golden and test files (new).
+- Tests :: T2, T16.
+- Verify :: =cd server && go test -race ./internal/export ./internal/httpapi -run Sample=; =cd web && uv run pytest tests/test_export_goldens.py=. Expected: pass.
+- Done when :: Each name of the table in Design, Sample rows and sample columns gives the bytes of Python.
+- Rollback :: Revert the commit.
+
+** Step 3: =singlomers-serve=, batches
+
+- Repo :: =singlomers-serve=, branch =feat/web-runtime-parity=.
+- Depends on :: none.
+- Files :: =server/internal/httpapi/batches.go=, =server/internal/httpapi/server.go=, =web/e2e/tests/runtime.spec.ts= (changed), =server/internal/httpapi/batch_defaults_test.go= (new).
+- Tests :: T11.
+- Verify :: =cd server && go test -race ./internal/httpapi -run "Batch|Config"=. Expected: pass.
+- Done when :: A batch with no value stores 100 in its row and in each run.
+- Rollback :: Revert the commit.
+
+** Step 4: =singlomers-serve=, revocation
+
+- Repo :: =singlomers-serve=, branch =feat/web-runtime-parity=.
+- Depends on :: none.
+- Files :: =server/internal/httpapi/server.go= (changed), =server/internal/httpapi/mcp_revocation_test.go= (new).
+- Tests :: T12.
+- Verify :: =cd server && go test -race ./internal/httpapi ./internal/mcp/... -run Revo=. Expected: pass.
+- Done when :: A refresh for a user that an SQL statement revoked gives =400 invalid_grant=.
+- Rollback :: Revert the commit.
+
+** Step 5: =singlomers-serve=, export of runs
+
+- Repo :: =singlomers-serve=, branch =feat/web-runtime-parity=.
+- Depends on :: steps 1 and 2.
+- Files :: =server/internal/export/table.go= (new), =server/internal/export/export.go= (changed), =server/internal/httpapi/runs.go= (changed), =server/internal/store/conflicts.go= (changed: a lease renewal that changes no row is an error), =web/scripts/write_export_goldens.py= (changed), =server/internal/export/run_table_test.go=, =server/internal/httpapi/run_table_test.go=, =server/internal/store/reader_lease_test.go=, golden files (new). The names of the tests contain =RunTable= or =ReaderLease=.
+- Tests :: T7 for runs, T16.
+- Verify :: =cd server && go test -race ./internal/export ./internal/httpapi ./internal/store -run "RunTable|ReaderLease"=; =cd web && uv run pytest tests/test_export_goldens.py=. Expected: pass.
+- Done when :: The CSV of each task equals its golden file.
+- Rollback :: Revert the commit.
+
+** Step 6: =singlomers-serve=, export of batches
+
+- Repo :: =singlomers-serve=, branch =feat/web-runtime-parity=.
+- Depends on :: step 5.
+- Files :: =server/internal/export/batch.go= (new), =server/internal/httpapi/batches.go= (changed), =web/scripts/write_export_goldens.py= (changed), =server/internal/export/batch_table_test.go=, =server/internal/httpapi/batch_table_test.go=, golden files (new).
+- Tests :: T7 for batches, T16.
+- Verify :: =cd server && go test -race ./internal/export ./internal/httpapi -run Batch=; =cd web && uv run pytest tests/test_export_goldens.py=. Expected: pass.
+- Done when :: Both CSV files of each task equal their golden files, for each =step=.
+- Rollback :: Revert the commit.
+
+** Step 7: =singlomers-serve=, archive
+
+- Repo :: =singlomers-serve=, branch =feat/web-runtime-parity=.
+- Depends on :: step 6.
+- Files :: =server/internal/export/batch.go=, =server/internal/export/export.go=, =server/internal/httpapi/batches.go= (changed), 1 test file (new).
+- Tests :: T8.
+- Verify :: =cd server && go test -race ./internal/export ./internal/httpapi -run Archive=. Expected: pass.
+- Done when :: =tar tf= lists =manifest.json=, =summary.csv= and 1 file for each done member. =manifest.json= lists each other member.
+- Rollback :: Revert the commit.
+
+** Step 8: =singlomers-serve=, comparison
+
+- Repo :: =singlomers-serve=, branch =feat/web-runtime-parity=.
+- Depends on :: step 5.
+- Files :: =server/internal/export/compare.go= (new), =server/internal/httpapi/runs.go=, =server/internal/httpapi/batches.go=, =server/internal/httpapi/server.go= (changed), =web/scripts/write_export_goldens.py= (changed), =server/internal/export/compare_test.go=, =server/internal/httpapi/compare_test.go=, golden files (new).
+- Tests :: T9, T16.
+- Verify :: =cd server && go test -race ./internal/export ./internal/httpapi -run Compare=; =cd web && uv run pytest tests/test_export_goldens.py=. Expected: pass.
+- Done when :: The classification views show the confusion matrix on the local server.
+- Rollback :: Revert the commit.
+
+** Step 9: =singlomers-serve=, records and report
+
+- Repo :: =singlomers-serve=, branch =feat/web-runtime-parity=.
+- Depends on :: step 5.
+- Files :: =server/internal/export/records.go=, =server/internal/export/report.go= (new), =server/internal/export/export.go=, =server/internal/httpapi/runs.go= (changed), =web/scripts/write_export_goldens.py= (changed), =server/internal/export/records_test.go=, =server/internal/httpapi/records_test.go=, golden files (new).
+- Tests :: T13 for cells, simulation genes and the report; T16.
+- Verify :: =cd server && go test -race ./internal/export ./internal/httpapi ./internal/mcp/... -run "Record|Report"=; =cd web && uv run pytest tests/test_export_goldens.py=. Expected: pass.
+- Done when :: =singlomers_query_run_records= with =cluster=3= returns only cells of cluster 3.
+- Rollback :: Revert the commit.
+
+** Step 10: =singlomers-serve=, gene statistics
+
+- Repo :: =singlomers-serve=, branch =feat/web-runtime-parity=.
+- Depends on :: step 9.
+- Files :: =web/src/singlomers_web/derive.py=, =web/src/singlomers_web/worker_jobs.py=, =server/internal/export/records.go=, =server/internal/httpapi/runs.go=, =server/internal/export/records_test.go=, =server/internal/httpapi/records_test.go= (changed), =web/tests/test_worker_cli.py= (changed).
+- Tests :: T13 for genes.
+- Verify :: =cd web && uv run pytest tests/test_worker_cli.py tests/test_records_jsonl.py=; =cd server && go test -race ./internal/export ./internal/httpapi -run Record=. Expected: pass.
+- Done when :: The genes of a cluster have the fold change of =cluster_gene_columns()=.
+- Rollback :: Revert the commit. The extra file does no harm.
+
+** Step 11: =singlomers-serve=, functions with no store
+
+- Repo :: =singlomers-serve=, branch =feat/web-runtime-parity=.
+- Depends on :: none.
+- Files :: =web/src/singlomers_web/samples.py=, =web/src/singlomers_web/xenium.py= (changed), =web/tests/test_preprocess_file.py= (new).
+- Tests :: T5 for the functions, and the existing =test_preprocess_api.py=, =test_samples.py= and =test_xenium.py=.
+- Verify :: =cd web && uv run pytest tests/test_preprocess_file.py tests/test_preprocess_api.py tests/test_samples.py tests/test_xenium.py=. Expected: pass.
+- Done when :: The FastAPI functions call the new functions, and their tests pass with no change.
+- Rollback :: Revert the commit.
+
+** Step 12: =singlomers-serve=, specifications and admission
+
+- Repo :: =singlomers-serve=, branch =feat/web-runtime-parity=.
+- Depends on :: step 2.
+- Files :: =server/internal/store/jobspec.go=, =server/internal/store/queue.go=, =server/internal/store/conflicts.go=, =server/internal/httpapi/samples.go=, =server/internal/httpapi/server.go=, =server/cmd/singlomers-web/main.go=, =server/cmd/singlomers-web/main_test.go= (changed: the default of the flag), =deploy/helm/singlomers-web/templates/deployment.yaml= (changed), =server/internal/store/sample_specs_test.go=, =server/internal/httpapi/preprocess_test.go= (new).
+- Tests :: T3 for =ingest= and =preprocess=, T4.
+- Verify :: =cd server && go test -race ./internal/store ./internal/httpapi -run "Spec|Preprocess|Upload" && go test ./cmd/singlomers-web=. Then, in the root of the repository, the 2 commands of =.github/workflows/web.yml= that send =helm template= to =scripts/check-chart.sh=. Expected: pass.
+- Done when :: A field of the client that is not in =PreprocessRequest= gives 400.
+- Rollback :: Revert steps 12 to 14 together.
+
+** Step 13: =singlomers-serve=, worker handlers
+
+- Repo :: =singlomers-serve=, branch =feat/web-runtime-parity=.
+- Depends on :: steps 11 and 12.
+- Files :: =web/src/singlomers_web/worker_jobs.py=, =web/src/singlomers_web/worker_cli.py=, =web/tests/test_worker_cli.py= (changed).
+- Tests :: T5 for the handlers.
+- Verify :: =cd web && uv run ruff check . && uv run pytest tests/test_worker_cli.py=. Expected: pass.
+- Done when :: The branches =ingest=, =preprocess= and =preprocess_dry_run= are not in =worker_cli.py=.
+- Rollback :: Revert steps 12 to 14 together.
+
+** Step 14: =singlomers-serve=, publication of samples
+
+- Repo :: =singlomers-serve=, branch =feat/web-runtime-parity=.
+- Depends on :: step 13.
+- Files :: =server/internal/jobs/controller.go=, =server/internal/httpapi/jobs.go=, =server/internal/mcp/tools/samples.go= (changed), =server/internal/jobs/sample_publish_test.go=, =server/internal/httpapi/job_sample_test.go=, =server/internal/mcp/tools/preprocess_result_test.go= (new).
+- Tests :: T6.
+- Verify :: =cd server && go test -race ./internal/jobs ./internal/httpapi ./internal/mcp/... -run "Sample|Job|Preprocess"=. Expected: pass.
+- Done when :: The MCP tool returns no preview, and the modal creates a derived sample on the local server and selects it.
+- Rollback :: Revert steps 12 to 14 together.
+
+** Step 15: =singlomers-serve=, training inputs
+
+- Repo :: =singlomers-serve=, branch =feat/web-runtime-parity=.
+- Depends on :: step 13.
+- Files :: =server/internal/store/jobspec.go=, =server/internal/training/manager.go=, =web/src/singlomers_web/worker_jobs.py=, =web/src/singlomers_web/worker_cli.py= (changed), =server/internal/training/manager_test.go= (changed: it inserts the sample =s1=), =server/internal/training/inputs_test.go= (new), =web/tests/test_worker_cli.py= (changed).
+- Tests :: T3 for =build_request=, T10.
+- Verify :: =cd server && go test -race ./internal/training ./internal/store=; =cd web && uv run pytest tests/test_worker_cli.py=. Expected: pass.
+- Done when :: =inputs_prepared_at= has a value for a local training job, and each input opens as =.h5ad=.
+- Rollback :: Revert the commit.
+
+** Step 16: =singlomers-serve=, retry delay
+
+- Repo :: =singlomers-serve=, branch =feat/web-runtime-parity=.
+- Depends on :: none.
+- Files :: =server/internal/store/queue.go=, =server/internal/queue/runqueue.go=, =server/internal/store/batch_test.go= (changed: 4 calls get the delay), =server/internal/queue/wake_test.go=, =server/internal/queue/dispatch_test.go= (changed: a short =RetryDelay=), =server/internal/queue/retry_delay_test.go= (new).
+- Tests :: T14.
+- Verify :: =cd server && go test -race ./internal/store ./internal/queue=. Expected: pass.
+- Done when :: A model that fails for 10 s does not fail the run.
+- Rollback :: Revert the commit.
+
+** Step 17: =singlomers-serve=, e2e
+
+- Repo :: =singlomers-serve=, branch =feat/web-runtime-parity=.
+- Depends on :: steps 1 to 16.
+- Files :: =web/e2e/tests/runtime.spec.ts=, =web/e2e/playwright.config.ts=, =web/e2e/serve.py=, =.github/workflows/web.yml= (changed), =web/e2e/app.spec.ts= (deleted).
+- Tests :: T15, T17.
+- Verify :: =cd web/e2e && npx playwright test tests/runtime.spec.ts=, then each command of T15. Expected: all cases pass, and the new cases fail on =bf1b17f=.
+- Done when :: Each user function of faults 1, 2, 4, 6 and 8 has a browser case.
+- Rollback :: Revert the commit.
+
+** Step 18: =singlomers-serve=, release
+
+- Repo :: =singlomers-serve=, branch =feat/web-runtime-parity=.
+- Depends on :: step 17, and step 15 of =designs/web-runtime-run-fixes.org=.
+- Files :: =designs/web-runtime-parity.org= (changed: Progress and Measurement), =deploy/gke/README.md= (changed), =scripts/inventory-export-files.py= (new).
+- Tests :: T18.
+- Verify :: Install both images on staging, run T18 and measure M1-M6. List the production generations that miss a file of the exports with =scripts/inventory-export-files.py=, which only reads. An absent =gene_stats.npy= does not count. The list was empty on 2026-12-23 (consideration 36). If it is not empty, stop and ask the user. Expected: each target is met, and the list is empty.
+- Done when :: The results have a date in Measurement, and the user approves the production release.
+- Rollback :: Migration, Rollout and rollback, item 5.
+
+The script reads the rows that are =done= and the names of the objects. These files are necessary:
+
+| Resource             | Files of its generation                                                                                  |
+|----------------------+----------------------------------------------------------------------------------------------------------|
+| Embedding run        | =view.json=, =agent.json=, =columns/{cluster,umap_1,umap_2,pca_1,pca_2}.bin=                                   |
+| Simulation run       | =view.json=, =agent.json=, =gene_r.npy=                                                                        |
+| Classification run   | =view.json=, =agent.json=, =columns/{pred_class,confidence,margin}.bin=, 1 =columns/prob_<k>.bin= for each label |
+| Embedding batch      | =view.json=, =columns/{x,y,sample,cluster,umap_1,umap_2,pca_1,pca_2}.bin=                                    |
+| Classification batch | =view.json=, =columns/{x,y,sample,pred_class,confidence,margin}.bin=                                         |
+| Simulation batch     | =view.json=                                                                                                |
+| Sample               | =columns/manifest.json=, and the file of its =cell_id_key=                                                   |
