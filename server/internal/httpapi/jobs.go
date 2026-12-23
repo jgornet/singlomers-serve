@@ -2,10 +2,13 @@ package httpapi
 
 import (
 	"encoding/json"
+	"errors"
+	"maps"
 	"net/http"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 func (s *HTTPServer) handleGetJob(w http.ResponseWriter, r *http.Request) {
@@ -46,6 +49,19 @@ func (s *HTTPServer) handleGetJob(w http.ResponseWriter, r *http.Request) {
 			if key, ok := parsed["download_object_key"].(string); ok && key != "" && s.obj != nil {
 				if u, err := s.obj.PresignDownload(r.Context(), key, 15*time.Minute); err == nil {
 					parsed["download_url"] = u
+				}
+			}
+			// The Sample of an upload or of Preprocess & QC: at the top level for the UI, and in "sample" for the MCP
+			// tools. A deleted sample leaves the result of the worker.
+			if id, _ := parsed["sample_id"].(string); id != "" && (kind == "ingest" || kind == "preprocess") {
+				sample, err := s.readSample(r.Context(), id, true)
+				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+					writeJSONError(w, http.StatusInternalServerError, err.Error())
+					return
+				}
+				maps.Copy(parsed, sample)
+				if sample != nil {
+					parsed["sample"] = sample
 				}
 			}
 			resp["result"] = parsed

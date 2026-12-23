@@ -22,8 +22,8 @@ As of 2026-12-23. Step numbers are those of the Work plan. The branch is =feat/w
 | 10   | =gene_stats.npy=                         | Done, =8076db4= |
 | 11   | Functions with no store                | Done, =548811d= |
 | 12   | Specifications and admission           | Done, =93924b4= |
-| 13   | Worker handlers                        | Done          |
-| 14   | Publication of samples                 | Not started   |
+| 13   | Worker handlers                        | Done, =49beb17= |
+| 14   | Publication of samples                 | Done          |
 | 15   | Training inputs                        | Not started   |
 | 16   | Retry delay                            | Not started   |
 | 17   | Browser tests                          | Not started   |
@@ -48,6 +48,7 @@ Not verified:
 - Step 12: the storage budget is checked in the transaction that locks the parent, after the checks of the sample. An active dry run also blocks the delete of its sample, as in the FastAPI application. The specification has the limit of the matrix in =max_nnz=.
 - Step 12: the limit of 4 GiB is also in =httpapi.Config=, so a test can use a small limit. =EnqueueCPUJob= uses =EnqueueCPUJobTx=, so each kind with a =dedupe_key= shares its job in place of a 409.
 - Step 13: =build_sample_artifacts()= moves to =worker_jobs.py=, because the handlers and the backfill use it. The fake signer of the tests refuses a read that is not in =allowed_reads=. The name =_channels()= of =vocab.py= is now =channels()=.
+- Step 14: =singlomers_get_job= and =singlomers_get_sample= read a job through the same function as =singlomers_preprocess_sample=, so no agent tool gives a preview.
 
 * Summary
 

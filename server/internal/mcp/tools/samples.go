@@ -157,8 +157,8 @@ func getSample(ctx context.Context, d *server.Deps, in GetSampleIn) (GetSampleOu
 		}
 		if strings.HasPrefix(result, "job:") {
 			jobID := strings.TrimPrefix(result, "job:")
-			var job map[string]any
-			if _, err := d.Web.DoJSON(ctx, http.MethodGet, "/api/jobs/"+url.PathEscape(jobID), nil, &job); err != nil {
+			job, err := readJob(ctx, d, jobID)
+			if err != nil {
 				return GetSampleOut{}, err
 			}
 			st, _ := job["state"].(string)
@@ -210,6 +210,26 @@ func isJobTerminal(state any) bool {
 	return st == "done" || st == "failed" || st == "cancelled"
 }
 
+// dropPreview removes the scatter preview of a Sample, at the top level and in "sample". It has up to 320 KiB.
+func dropPreview(result map[string]any) {
+	sample, _ := result["sample"].(map[string]any)
+	for _, object := range []map[string]any{result, sample} {
+		if summary, ok := object["summary"].(map[string]any); ok {
+			delete(summary, "preview")
+		}
+	}
+}
+
+// readJob reads 1 background job. The Sample of its result has no preview.
+func readJob(ctx context.Context, d *server.Deps, jobID string) (map[string]any, error) {
+	var job map[string]any
+	_, err := d.Web.DoJSON(ctx, http.MethodGet, "/api/jobs/"+url.PathEscape(jobID), nil, &job)
+	if result, ok := job["result"].(map[string]any); ok {
+		dropPreview(result)
+	}
+	return job, err
+}
+
 func getJob(ctx context.Context, d *server.Deps, in GetJobIn) (GetJobOut, error) {
 	if in.JobID == "" {
 		return GetJobOut{}, fmt.Errorf("give jobId")
@@ -223,9 +243,7 @@ func getJob(ctx context.Context, d *server.Deps, in GetJobIn) (GetJobOut, error)
 	}
 	job, active, err := webclient.WaitUntilTerminal(ctx, wait, func(j map[string]any) bool { return isJobTerminal(j["state"]) },
 		func(c context.Context) (map[string]any, error) {
-			var row map[string]any
-			_, err := d.Web.DoJSON(c, http.MethodGet, "/api/jobs/"+url.PathEscape(in.JobID), nil, &row)
-			return row, err
+			return readJob(c, d, in.JobID)
 		})
 	if err != nil {
 		return GetJobOut{}, err
@@ -244,9 +262,7 @@ func pollAsyncJob(ctx context.Context, d *server.Deps, initial map[string]any, w
 	}
 	job, active, err := webclient.WaitUntilTerminal(ctx, waitSec, func(j map[string]any) bool { return isJobTerminal(j["state"]) },
 		func(c context.Context) (map[string]any, error) {
-			var row map[string]any
-			_, err := d.Web.DoJSON(c, http.MethodGet, "/api/jobs/"+url.PathEscape(jobID), nil, &row)
-			return row, err
+			return readJob(c, d, jobID)
 		})
 	if err != nil {
 		return nil, err
@@ -402,11 +418,7 @@ func preprocessSample(ctx context.Context, d *server.Deps, in PreprocessIn) (map
 			return nil, err
 		}
 	}
-	if s, ok := out["sample"].(map[string]any); ok {
-		if summary, ok := s["summary"].(map[string]any); ok {
-			delete(summary, "preview")
-		}
-	}
+	dropPreview(out)
 	return out, nil
 }
 

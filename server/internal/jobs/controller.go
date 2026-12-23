@@ -395,49 +395,7 @@ func (c *JobController) domainUpdater(ctx context.Context, j store.CPUJob, res s
 
 		switch j.Kind {
 		case "ingest", "preprocess":
-			sid, _ := payload["sample_id"].(string)
-			if sid != "" {
-				var specMap map[string]any
-				_ = json.Unmarshal(j.Spec, &specMap)
-				name, _ := specMap["name"].(string)
-				if name == "" {
-					name = sid + ".h5ad"
-				}
-				src := "upload"
-				if j.Kind == "preprocess" {
-					src = "preprocessed"
-				}
-				cells := int(numberField(payload, "cells"))
-				genes := int(numberField(payload, "genes"))
-				bytesSz := int64(numberField(payload, "bytes"))
-				if bytesSz == 0 {
-					bytesSz = storageBytes
-				}
-				// The summary of samples.summarize(): obs, coordinates, checks. The preview has its own column.
-				summary, ok := payload["summary"].(map[string]any)
-				if !ok { // a worker of an older release
-					summary = payload
-				}
-				var previewRaw []byte
-				if points, ok := summary["preview"]; ok {
-					previewRaw, _ = json.Marshal(points)
-					delete(summary, "preview")
-				}
-				summaryRaw, _ := json.Marshal(summary)
-				_, err := tx.Exec(ctx, `
-					INSERT INTO samples (id, name, source, bytes, cells, genes, summary, artifact_generation, storage_bytes, preview)
-					VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-					ON CONFLICT (id) DO UPDATE SET
-						name = EXCLUDED.name,
-						cells = EXCLUDED.cells,
-						genes = EXCLUDED.genes,
-						summary = EXCLUDED.summary,
-						preview = EXCLUDED.preview,
-						artifact_generation = EXCLUDED.artifact_generation,
-						storage_bytes = EXCLUDED.storage_bytes`,
-					sid, name, src, bytesSz, cells, genes, summaryRaw, gen, storageBytes, previewRaw)
-				return err
-			}
+			return publishSampleTx(ctx, tx, j, payload, gen, storageBytes)
 		case "derive_run":
 			id, _ := strconv.ParseInt(j.RefID, 10, 64)
 			if _, err := tx.Exec(ctx, `
@@ -541,4 +499,85 @@ func numberField(m map[string]any, key string) float64 {
 		return v
 	}
 	return 0
+}
+
+// publishSampleTx writes the row of a completed upload or of Preprocess & QC. A sample ID is the hash of the content, so
+// a row that exists keeps its name, its source and its lineage. It gets the new generation of the same content.
+func publishSampleTx(ctx context.Context, tx pgx.Tx, j store.CPUJob, payload map[string]any, gen string, storageBytes int64) error {
+	sid, _ := payload["sample_id"].(string)
+	if sid == "" {
+		return nil
+	}
+	name, _ := payload["name"].(string)
+	source, _ := payload["source"].(string)
+	var parentID *string
+	if name == "" { // a worker of an older release
+		var spec struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(j.Spec, &spec)
+		name = cmp.Or(spec.Name, sid+".h5ad")
+	}
+	if j.Kind == "preprocess" {
+		source, parentID = cmp.Or(source, "preprocessed"), &j.RefID
+		var err error
+		if name, err = freeSampleNameTx(ctx, tx, name, sid); err != nil {
+			return err
+		}
+	}
+	// The summary of samples.summarize(): obs, coordinates, checks. The preview has its own column.
+	summary, ok := payload["summary"].(map[string]any)
+	if !ok { // a worker of an older release
+		summary = payload
+	}
+	preview := summary["preview"]
+	delete(summary, "preview")
+	bytes := int64(numberField(payload, "bytes"))
+	_, err := tx.Exec(ctx, `
+		INSERT INTO samples (id, name, source, conversion, bytes, cells, genes, summary, artifact_generation, storage_bytes,
+		                     preview, parent_sample_id, preprocessing)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, (SELECT id FROM samples WHERE id = $12), $13)
+		ON CONFLICT (id) DO UPDATE SET
+			cells = EXCLUDED.cells,
+			genes = EXCLUDED.genes,
+			summary = EXCLUDED.summary,
+			preview = EXCLUDED.preview,
+			artifact_generation = EXCLUDED.artifact_generation,
+			storage_bytes = EXCLUDED.storage_bytes`,
+		sid, name, cmp.Or(source, "h5ad"), jsonText(payload["conversion"]), cmp.Or(bytes, storageBytes),
+		int(numberField(payload, "cells")), int(numberField(payload, "genes")), jsonText(summary), gen, storageBytes,
+		jsonText(preview), parentID, jsonText(payload["preprocessing"]))
+	return err
+}
+
+// freeSampleNameTx gives name, or `name (#k)` with the smallest k >= 2 that no other sample uses, as
+// unique_display_name() of samples.py. The lock stops 2 jobs from taking 1 name.
+func freeSampleNameTx(ctx context.Context, tx pgx.Tx, name, sampleID string) (string, error) {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('samples.name'))`); err != nil {
+		return "", err
+	}
+	candidate := name
+	for k := 2; ; k++ {
+		var used bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM samples WHERE name = $1 AND id <> $2)`, candidate, sampleID).Scan(&used); err != nil {
+			return "", err
+		}
+		if !used {
+			return candidate, nil
+		}
+		candidate = fmt.Sprintf("%s (#%d)", name, k)
+	}
+}
+
+// jsonText is the JSON text of a value, and NULL for nil.
+func jsonText(v any) *string {
+	if v == nil {
+		return nil
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil
+	}
+	text := string(raw)
+	return &text
 }
