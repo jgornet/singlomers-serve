@@ -2,8 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -61,5 +65,16 @@ func TestT3LeaderWiringDispatchesEnqueuedRun(t *testing.T) {
 	}
 	if !dispatched.Load() {
 		t.Fatal("wired leader RunQueue never dispatched queued GPU run")
+	}
+}
+
+// T4: the program with no flag has the limit of Preprocess & QC of the FastAPI application.
+func TestPreprocessLimitDefault(t *testing.T) {
+	var out strings.Builder
+	if err := runServe([]string{"-h"}, func(string) string { return "" }, &out); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("got %v", err)
+	}
+	if !regexp.MustCompile(`(?s)-max-preprocess-nnz int\n[^\n]*\(default 240000000\)`).MatchString(out.String()) {
+		t.Fatalf("flags: %s", out.String())
 	}
 }

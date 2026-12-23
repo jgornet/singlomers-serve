@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -109,11 +112,68 @@ func (s *HTTPServer) samplePreviews(ctx context.Context, ids []string) (map[stri
 	return out, rows.Err()
 }
 
+// The content types of an upload: 1 .h5ad file, or a Xenium archive.
+var uploadTypes = map[string]bool{
+	"application/x-hdf5": true, "application/zip": true, "application/x-tar": true, "application/gzip": true,
+}
+
+const (
+	defaultMinCounts = 20
+	maxMinCounts     = 1_000_000
+)
+
+// limitedUpload remembers that the client sent more than the limit. The S3 client replaces the error of a read.
+type limitedUpload struct {
+	io.ReadCloser
+	exceeded atomic.Bool
+}
+
+func (u *limitedUpload) Read(p []byte) (int, error) {
+	n, err := u.ReadCloser.Read(p)
+	if limit := new(http.MaxBytesError); errors.As(err, &limit) {
+		u.exceeded.Store(true)
+	}
+	return n, err
+}
+
+// storageFull answers 507 and gives true when the stored bytes are at the budget.
+func (s *HTTPServer) storageFull(w http.ResponseWriter, r *http.Request) bool {
+	used, err := s.store.TotalStorageBytes(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return true
+	}
+	if used >= s.cfg.MaxDataBytes {
+		writeJSONError(w, http.StatusInsufficientStorage, fmt.Sprintf("storage budget %d bytes reached", s.cfg.MaxDataBytes))
+		return true
+	}
+	return false
+}
+
 // handleUploadSample streams upload bytes directly into Wasabi staging and returns 202 Accepted with job_id.
 func (s *HTTPServer) handleUploadSample(w http.ResponseWriter, r *http.Request) {
-	used, err := s.store.TotalStorageBytes(r.Context())
-	if err == nil && used >= s.cfg.MaxDataBytes {
-		writeJSONError(w, http.StatusInsufficientStorage, fmt.Sprintf("storage budget %d bytes reached", s.cfg.MaxDataBytes))
+	contentType, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
+	contentType = strings.ToLower(strings.TrimSpace(contentType))
+	if !uploadTypes[contentType] {
+		writeJSONError(w, http.StatusUnsupportedMediaType,
+			"the upload is an h5ad file (application/x-hdf5) or a Xenium archive (zip, tar, tar.gz)")
+		return
+	}
+	minCounts := defaultMinCounts
+	if text := r.URL.Query().Get("min_counts"); text != "" {
+		n, err := strconv.Atoi(text)
+		if err != nil || n < 0 || n > maxMinCounts {
+			writeJSONError(w, http.StatusBadRequest, "min_counts is a whole number from 0 to 1,000,000")
+			return
+		}
+		minCounts = n
+	}
+	tooLarge := fmt.Sprintf("the upload has more than %d bytes", s.cfg.MaxUploadBytes)
+	if r.ContentLength > s.cfg.MaxUploadBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, tooLarge)
+		return
+	}
+	if s.storageFull(w, r) {
 		return
 	}
 	name := r.URL.Query().Get("name")
@@ -123,23 +183,25 @@ func (s *HTTPServer) handleUploadSample(w http.ResponseWriter, r *http.Request) 
 	uploadID := uuid.New().String()
 	stagingKey := "uri-staging/upload-" + uploadID
 	if s.obj != nil {
-		if err := s.obj.PutStream(r.Context(), s.obj.WasabiBucket(), stagingKey, r.Body, r.ContentLength, r.Header.Get("Content-Type")); err != nil {
+		body := &limitedUpload{ReadCloser: http.MaxBytesReader(w, r.Body, s.cfg.MaxUploadBytes)}
+		if err := s.obj.PutStream(r.Context(), s.obj.WasabiBucket(), stagingKey, body, r.ContentLength, contentType); err != nil {
+			if body.exceeded.Load() {
+				writeJSONError(w, http.StatusRequestEntityTooLarge, tooLarge)
+				return
+			}
 			writeJSONError(w, http.StatusBadGateway, "failed to stream upload to Wasabi: "+err.Error())
 			return
 		}
 	}
-	specMap := map[string]any{
-		"name":         name,
-		"content_type": r.Header.Get("Content-Type"),
-		"min_counts":   r.URL.Query().Get("min_counts"),
-		"staging_key":  stagingKey,
-		"allowed_reads": []store.AllowedRead{
-			{Bucket: s.wasabiBucketName(), Key: stagingKey},
-		},
+	spec, err := s.store.IngestSpec(store.IngestUpload{
+		Name: name, StagingKey: stagingKey, ContentType: contentType, MinCounts: minCounts,
+	})
+	if err != nil {
+		writeStoreError(w, err)
+		return
 	}
-	specBytes, _ := json.Marshal(specMap)
 	job, _, err := s.store.EnqueueCPUJob(r.Context(), store.EnqueueCPUJobParams{
-		Kind: "ingest", Lane: "bulk", RefType: "sample", RefID: uploadID, Spec: specBytes,
+		Kind: "ingest", Lane: "bulk", RefType: "sample", RefID: uploadID, Spec: spec,
 	})
 	if err != nil {
 		writeStoreError(w, err)
@@ -285,30 +347,4 @@ func (s *HTTPServer) handleSampleGenes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"gene_key": geneKey, "genes": genes})
-}
-
-func (s *HTTPServer) handlePreprocessSample(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	var body map[string]any
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid json")
-		return
-	}
-	dryRun, _ := body["dry_run"].(bool)
-	kind, lane := "preprocess", "bulk"
-	if dryRun {
-		kind, lane = "preprocess_dry_run", "interactive"
-	}
-	body["sample_id"] = id
-	body["allowed_reads"] = []store.AllowedRead{{Bucket: s.wasabiBucketName(), Key: "samples/" + id + "/sample.h5ad"}}
-	specBytes, _ := json.Marshal(body)
-	job, _, err := s.store.EnqueueCPUJob(r.Context(), store.EnqueueCPUJobParams{
-		Kind: kind, Lane: lane, RefType: "sample", RefID: id, Spec: specBytes,
-	})
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	s.wake()
-	writeJSON(w, http.StatusAccepted, map[string]any{"job_id": job.ID.String(), "state": job.State})
 }

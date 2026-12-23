@@ -75,12 +75,13 @@ func collectNonEmpty(rows pgx.Rows) ([]string, error) {
 }
 
 func checkSampleDeleteConflicts(ctx context.Context, tx pgx.Tx, sampleID string) error {
-	var exists bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM samples WHERE id = $1)`, sampleID).Scan(&exists); err != nil {
-		return err
-	}
-	if !exists {
+	// The lock makes a Preprocess & QC request at the same time wait, and this delete then sees its job.
+	err := tx.QueryRow(ctx, `SELECT id FROM samples WHERE id = $1 FOR UPDATE`, sampleID).Scan(&sampleID)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
+	}
+	if err != nil {
+		return err
 	}
 	var inBatch bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM runs WHERE sample_id = $1 AND batch_id IS NOT NULL)`, sampleID).Scan(&inBatch); err != nil {
@@ -101,7 +102,7 @@ func checkSampleDeleteConflicts(ctx context.Context, tx pgx.Tx, sampleID string)
 		SELECT EXISTS(
 			SELECT 1 FROM cpu_jobs
 			WHERE state IN ('queued', 'launching', 'running')
-			  AND kind IN ('preprocess', 'build_request', 'cpu_fit')
+			  AND kind IN ('preprocess', 'preprocess_dry_run', 'build_request', 'cpu_fit')
 			  AND ((ref_type = 'sample' AND ref_id = $1)
 			       OR (spec->'sample_ids' ? $1))
 		)`, sampleID).Scan(&activeBlockingJob); err != nil {

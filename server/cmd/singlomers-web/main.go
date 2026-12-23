@@ -73,6 +73,7 @@ func runServe(args []string, getenv func(string) string, stderr io.Writer) error
 	spokeTokenFile := fs.String("spoke-token-file", getenv("SPOKE_TOKEN_FILE"), "path to spoke bearer token")
 	datasetsPrefix := fs.String("datasets-prefix", getenv("DATASETS_PREFIX"), "read-only Filestore LMDB datasets prefix")
 	maxDataBytes := fs.Int64("max-data-bytes", 50<<30, "storage quota in bytes")
+	maxPreprocessNnz := fs.Int64("max-preprocess-nnz", httpapi.DefaultMaxPreprocessNnz, "the most stored values of a matrix that Preprocess & QC reads")
 	authRequired := fs.Bool("auth-required", getenv("AUTH_REQUIRED") == "true", "require authentication on /api/*")
 	smokeAdminOnly := fs.Bool("smoke-admin-only", false, "reject non-admin writes and hold migrated background queues")
 	jobDispatcherMode := fs.String("job-dispatcher", envDefault(getenv, "JOB_DISPATCHER", "exec"), "kubernetes or exec")
@@ -230,6 +231,7 @@ func runServe(args []string, getenv func(string) string, stderr io.Writer) error
 		AuthRequired:       *authRequired,
 		SessionSecret:      getenv("SESSION_SECRET"),
 		MaxDataBytes:       *maxDataBytes,
+		MaxPreprocessNnz:   *maxPreprocessNnz,
 		DatasetsPrefix:     *datasetsPrefix,
 		SmokeAdminOnly:     *smokeAdminOnly,
 		GoogleClientID:     getenv("GOOGLE_CLIENT_ID"),

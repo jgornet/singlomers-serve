@@ -22,13 +22,18 @@ import (
 	"github.com/jgornet/singlomers-serve/server/internal/upstream"
 )
 
+// DefaultMaxPreprocessNnz is the most stored values of the matrix of a Preprocess & QC job, as
+// Settings.max_preprocess_nnz of the worker.
+const DefaultMaxPreprocessNnz = 240_000_000
+
 type Config struct {
 	AllowedHosts           []string
 	PublicURL              string
 	AuthRequired           bool
 	SessionSecret          string
 	MaxDataBytes           int64
-	MaxPreprocessNnz       int64
+	MaxUploadBytes         int64 // 0 is 4 GiB
+	MaxPreprocessNnz       int64 // 0 is DefaultMaxPreprocessNnz
 	MaxBatchEmbeddingCells int
 	MaxCPUFitCells         int
 	DatasetsPrefix         string
@@ -71,6 +76,12 @@ func New(cfg Config, st *store.Store, obj *storage.ObjectStore, up *upstream.Cli
 	}
 	if cfg.MaxDataBytes <= 0 {
 		cfg.MaxDataBytes = 50 << 30
+	}
+	if cfg.MaxUploadBytes <= 0 {
+		cfg.MaxUploadBytes = 4 << 30
+	}
+	if cfg.MaxPreprocessNnz <= 0 {
+		cfg.MaxPreprocessNnz = DefaultMaxPreprocessNnz
 	}
 	return &HTTPServer{
 		cfg:      cfg,
@@ -350,7 +361,7 @@ func (s *HTTPServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"body_limit":                256 << 20,
-		"max_upload_bytes":          4 << 30,
+		"max_upload_bytes":          s.cfg.MaxUploadBytes,
 		"max_uri_bytes":             8 << 30,
 		"max_data_bytes":            s.cfg.MaxDataBytes,
 		"used_data_bytes":           used,
@@ -522,6 +533,8 @@ func writeStoreError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, store.ErrInvalid):
 		writeJSONError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, store.ErrStorageFull):
+		writeJSONError(w, http.StatusInsufficientStorage, err.Error())
 	case errors.Is(err, store.ErrUserRevoked):
 		writeJSONError(w, http.StatusForbidden, err.Error())
 	default:

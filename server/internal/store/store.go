@@ -29,6 +29,7 @@ var (
 	ErrUserRevoked = errors.New("user account is revoked")
 	ErrInvalidAuth = errors.New("invalid or inactive job signer token")
 	ErrInvalid     = errors.New("invalid request")
+	ErrStorageFull = errors.New("the storage budget is reached")
 )
 
 type Store struct {
@@ -530,8 +531,12 @@ func (s *Store) AuthenticateActiveJobToken(ctx context.Context, jobID uuid.UUID,
 }
 
 func (s *Store) TotalStorageBytes(ctx context.Context) (int64, error) {
+	return totalStorageBytes(ctx, s.pool)
+}
+
+func totalStorageBytes(ctx context.Context, q Querier) (int64, error) {
 	var total int64
-	err := s.pool.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		SELECT COALESCE((SELECT SUM(storage_bytes) FROM samples), 0)
 		     + COALESCE((SELECT SUM(storage_bytes) FROM runs), 0)
 		     + COALESCE((SELECT SUM(storage_bytes) FROM batches), 0)

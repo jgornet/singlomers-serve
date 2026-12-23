@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -133,6 +134,15 @@ type jobSpec struct {
 	RunGeneration    string         `json:"run_generation,omitempty"`
 	BatchGeneration  string         `json:"batch_generation,omitempty"`
 	DownloadDedupKey string         `json:"dedupe_key,omitempty"`
+
+	Name          string     `json:"name,omitempty"`
+	StagingKey    string     `json:"staging_key,omitempty"`
+	ContentType   string     `json:"content_type,omitempty"`
+	MinCounts     *int       `json:"min_counts,omitempty"`
+	Parent        *JobSample `json:"parent,omitempty"`
+	Payload       any        `json:"payload,omitempty"`
+	VocabularyKey string     `json:"vocabulary_key,omitempty"`
+	MaxNnz        int64      `json:"max_nnz,omitempty"`
 }
 
 func (b Buckets) read(s *jobSpec, key string) {
@@ -242,6 +252,32 @@ func BuildCPUFitSpec(b Buckets, job JobTraining, members []JobMember) (json.RawM
 	return b.finish(s)
 }
 
+// IngestUpload is an upload in the staging prefix. MinCounts applies to a Xenium archive only.
+type IngestUpload struct {
+	Name        string
+	StagingKey  string
+	ContentType string
+	MinCounts   int
+}
+
+// BuildIngestSpec reads the staged upload.
+func BuildIngestSpec(b Buckets, u IngestUpload) (json.RawMessage, error) {
+	s := jobSpec{Name: u.Name, StagingKey: u.StagingKey, ContentType: u.ContentType, MinCounts: &u.MinCounts}
+	b.read(&s, u.StagingKey)
+	return b.finish(s)
+}
+
+// BuildPreprocessSpec reads the file of a raw sample. vocabularyKey is the config.json of a trained target model, or
+// "". payload has the checked fields of the request and nothing else of the client. maxNnz is the limit of the matrix.
+func BuildPreprocessSpec(b Buckets, parent JobSample, payload any, vocabularyKey string, maxNnz int64) (json.RawMessage, error) {
+	s := jobSpec{Parent: &parent, Payload: payload, VocabularyKey: vocabularyKey, MaxNnz: maxNnz}
+	b.read(&s, SampleObjectKey(parent.ID))
+	if vocabularyKey != "" {
+		b.read(&s, vocabularyKey)
+	}
+	return b.finish(s)
+}
+
 const jobMemberSQL = `
 	SELECT to_jsonb(r), to_jsonb(s), to_jsonb(c)
 	FROM runs r JOIN samples s ON s.id = r.sample_id LEFT JOIN classifiers c ON c.id = r.classifier_id `
@@ -268,6 +304,20 @@ func LoadJobMember(ctx context.Context, q Querier, runID int64) (JobMember, erro
 		return m, fmt.Errorf("%w: run %d", ErrNotFound, runID)
 	}
 	return m, err
+}
+
+// lockJobSample reads 1 sample with no preview and locks its row to the end of the transaction, so a delete waits.
+func lockJobSample(ctx context.Context, tx pgx.Tx, id string) (JobSample, error) {
+	var sample JobSample
+	var raw []byte
+	err := tx.QueryRow(ctx, `SELECT to_jsonb(s) - 'preview' FROM samples s WHERE id = $1 FOR NO KEY UPDATE`, id).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return sample, fmt.Errorf("%w: sample %s", ErrNotFound, id)
+	}
+	if err != nil {
+		return sample, err
+	}
+	return sample, json.Unmarshal(raw, &sample)
 }
 
 // LoadDoneMembers reads the done runs of a batch in batch order.
@@ -503,4 +553,91 @@ func (s *Store) SetJobSpec(ctx context.Context, j CPUJob, spec json.RawMessage) 
 	_, err := s.pool.Exec(ctx, `UPDATE cpu_jobs SET spec = $3 WHERE id = $1 AND attempt = $2 AND state = 'launching'`,
 		j.ID, j.Attempt, spec)
 	return err
+}
+
+// IngestSpec builds the spec of the ingest job of a staged upload.
+func (s *Store) IngestSpec(u IngestUpload) (json.RawMessage, error) {
+	return BuildIngestSpec(s.buckets, u)
+}
+
+// VocabularyKey is the config.json of the newest training job that deployed the model, or "" when no job did. The
+// worker then looks for the name in the singlomers package. ErrInvalid when the job has no model in the bucket.
+func (s *Store) VocabularyKey(ctx context.Context, q Querier, model string) (string, error) {
+	if model == "" {
+		return "", nil
+	}
+	var uri string
+	err := q.QueryRow(ctx, `
+		SELECT COALESCE(model_uri, '') FROM training_jobs WHERE deployed_model = $1 AND recipe <> 'classifier-fit'
+		ORDER BY model_uri IS NULL, id DESC LIMIT 1`, model).Scan(&uri)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	key, ok := strings.CutPrefix(uri, "s3://"+s.buckets.Wasabi+"/")
+	if !ok || strings.Trim(key, "/") == "" {
+		return "", fmt.Errorf("%w: the gene vocabulary of %q is not known; select a base model or no model", ErrInvalid, model)
+	}
+	return strings.TrimRight(key, "/") + "/config.json", nil
+}
+
+// PreprocessParams is a Preprocess & QC request after the checks that need no database.
+type PreprocessParams struct {
+	SampleID    string
+	TargetModel string
+	Payload     any
+	MaxNnz      int64
+	DryRun      bool
+	DedupeKey   string
+	// MaxDataBytes is the storage budget. A dry run stores nothing, so it does not check the budget.
+	MaxDataBytes int64
+	// Check refuses the parent row. It runs while the row is locked.
+	Check func(parent JobSample) error
+}
+
+// EnqueuePreprocess locks the parent, checks it and inserts the job in 1 transaction, so a delete of the parent and a
+// request never both succeed. An equal active request gives its job.
+func (s *Store) EnqueuePreprocess(ctx context.Context, p PreprocessParams) (CPUJob, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return CPUJob{}, err
+	}
+	defer tx.Rollback(ctx)
+	parent, err := lockJobSample(ctx, tx, p.SampleID)
+	if err != nil {
+		return CPUJob{}, err
+	}
+	if err := p.Check(parent); err != nil {
+		return CPUJob{}, err
+	}
+	if !p.DryRun {
+		used, err := totalStorageBytes(ctx, tx)
+		if err != nil {
+			return CPUJob{}, err
+		}
+		if used >= p.MaxDataBytes {
+			return CPUJob{}, fmt.Errorf("%w: %d of %d bytes", ErrStorageFull, used, p.MaxDataBytes)
+		}
+	}
+	vocabularyKey, err := s.VocabularyKey(ctx, tx, p.TargetModel)
+	if err != nil {
+		return CPUJob{}, err
+	}
+	spec, err := BuildPreprocessSpec(s.buckets, parent, p.Payload, vocabularyKey, p.MaxNnz)
+	if err != nil {
+		return CPUJob{}, err
+	}
+	params := EnqueueCPUJobParams{
+		Kind: "preprocess", Lane: "bulk", RefType: "sample", RefID: p.SampleID, DedupeKey: &p.DedupeKey, Spec: spec,
+	}
+	if p.DryRun {
+		params.Kind, params.Lane = "preprocess_dry_run", "interactive"
+	}
+	job, _, err := s.EnqueueCPUJobTx(ctx, tx, params)
+	if err != nil {
+		return CPUJob{}, err
+	}
+	return job, tx.Commit(ctx)
 }

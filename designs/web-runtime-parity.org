@@ -20,8 +20,8 @@ As of 2026-12-23. Step numbers are those of the Work plan. The branch is =feat/w
 | 8    | Comparison                             | Done, =12eb65b= |
 | 9    | Records and report                     | Done, =f48cecb= |
 | 10   | =gene_stats.npy=                         | Done, =8076db4= |
-| 11   | Functions with no store                | Done          |
-| 12   | Specifications and admission           | Not started   |
+| 11   | Functions with no store                | Done, =548811d= |
+| 12   | Specifications and admission           | Done          |
 | 13   | Worker handlers                        | Not started   |
 | 14   | Publication of samples                 | Not started   |
 | 15   | Training inputs                        | Not started   |
@@ -45,6 +45,8 @@ Not verified:
 - Step 9: =text_values()= of =samples.py= gives the text of an =obs= column in the digest, the records and the request body. =astype(str)= of pandas 3 keeps a missing value as a float, so the digest of an embedding failed for a sample with a missing label. The run then had no =agent.json= and no report.
 - Step 9: a number column of =obs= is stored as =float32=. A filter compares the numbers, so =obs_filter=x:7= and =obs_filter=x:7.0= give the same rows. A section with whole numbers has the text of an integer.
 - Step 11: =test_samples.py= changes in 1 place. The test called the private function =_persist_derived_sample()=, which is now part of =preprocess_sample()=. The storage limit of a run is checked before the fields of the payload.
+- Step 12: the storage budget is checked in the transaction that locks the parent, after the checks of the sample. An active dry run also blocks the delete of its sample, as in the FastAPI application. The specification has the limit of the matrix in =max_nnz=.
+- Step 12: the limit of 4 GiB is also in =httpapi.Config=, so a test can use a small limit. =EnqueueCPUJob= uses =EnqueueCPUJobTx=, so each kind with a =dedupe_key= shares its job in place of a 409.
 
 * Summary
 

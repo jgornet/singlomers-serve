@@ -50,6 +50,7 @@ spec:
             {{- if .Values.storage.maxDataBytes }}
             - "--max-data-bytes={{ printf "%.0f" (float64 .Values.storage.maxDataBytes) }}"
             {{- end }}
+            - "--max-preprocess-nnz={{ printf "%.0f" (float64 .Values.maxPreprocessNnz) }}"
             {{- if and .Values.training.enabled .Values.training.filestoreNfsServer }}
             - "--datasets-prefix={{ .Values.training.datasetsPrefix }}"
             {{- end }}

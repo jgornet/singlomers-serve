@@ -12,7 +12,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func nextTurnTx(ctx context.Context, tx pgx.Tx) (int64, error) {
@@ -268,57 +267,61 @@ type EnqueueCPUJobParams struct {
 	Spec      json.RawMessage
 }
 
-func (s *Store) EnqueueCPUJob(ctx context.Context, p EnqueueCPUJobParams) (CPUJob, bool, error) {
-	if p.DedupeKey != nil && *p.DedupeKey != "" {
-		// Return existing active job on matching dedupe_key.
-		var existing CPUJob
-		err := s.pool.QueryRow(ctx, `
-			SELECT id, kind, lane, ref_type, ref_id, dedupe_key, state, cancel_requested,
-			       COALESCE(k8s_job_name, ''), COALESCE(sign_token_hash, ''), attempt, stockout_requeues,
-			       spec, result, http_code, COALESCE(error, ''), peak_rss_bytes,
-			       created_at, launched_at, container_started_at, finished_at
-			FROM cpu_jobs
-			WHERE kind = $1 AND dedupe_key = $2 AND state IN ('queued', 'launching', 'running')
-			LIMIT 1`, p.Kind, *p.DedupeKey).Scan(
-			&existing.ID, &existing.Kind, &existing.Lane, &existing.RefType, &existing.RefID, &existing.DedupeKey,
-			&existing.State, &existing.CancelRequested, &existing.K8sJobName, &existing.SignTokenHash,
-			&existing.Attempt, &existing.StockoutRequeues, &existing.Spec, &existing.Result, &existing.HTTPCode,
-			&existing.Error, &existing.PeakRSSBytes, &existing.CreatedAt, &existing.LaunchedAt,
-			&existing.ContainerStartedAt, &existing.FinishedAt,
-		)
-		if err == nil {
-			return existing, false, nil
-		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return CPUJob{}, false, err
-		}
-	}
+const cpuJobColumns = `id, kind, lane, ref_type, ref_id, dedupe_key, state, cancel_requested,
+	COALESCE(k8s_job_name, ''), COALESCE(sign_token_hash, ''), attempt, stockout_requeues,
+	spec, result, http_code, COALESCE(error, ''), peak_rss_bytes,
+	created_at, launched_at, container_started_at, finished_at`
 
-	id := uuid.New()
+func scanCPUJob(row pgx.Row) (CPUJob, error) {
 	var j CPUJob
-	err := s.pool.QueryRow(ctx, `
-		INSERT INTO cpu_jobs (id, kind, lane, ref_type, ref_id, dedupe_key, state, spec)
-		VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7)
-		RETURNING id, kind, lane, ref_type, ref_id, dedupe_key, state, cancel_requested,
-		          COALESCE(k8s_job_name, ''), COALESCE(sign_token_hash, ''), attempt, stockout_requeues,
-		          spec, result, http_code, COALESCE(error, ''), peak_rss_bytes,
-		          created_at, launched_at, container_started_at, finished_at`,
-		id, p.Kind, p.Lane, p.RefType, p.RefID, p.DedupeKey, p.Spec,
-	).Scan(
+	err := row.Scan(
 		&j.ID, &j.Kind, &j.Lane, &j.RefType, &j.RefID, &j.DedupeKey,
 		&j.State, &j.CancelRequested, &j.K8sJobName, &j.SignTokenHash,
 		&j.Attempt, &j.StockoutRequeues, &j.Spec, &j.Result, &j.HTTPCode,
 		&j.Error, &j.PeakRSSBytes, &j.CreatedAt, &j.LaunchedAt,
 		&j.ContainerStartedAt, &j.FinishedAt,
 	)
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "23505" { // another request won the race for the same target
-		return CPUJob{}, false, fmt.Errorf("%w: a %s job of %s %s is active", ErrConflict, p.Kind, p.RefType, p.RefID)
-	}
+	return j, err
+}
+
+// EnqueueCPUJob is EnqueueCPUJobTx in its own transaction.
+func (s *Store) EnqueueCPUJob(ctx context.Context, p EnqueueCPUJobParams) (CPUJob, bool, error) {
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return CPUJob{}, false, err
 	}
-	return j, true, nil
+	defer tx.Rollback(ctx)
+	job, created, err := s.EnqueueCPUJobTx(ctx, tx, p)
+	if err != nil {
+		return CPUJob{}, false, err
+	}
+	return job, created, tx.Commit(ctx)
+}
+
+// EnqueueCPUJobTx inserts a job. With a dedupe key, an equal active job is the answer, and created is false. With no
+// key, an active job of the same kind and target gives ErrConflict. The insert never fails on the 2 unique indexes,
+// because an error would stop the transaction of the caller.
+func (s *Store) EnqueueCPUJobTx(ctx context.Context, tx pgx.Tx, p EnqueueCPUJobParams) (job CPUJob, created bool, err error) {
+	for range 3 { // the active job can finish between the insert and the read
+		job, err = scanCPUJob(tx.QueryRow(ctx, `
+			INSERT INTO cpu_jobs (id, kind, lane, ref_type, ref_id, dedupe_key, state, spec)
+			VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7)
+			ON CONFLICT DO NOTHING
+			RETURNING `+cpuJobColumns, uuid.New(), p.Kind, p.Lane, p.RefType, p.RefID, p.DedupeKey, p.Spec))
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return job, err == nil, err
+		}
+		if p.DedupeKey == nil {
+			break
+		}
+		job, err = scanCPUJob(tx.QueryRow(ctx, `
+			SELECT `+cpuJobColumns+` FROM cpu_jobs
+			WHERE kind = $1 AND dedupe_key = $2 AND state IN ('queued', 'launching', 'running')`, p.Kind, *p.DedupeKey))
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return job, false, err
+		}
+	}
+	return CPUJob{}, false, fmt.Errorf("%w: a %s job of %s %s is active", ErrConflict, p.Kind, p.RefType, p.RefID)
 }
 
 type LaneCaps struct {
