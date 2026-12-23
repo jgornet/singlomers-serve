@@ -103,8 +103,9 @@ These faults are in the code of =c28ec42= and stay open. The first 3 break funct
 
 8. A Xenium archive cannot be ingested. The =ingest= handler reads each upload as =.h5ad=, and it ignores =content_type= and =min_counts=. The FastAPI application calls =add_xenium=. This is from the code only, with no test.
 9. The first URI runs after the first Spot wake on staging failed. Refer to Measurement, Staging results. A =5xx= from the model is retried with no delay, so a short fault uses all the attempts of a run.
+10. =records.jsonl= of a run ignores its query parameters, and =report.md= has no result table. This is from the code only, with no test.
 
-The staging trial of 2026-12-23 showed faults 1 to 4 on real data. =designs/web-runtime-parity.org= has the design for faults 1 to 8.
+The staging trial of 2026-12-23 showed faults 1 to 4 on real data. =designs/web-runtime-parity.org= has a draft design for faults 1 to 8 and 10, and for the retry delay of fault 9.
 
 * Summary
 
