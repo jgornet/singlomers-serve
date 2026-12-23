@@ -126,3 +126,107 @@ gcloud container clusters resize singlomers-tf --project "$PROJECT" --location u
 `gke.sh down` keeps the Wasabi bucket `singlomers-gke`: delete it on Wasabi
 when you no longer need it. With `HUB_REPORTING=true`, the cluster's
 registration on the Cedana hub also stays.
+
+## singlomers-web: release, rollback and recovery
+
+`web.sh` deploys the web application. The server and the worker are 1 release: `web.sh image`
+builds `singlomers-web` and `singlomers-web-worker` from the same commit, and `cpu_jobs.spec`
+has a shape that only the paired worker reads. Do not deploy one without the other. Design:
+`designs/web-runtime-run-fixes.org`.
+
+Set `PROJECT` and `OAUTH_ENV_FILE` first. The SQL below uses this helper:
+
+```sh
+pg() { kubectl -n "${NAMESPACE:-singlomers-web}" exec -i singlomers-pg-1 -c postgres -- psql -d app "$@"; }
+```
+
+### 1. Staging
+
+```sh
+deploy/gke/web.sh image
+export NAMESPACE=singlomers-web-staging WEB_HOST=staging.singlomers.com \
+  S3_BUCKET=singlomers-gke-staging VALUES=deploy/gke/singlomers-web-staging.yaml
+deploy/gke/web.sh deploy
+```
+
+Then do test T25 of the design on staging: body and URI runs of `embedding` and `simulation`, a URI
+`classification`, a batch of 2 samples, a recluster, an annotated download, 1 cold wake of a Spot
+node, 1 worker interruption, and the MCP tools. The body output and the URI output of 1 sample must
+agree: `max abs diff <= 1e-5 * max abs body`. Do not continue when a check fails.
+
+### 2. Production, admin only
+
+```sh
+unset NAMESPACE WEB_HOST S3_BUCKET VALUES
+helm -n singlomers-web history singlomers-web          # record the revision of 681e9cd8
+kubectl -n singlomers-web get deploy singlomers-web -o jsonpath='{..image}'   # record the images
+deploy/gke/web.sh deploy --set smokeAdminOnly=true
+```
+
+With `smokeAdminOnly=true` the server refuses the writes of users who are not an admin, and it does
+not start the queued work from before the rollout. As an admin, make 1 new run for each task and each
+request form, and 1 batch. Open the writes when all of them are `done`:
+
+```sh
+deploy/gke/web.sh deploy --set smokeAdminOnly=false
+```
+
+### 3. Rollback
+
+A rollback to the `681e9cd8` revision is permitted **only while `smokeAdminOnly=true`**. The worker of
+that revision does not read the output of a run: it writes arrays of zeros and reports success. Thus
+no job of the new release can stay active when the old worker starts. After you open the writes, do
+not roll back: fix the fault and deploy a new release.
+
+1. Stop the server, so that it does not start more jobs, and stop the worker Jobs:
+
+   ```sh
+   kubectl -n singlomers-web scale deploy/singlomers-web --replicas=0
+   kubectl -n singlomers-web get jobs                  # then delete the Jobs of the canary runs
+   ```
+
+2. Cancel all active jobs, also those from before the rollout, and put the waiting runs back in the
+   queue. The old server does not claim a `waiting` run:
+
+   ```sh
+   pg -v ON_ERROR_STOP=1 <<'SQL'
+   BEGIN;
+   UPDATE runs SET state = 'cancelled', finished_at = now()
+    WHERE state = 'deriving'
+      AND id IN (SELECT ref_id::bigint FROM cpu_jobs
+                  WHERE ref_type = 'run' AND state IN ('queued', 'launching', 'running'));
+   UPDATE cpu_jobs SET state = 'cancelled', finished_at = now()
+    WHERE state IN ('queued', 'launching', 'running');
+   UPDATE batches SET state = 'cancelled', finished_at = now() WHERE state = 'deriving';
+   UPDATE runs SET state = 'queued', lease_until = NULL WHERE state = 'waiting';
+   SELECT state, count(*) FROM cpu_jobs GROUP BY 1;
+   SELECT state, count(*) FROM runs GROUP BY 1;
+   COMMIT;
+   SQL
+   ```
+
+3. Roll back: `helm -n singlomers-web rollback singlomers-web <revision of 681e9cd8>`.
+
+### 4. Recovery of failed runs
+
+The server does not run a failed run again by itself. Get the approval of the owner of the
+application for the list of runs before you start. Read the list first; this changes nothing:
+
+```sh
+pg -c "SELECT id, state, status, left(error, 60) AS error FROM runs
+       WHERE state = 'failed' AND output_key IS NULL AND batch_id IS NULL ORDER BY id"
+pg -c "SELECT id, state, lease_until FROM runs WHERE state IN ('running', 'waiting', 'deriving')
+       AND COALESCE(lease_until, created_at) < now() - interval '1 hour'"
+```
+
+Then retry the approved runs as an admin, in groups of 5 to 10. Wait until each group ends, and record
+its results, before you start the next group:
+
+| What failed                                   | Call                           | Result                                    |
+|-----------------------------------------------|--------------------------------|-------------------------------------------|
+| A single run with no model output             | `POST /api/runs/{id}/retry`    | 200: the run is `queued` again             |
+| A single run with an output, no artifacts     | `POST /api/runs/{id}/retry`    | 202: 1 `derive_run` job, no model request |
+| A run of a batch                              | `POST /api/batches/{id}/retry` | The failed runs of the batch start again  |
+
+`POST /api/runs/{id}/retry` gives 409 for a run of a batch. A run from before the rollout with
+`normalize` in its input gives 422 in its derive job: make a new run.

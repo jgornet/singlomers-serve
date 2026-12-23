@@ -7,7 +7,7 @@ manifest="$(cat)"
 need() {
   local pattern="$1"
   local label="$2"
-  if ! printf '%s\n' "$manifest" | grep -Eq -- "$pattern"; then
+  if ! grep -Eq -- "$pattern" <<<"$manifest"; then
     echo "missing expected manifest entry: $label ($pattern)" >&2
     exit 1
   fi
@@ -16,7 +16,7 @@ need() {
 forbid() {
   local pattern="$1"
   local label="$2"
-  if printf '%s\n' "$manifest" | grep -Eq -- "$pattern"; then
+  if grep -Eq -- "$pattern" <<<"$manifest"; then
     echo "unexpected manifest entry: $label ($pattern)" >&2
     exit 1
   fi
