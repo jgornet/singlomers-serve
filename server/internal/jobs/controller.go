@@ -17,7 +17,11 @@ import (
 	"github.com/jgornet/singlomers-serve/server/internal/store"
 )
 
-const MaxStockoutRequeues = 6
+const (
+	MaxStockoutRequeues = 6
+	batchSweepInterval  = 15 * time.Second
+	batchSweepLimit     = 50
+)
 
 type ControllerConfig struct {
 	LaneCaps     store.LaneCaps
@@ -75,7 +79,14 @@ func (c *JobController) Run(ctx context.Context) error {
 	}()
 	ticker := time.NewTicker(c.cfg.PollInterval)
 	defer ticker.Stop()
+	var swept time.Time
 	for {
+		if time.Since(swept) >= batchSweepInterval {
+			swept = time.Now()
+			if _, err := c.store.FinishReadyBatches(ctx, batchSweepLimit, c.cfg.SmokeCutoff); err != nil && ctx.Err() == nil {
+				slog.Error("batch sweep failed", "err", err)
+			}
+		}
 		_ = c.Reconcile(ctx)
 		select {
 		case <-ctx.Done():
@@ -343,11 +354,15 @@ func (c *JobController) domainUpdater(ctx context.Context, j store.CPUJob, res s
 			switch j.Kind {
 			case "derive_run":
 				id, _ := strconv.ParseInt(j.RefID, 10, 64)
-				_, err := tx.Exec(ctx, `UPDATE runs SET state = 'failed', derive_attempts = $2, error = $3, finished_at = now() WHERE id = $1`, id, j.Attempt, res.Error)
-				return err
+				if _, err := tx.Exec(ctx, `
+					UPDATE runs SET state = 'failed', derive_attempts = $2, error = $3, finished_at = now()
+					WHERE id = $1 AND state = 'deriving'`, id, j.Attempt, res.Error); err != nil {
+					return err
+				}
+				return c.store.AdvanceBatchOfRunTx(ctx, tx, id)
 			case "derive_batch":
 				id, _ := strconv.ParseInt(j.RefID, 10, 64)
-				_, err := tx.Exec(ctx, `UPDATE batches SET state = 'failed', derive_attempts = $2, error = $3, finished_at = now() WHERE id = $1`, id, j.Attempt, res.Error)
+				_, err := tx.Exec(ctx, `UPDATE batches SET state = 'failed', derive_attempts = $2, error = $3, finished_at = now() WHERE id = $1 AND state = 'deriving'`, id, j.Attempt, res.Error)
 				return err
 			case "cpu_fit", "build_request":
 				id, _ := strconv.ParseInt(j.RefID, 10, 64)
@@ -363,6 +378,10 @@ func (c *JobController) domainUpdater(ctx context.Context, j store.CPUJob, res s
 		var storageBytes int64
 		if sb, ok := payload["storage_bytes"].(float64); ok {
 			storageBytes = int64(sb)
+		}
+		var deriveSeconds *float64 // the worker measures it, so it has no Pod start in it
+		if v, ok := payload["derive_seconds"].(float64); ok {
+			deriveSeconds = &v
 		}
 
 		switch j.Kind {
@@ -401,10 +420,13 @@ func (c *JobController) domainUpdater(ctx context.Context, j store.CPUJob, res s
 			}
 		case "derive_run":
 			id, _ := strconv.ParseInt(j.RefID, 10, 64)
-			_, err := tx.Exec(ctx, `
-				UPDATE runs SET state = 'done', artifact_generation = $2, storage_bytes = $3, finished_at = now()
-				WHERE id = $1`, id, gen, storageBytes)
-			return err
+			if _, err := tx.Exec(ctx, `
+				UPDATE runs SET state = 'done', artifact_generation = $2, storage_bytes = $3, finished_at = now(), error = NULL,
+				    derive_seconds = $4
+				WHERE id = $1 AND state = 'deriving'`, id, gen, storageBytes, deriveSeconds); err != nil {
+				return err
+			}
+			return c.store.AdvanceBatchOfRunTx(ctx, tx, id)
 		case "recluster":
 			id, _ := strconv.ParseInt(j.RefID, 10, 64)
 			_, err := tx.Exec(ctx, `
@@ -414,8 +436,9 @@ func (c *JobController) domainUpdater(ctx context.Context, j store.CPUJob, res s
 		case "derive_batch":
 			id, _ := strconv.ParseInt(j.RefID, 10, 64)
 			_, err := tx.Exec(ctx, `
-				UPDATE batches SET state = 'done', artifact_generation = $2, storage_bytes = $3, finished_at = now()
-				WHERE id = $1`, id, gen, storageBytes)
+				UPDATE batches SET state = 'done', artifact_generation = $2, storage_bytes = $3, finished_at = now(), error = NULL,
+				    derive_seconds = $4
+				WHERE id = $1 AND state = 'deriving'`, id, gen, storageBytes, deriveSeconds)
 			return err
 		case "batch_recluster":
 			id, _ := strconv.ParseInt(j.RefID, 10, 64)

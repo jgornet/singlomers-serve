@@ -180,17 +180,28 @@ func (s *Store) RecoverExpiredRunLeases(ctx context.Context, maxAttempts int, mi
 	return tag.RowsAffected(), err
 }
 
+// FailOrRetryRunCAS queues a run again after a retryable fault, or fails it. The last member that fails ends its batch.
 func (s *Store) FailOrRetryRunCAS(ctx context.Context, runID, epoch int64, status int, errMsg string, retryable bool, maxAttempts int) (bool, error) {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE runs
-		SET state = CASE WHEN $4 AND attempts < $5 THEN 'queued' ELSE 'failed' END,
-		    status = $3,
-		    error = $6,
-		    lease_until = NULL,
-		    finished_at = CASE WHEN $4 AND attempts < $5 THEN NULL ELSE now() END
-		WHERE id = $1 AND state = 'running' AND dispatch_epoch = $2`,
-		runID, epoch, status, retryable, maxAttempts, truncate500(errMsg))
-	return tag.RowsAffected() == 1, err
+	var changed bool
+	err := s.settleRun(ctx, runID, func(tx pgx.Tx) (bool, error) {
+		var state string
+		err := tx.QueryRow(ctx, `
+			UPDATE runs
+			SET state = CASE WHEN $4 AND attempts < $5 THEN 'queued' ELSE 'failed' END,
+			    status = $3,
+			    error = $6,
+			    lease_until = NULL,
+			    finished_at = CASE WHEN $4 AND attempts < $5 THEN NULL ELSE now() END
+			WHERE id = $1 AND state = 'running' AND dispatch_epoch = $2
+			RETURNING state`,
+			runID, epoch, status, retryable, maxAttempts, truncate500(errMsg)).Scan(&state)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		changed = err == nil
+		return state == "failed", err
+	})
+	return changed && err == nil, err
 }
 
 // SetRunRequestCAS records the form ("body" or "uri") and the size of the request of a run before its GPU call.
@@ -204,10 +215,15 @@ func (s *Store) SetRunRequestCAS(ctx context.Context, runID, epoch int64, form s
 
 // MarkRunCancelledCAS ends a run whose GPU call or wake wait stopped after a cancel request.
 func (s *Store) MarkRunCancelledCAS(ctx context.Context, runID, epoch int64) (bool, error) {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE runs SET state = 'cancelled', lease_until = NULL, finished_at = now()
-		WHERE id = $1 AND state IN ('running', 'waiting') AND dispatch_epoch = $2`, runID, epoch)
-	return tag.RowsAffected() == 1, err
+	var changed bool
+	err := s.settleRun(ctx, runID, func(tx pgx.Tx) (bool, error) {
+		tag, err := tx.Exec(ctx, `
+			UPDATE runs SET state = 'cancelled', lease_until = NULL, finished_at = now()
+			WHERE id = $1 AND state IN ('running', 'waiting') AND dispatch_epoch = $2`, runID, epoch)
+		changed = err == nil && tag.RowsAffected() == 1
+		return changed, err
+	})
+	return changed && err == nil, err
 }
 
 // CompleteGPURunAndEnqueueDeriveCAS moves a run to deriving and enqueues its derive_run job in 1 transaction.
@@ -480,46 +496,42 @@ func (s *Store) RetryRunDeriveTx(ctx context.Context, runID int64) (CPUJob, erro
 	return j, tx.Commit(ctx)
 }
 
-// CancelRunTx cancels a queued, running, waiting, or deriving run and marks any active cpu_jobs cancelled.
+// CancelRunTx cancels a queued, running, waiting, or deriving run and marks any active cpu_jobs cancelled. A running or
+// waiting run ends in the leader. The cancel of the last active member ends its batch.
 func (s *Store) CancelRunTx(ctx context.Context, runID int64) ([]string, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback(ctx)
-
-	var state string
-	err = tx.QueryRow(ctx, `SELECT state FROM runs WHERE id = $1 FOR UPDATE`, runID).Scan(&state)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	if state == "done" || state == "failed" || state == "cancelled" {
-		return nil, fmt.Errorf("%w: run %d is already %s", ErrConflict, runID, state)
-	}
-	if _, err := tx.Exec(ctx, `
-		UPDATE runs
-		SET cancel_requested = TRUE,
-		    state = CASE WHEN state IN ('queued', 'deriving') THEN 'cancelled' ELSE state END,
-		    finished_at = CASE WHEN state IN ('queued', 'deriving') THEN now() ELSE finished_at END
-		WHERE id = $1`, runID); err != nil {
-		return nil, err
-	}
-	rows, err := tx.Query(ctx, `
-		UPDATE cpu_jobs
-		SET cancel_requested = TRUE,
-		    state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END,
-		    finished_at = CASE WHEN state = 'queued' THEN now() ELSE finished_at END
-		WHERE state IN ('queued', 'launching', 'running') AND ref_type = 'run' AND ref_id = $1
-		RETURNING COALESCE(k8s_job_name, '')`, strconv.FormatInt(runID, 10))
-	if err != nil {
-		return nil, err
-	}
-	names, err := collectNonEmpty(rows)
-	if err != nil {
-		return nil, err
-	}
-	return names, tx.Commit(ctx)
+	var names []string
+	err := s.settleRun(ctx, runID, func(tx pgx.Tx) (bool, error) {
+		var state string
+		err := tx.QueryRow(ctx, `SELECT state FROM runs WHERE id = $1 FOR UPDATE`, runID).Scan(&state)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, ErrNotFound
+		}
+		if err != nil {
+			return false, err
+		}
+		if state == "done" || state == "failed" || state == "cancelled" {
+			return false, fmt.Errorf("%w: run %d is already %s", ErrConflict, runID, state)
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE runs
+			SET cancel_requested = TRUE,
+			    state = CASE WHEN state IN ('queued', 'deriving') THEN 'cancelled' ELSE state END,
+			    finished_at = CASE WHEN state IN ('queued', 'deriving') THEN now() ELSE finished_at END
+			WHERE id = $1`, runID); err != nil {
+			return false, err
+		}
+		rows, err := tx.Query(ctx, `
+			UPDATE cpu_jobs
+			SET cancel_requested = TRUE,
+			    state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END,
+			    finished_at = CASE WHEN state = 'queued' THEN now() ELSE finished_at END
+			WHERE state IN ('queued', 'launching', 'running') AND ref_type = 'run' AND ref_id = $1
+			RETURNING COALESCE(k8s_job_name, '')`, strconv.FormatInt(runID, 10))
+		if err != nil {
+			return false, err
+		}
+		names, err = collectNonEmpty(rows)
+		return state == "queued" || state == "deriving", err
+	})
+	return names, err
 }

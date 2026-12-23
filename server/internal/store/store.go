@@ -449,6 +449,8 @@ func (s *Store) RevokeUserTx(ctx context.Context, userID int64, reason string) e
 	return tx.Commit(ctx)
 }
 
+// ApplyJobResultCAS records the result of a job attempt, and calls applyDomain in the same transaction. The transaction
+// locks the batch of the job before the job itself, in the lock order of a cancel.
 func (s *Store) ApplyJobResultCAS(
 	ctx context.Context, jobID uuid.UUID, attempt int, res JobResultFile,
 	applyDomain func(tx pgx.Tx) error,
@@ -456,12 +458,6 @@ func (s *Store) ApplyJobResultCAS(
 	if res.Attempt != attempt {
 		return false, fmt.Errorf("attempt mismatch: got %d want %d", res.Attempt, attempt)
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback(ctx)
-
 	var httpCode *int
 	if res.HTTPCode != 0 {
 		hc := res.HTTPCode
@@ -476,23 +472,35 @@ func (s *Store) ApplyJobResultCAS(
 	if len(res.Result) > 0 {
 		resBytes = res.Result
 	}
-	tag, err := tx.Exec(ctx, `
-		UPDATE cpu_jobs
-		SET state = $1, result = $2, http_code = $3, error = $4,
-		    peak_rss_bytes = $5, finished_at = now()
-		WHERE id = $6 AND state IN ('launching', 'running')
-		  AND attempt = $7 AND cancel_requested = FALSE`,
-		res.TargetState(), resBytes, httpCode, errText, res.PeakRSSBytes, jobID, attempt,
-	)
-	if err != nil || tag.RowsAffected() == 0 {
-		return false, err
-	}
-	if applyDomain != nil {
-		if err := applyDomain(tx); err != nil {
-			return false, err
+	applied := false
+	err := s.inTx(ctx, func(tx pgx.Tx) error {
+		applied = false
+		if _, err := tx.Exec(ctx, `
+			SELECT 1 FROM batches WHERE id = (
+				SELECT CASE j.ref_type WHEN 'batch' THEN j.ref_id::bigint
+				       WHEN 'run' THEN (SELECT r.batch_id FROM runs r WHERE r.id = j.ref_id::bigint) END
+				FROM cpu_jobs j WHERE j.id = $1)
+			FOR UPDATE`, jobID); err != nil {
+			return err
 		}
-	}
-	return true, tx.Commit(ctx)
+		tag, err := tx.Exec(ctx, `
+			UPDATE cpu_jobs
+			SET state = $1, result = $2, http_code = $3, error = $4,
+			    peak_rss_bytes = $5, finished_at = now()
+			WHERE id = $6 AND state IN ('launching', 'running')
+			  AND attempt = $7 AND cancel_requested = FALSE`,
+			res.TargetState(), resBytes, httpCode, errText, res.PeakRSSBytes, jobID, attempt,
+		)
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		applied = true
+		if applyDomain != nil {
+			return applyDomain(tx)
+		}
+		return nil
+	})
+	return applied && err == nil, err
 }
 
 func (s *Store) AuthenticateActiveJobToken(ctx context.Context, jobID uuid.UUID, token string) (CPUJob, error) {

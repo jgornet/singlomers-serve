@@ -409,32 +409,13 @@ func (s *HTTPServer) handleCancelBatch(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid batch id")
 		return
 	}
-	tx, err := s.store.Pool().Begin(r.Context())
+	k8sNames, err := s.store.CancelBatchTx(r.Context(), id)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer tx.Rollback(r.Context())
-	if _, err := tx.Exec(r.Context(), `
-		UPDATE batches SET cancel_requested = TRUE, state = 'cancelled', finished_at = now()
-		WHERE id = $1 AND state IN ('queued', 'running', 'deriving')`, id); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	_, _ = tx.Exec(r.Context(), `
-		UPDATE runs SET cancel_requested = TRUE,
-		    state = CASE WHEN state IN ('queued', 'deriving') THEN 'cancelled' ELSE state END
-		WHERE batch_id = $1 AND state IN ('queued', 'running', 'waiting', 'deriving')`, id)
-	_, _ = tx.Exec(r.Context(), `
-		UPDATE cpu_jobs SET cancel_requested = TRUE,
-		    state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END
-		WHERE state IN ('queued', 'launching', 'running') AND ref_type = 'batch' AND ref_id = $1`, strconv.FormatInt(id, 10))
-	if err := tx.Commit(r.Context()); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 	s.wake()
-	writeJSON(w, http.StatusOK, map[string]any{"id": id, "state": "cancelled"})
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "state": "cancelled", "cancelled_jobs": k8sNames})
 }
 
 func (s *HTTPServer) handleRetryBatch(w http.ResponseWriter, r *http.Request) {
@@ -443,54 +424,13 @@ func (s *HTTPServer) handleRetryBatch(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid batch id")
 		return
 	}
-	tx, err := s.store.Pool().Begin(r.Context())
+	state, err := s.store.RetryBatchTx(r.Context(), id)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeStoreError(w, err)
 		return
-	}
-	defer tx.Rollback(r.Context())
-	var state string
-	if err := tx.QueryRow(r.Context(), `SELECT state FROM batches WHERE id = $1 FOR UPDATE`, id).Scan(&state); err != nil {
-		writeJSONError(w, http.StatusNotFound, "unknown batch")
-		return
-	}
-	if state != "cancelled" && state != "failed" && state != "done" {
-		writeJSONError(w, http.StatusConflict, "batch is active")
-		return
-	}
-	tag, err := tx.Exec(r.Context(), `
-		UPDATE runs SET state = 'queued', cancel_requested = FALSE, attempts = 0, derive_attempts = 0, error = NULL, finished_at = NULL
-		WHERE batch_id = $1 AND state IN ('failed', 'cancelled')`, id)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	nextState := "deriving"
-	if tag.RowsAffected() > 0 {
-		nextState = "running"
-	}
-	if _, err := tx.Exec(r.Context(), `
-		UPDATE batches SET state = $2, cancel_requested = FALSE, derive_attempts = 0, error = NULL, finished_at = NULL
-		WHERE id = $1`, id, nextState); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if err := tx.Commit(r.Context()); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if nextState == "deriving" {
-		specBytes, err := s.store.DeriveBatchSpec(r.Context(), s.store.Pool(), id)
-		if err != nil {
-			writeStoreError(w, err)
-			return
-		}
-		_, _, _ = s.store.EnqueueCPUJob(r.Context(), store.EnqueueCPUJobParams{
-			Kind: "derive_batch", Lane: "bulk", RefType: "batch", RefID: strconv.FormatInt(id, 10), Spec: specBytes,
-		})
 	}
 	s.wake()
-	writeJSON(w, http.StatusOK, map[string]any{"id": id, "state": nextState})
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "state": state})
 }
 
 func (s *HTTPServer) handleReclusterBatch(w http.ResponseWriter, r *http.Request) {
