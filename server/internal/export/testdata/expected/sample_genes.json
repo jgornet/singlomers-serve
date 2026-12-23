@@ -1,0 +1,90 @@
+{
+ "ensembl": [
+  {
+   "id": "ENSG1",
+   "symbol": "TP53"
+  },
+  {
+   "id": "ENSG2",
+   "symbol": "MALAT1"
+  },
+  {
+   "id": "ENSG2",
+   "symbol": "MALAT1"
+  },
+  {
+   "id": "ENSG4",
+   "symbol": null
+  },
+  {
+   "id": "ENSG5",
+   "symbol": null
+  }
+ ],
+ "feature_name": [
+  {
+   "id": "not",
+   "symbol": "TP53"
+  },
+  {
+   "id": "the",
+   "symbol": "MALAT1"
+  },
+  {
+   "id": "first",
+   "symbol": "MALAT1"
+  },
+  {
+   "id": "symbol",
+   "symbol": null
+  },
+  {
+   "id": "column",
+   "symbol": null
+  }
+ ],
+ "gene_names": [
+  {
+   "id": "TP53",
+   "symbol": "not"
+  },
+  {
+   "id": "MALAT1",
+   "symbol": "the"
+  },
+  {
+   "id": "MALAT1",
+   "symbol": "first"
+  },
+  {
+   "id": "nan",
+   "symbol": "symbol"
+  },
+  {
+   "id": "",
+   "symbol": "column"
+  }
+ ],
+ "index": [
+  {
+   "id": "g1",
+   "symbol": "TP53"
+  },
+  {
+   "id": "g2",
+   "symbol": "MALAT1"
+  },
+  {
+   "id": "g3",
+   "symbol": "MALAT1"
+  },
+  {
+   "id": "g/4",
+   "symbol": null
+  },
+  {
+   "id": "g:5",
+   "symbol": null
+  }
+ ]
+}

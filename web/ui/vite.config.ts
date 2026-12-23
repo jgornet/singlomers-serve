@@ -5,6 +5,8 @@ const api = process.env.API_URL ?? 'http://127.0.0.1:8080'
 
 export default defineConfig({
   plugins: [svelte()],
+  // A component test mounts the client build of Svelte, not the server build that Node selects.
+  resolve: process.env.VITEST ? { conditions: ['browser'] } : undefined,
   build: {
     outDir: '../../server/internal/ui/assets',
     emptyOutDir: true,

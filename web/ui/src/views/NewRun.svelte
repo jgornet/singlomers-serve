@@ -38,6 +38,7 @@
     ViewGene,
   } from '../lib/types'
   import { cn, formatBytes, formatGiB, statePillClass } from '../lib/utils'
+  import GeneMatches from './GeneMatches.svelte'
   import PreprocessModal from './PreprocessModal.svelte'
 
   interface Props {
@@ -720,27 +721,13 @@
                           autocomplete="off"
                         />
                         {#if activeGeneDropdown === row.id && matches.length > 0}
-                          <div
-                            class="absolute left-0 right-0 top-full z-20 mt-1 max-h-48 overflow-y-auto rounded-md border border-border bg-white shadow-md"
-                            data-testid="clamp-gene-dropdown"
-                          >
-                            {#each matches as g (g.id)}
-                              <button
-                                type="button"
-                                class="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs hover:bg-muted"
-                                onmousedown={(e) => {
-                                  e.preventDefault()
-                                  row.gene = mode === 'batch' ? (g.symbol ?? g.id) : g.id
-                                  activeGeneDropdown = null
-                                }}
-                              >
-                                <span class="font-mono font-medium">{g.symbol ?? g.id}</span>
-                                {#if g.symbol}
-                                  <span class="font-mono text-[11px] text-muted-foreground">{g.id}</span>
-                                {/if}
-                              </button>
-                            {/each}
-                          </div>
+                          <GeneMatches
+                            {matches}
+                            onpick={(g) => {
+                              row.gene = mode === 'batch' ? (g.symbol ?? g.id) : g.id
+                              activeGeneDropdown = null
+                            }}
+                          />
                         {/if}
                       </div>
 

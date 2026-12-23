@@ -9,6 +9,7 @@ from pathlib import Path
 
 import anndata
 import h5py
+import pandas as pd
 
 KNOCKDOWN = -math.log1p(1e4)
 OVEREXPRESS = math.log1p(1e4)
@@ -101,7 +102,7 @@ def sample_genes(sample_h5ad: Path, gene_key: str = "index") -> list[dict[str, s
     sym_col = next((col for col in SYMBOL_COLUMNS if col in var.columns and col != gene_key), None)
     if sym_col is None:
         return [{"id": gid, "symbol": None} for gid in ids]
-    symbols = [None if v is None else str(v) for v in var[sym_col].tolist()]
+    symbols = [None if pd.isna(v) else str(v) for v in var[sym_col].tolist()]
     return [{"id": gid, "symbol": (sym or None)} for gid, sym in zip(ids, symbols, strict=True)]
 
 

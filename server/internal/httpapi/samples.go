@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/jgornet/singlomers-serve/server/internal/export"
 	"github.com/jgornet/singlomers-serve/server/internal/store"
 )
 
@@ -294,13 +295,10 @@ func (s *HTTPServer) handleSampleColumn(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *HTTPServer) handleSampleGenes(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	geneKey := r.URL.Query().Get("gene_key")
-	if geneKey == "" {
-		geneKey = "index"
-	}
-	var gen string
-	if err := s.store.Pool().QueryRow(r.Context(), `SELECT artifact_generation FROM samples WHERE id = $1`, id).Scan(&gen); err != nil {
+	var gen, geneKey string
+	if err := s.store.Pool().QueryRow(r.Context(), `
+		SELECT artifact_generation, COALESCE(NULLIF($2, ''), NULLIF(summary->>'gene_key', ''), 'index')
+		FROM samples WHERE id = $1`, r.PathValue("id"), r.URL.Query().Get("gene_key")).Scan(&gen, &geneKey); err != nil {
 		writeJSONError(w, http.StatusNotFound, "unknown sample")
 		return
 	}
@@ -309,7 +307,12 @@ func (s *HTTPServer) handleSampleGenes(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "manifest unavailable")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"gene_key": geneKey, "genes": man.Var[geneKey]})
+	genes, err := export.SampleGenes(man, geneKey)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("var has no column %q", geneKey))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"gene_key": geneKey, "genes": genes})
 }
 
 func (s *HTTPServer) handlePreprocessSample(w http.ResponseWriter, r *http.Request) {
