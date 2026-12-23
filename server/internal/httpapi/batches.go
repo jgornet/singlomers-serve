@@ -80,6 +80,11 @@ func (s *HTTPServer) handleListBatches(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+const (
+	minBatchSamples = 2
+	maxBatchSamples = 64
+)
+
 // batchRequest is the body of POST /api/batches and POST /api/batches/check. It names its samples with members, which
 // have 1 input each, or with sample_ids and 1 input_policy for all.
 type batchRequest struct {
@@ -119,6 +124,9 @@ func (s *HTTPServer) readBatchRequest(r *http.Request) (admittedBatch, error) {
 	if out.Arguments == nil {
 		out.Arguments = map[string]any{}
 	}
+	if value := out.Arguments["min_cells_per_sample"]; value == nil || value == "" {
+		out.Arguments["min_cells_per_sample"] = 100 // the default of the pipeline, so that each stored row has it
+	}
 	if out.InputPolicy == nil {
 		out.InputPolicy = map[string]any{}
 	}
@@ -134,6 +142,9 @@ func (s *HTTPServer) readBatchRequest(r *http.Request) (admittedBatch, error) {
 		for _, m := range out.Members {
 			ids, inputs = append(ids, m.SampleID), append(inputs, m.Input)
 		}
+	}
+	if len(ids) < minBatchSamples || len(ids) > maxBatchSamples {
+		return out, refuse(http.StatusBadRequest, "a batch has %d to %d samples, not %d", minBatchSamples, maxBatchSamples, len(ids))
 	}
 	samples, err := s.loadAdmissionSamples(r.Context(), ids)
 	if err != nil {

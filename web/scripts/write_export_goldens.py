@@ -20,6 +20,7 @@ import pandas as pd
 import scipy.sparse
 
 from singlomers_web.clamps import sample_genes
+from singlomers_web.runs import ARGUMENTS, TASK_ARGUMENTS
 from singlomers_web.samples import format_sample, sample_column, summarize, write_csc
 from singlomers_web.worker_cli import build_sample_artifacts
 
@@ -121,10 +122,22 @@ def sample_goldens(tmp: Path) -> dict[str, bytes]:
     return out
 
 
+def argument_types() -> dict:
+    """The answer of /api/config for the arguments of a run."""
+    return {
+        "arguments": {name: kind.__name__ for name, kind in ARGUMENTS.items()},
+        "task_arguments": {
+            task: {n: kind.__name__ for n, kind in args.items()} for task, args in TASK_ARGUMENTS.items()
+        },
+    }
+
+
 def goldens() -> dict[str, bytes]:
     """Each golden file by its path in testdata."""
     with tempfile.TemporaryDirectory() as tmp:
-        return sample_goldens(Path(tmp))
+        out = sample_goldens(Path(tmp))
+    out["expected/argument_types.json"] = dumps(argument_types())
+    return out
 
 
 def main() -> None:

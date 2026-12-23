@@ -1,0 +1,20 @@
+{
+ "arguments": {
+  "cells_per_batch": "int",
+  "knn": "int",
+  "knn_radius": "int",
+  "min_cells_per_sample": "int",
+  "num_hops": "int",
+  "radius": "float"
+ },
+ "task_arguments": {
+  "classification": {},
+  "embedding": {
+   "with_centre_cells": "bool"
+  },
+  "simulation": {
+   "clamps": "str",
+   "num_steps": "int"
+  }
+ }
+}

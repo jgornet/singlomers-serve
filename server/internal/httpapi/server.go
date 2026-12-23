@@ -326,6 +326,17 @@ func (s *HTTPServer) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(w, "singlomers_http_requests_total %d\n", s.reqCount.Load())
 }
 
+// The types of the arguments of a run, as ARGUMENTS and TASK_ARGUMENTS of runs.py.
+var (
+	argumentTypes = map[string]string{
+		"radius": "float", "knn": "int", "knn_radius": "int", "min_cells_per_sample": "int", "num_hops": "int",
+		"cells_per_batch": "int",
+	}
+	taskArgumentTypes = map[string]map[string]string{
+		"embedding": {"with_centre_cells": "bool"}, "simulation": {"num_steps": "int", "clamps": "str"}, "classification": {},
+	}
+)
+
 func (s *HTTPServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 	var used int64
 	if s.store != nil {
@@ -344,8 +355,8 @@ func (s *HTTPServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		"max_gpu_seconds_cap":       43200,
 		"preempt_mode":              "graceful_sigterm",
 		"tasks":                     []string{"embedding", "simulation", "classification"},
-		"arguments":                 map[string]string{"radius": "20", "min_cells_per_sample": "1", "with_centre_cells": "true"},
-		"task_arguments":            map[string]map[string]string{"simulation": {"num_steps": "1"}},
+		"arguments":                 argumentTypes,
+		"task_arguments":            taskArgumentTypes,
 		"max_preprocess_nnz":        s.cfg.MaxPreprocessNnz,
 		"max_batch_embedding_cells": s.cfg.MaxBatchEmbeddingCells,
 		"max_cpu_fit_cells":         s.cfg.MaxCPUFitCells,

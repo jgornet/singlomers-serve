@@ -191,8 +191,7 @@ test.describe('the runtime path from an upload to an annotated download (T24)', 
         model: MODEL,
         task: 'embedding',
         sample_ids: sampleIds,
-        arguments: {},
-        input_policy: { min_cells_per_sample: 10 },
+        arguments: { min_cells_per_sample: 10 },
       },
     })
     expect(created.status(), await created.text()).toBe(201)

@@ -177,6 +177,7 @@ func TestAdmission(t *testing.T) {
 	}
 	members := map[string]any{"name": "m", "model": "m", "task": "embedding", "members": []any{
 		map[string]any{"sample_id": "three", "input": map[string]any{"gene_key": "ensembl", "coordinates_key": "X_pos"}},
+		map[string]any{"sample_id": "four"},
 	}}
 	if code := call(t, h, "POST", "/api/batches", members, nil); code != 201 {
 		t.Fatalf("batch with members: %d", code)
