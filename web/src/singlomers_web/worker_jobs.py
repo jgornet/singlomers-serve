@@ -14,7 +14,8 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from singlomers_web import derive
+from singlomers_web import batch_derive, derive, training
+from singlomers_web.batches import iter_batch_tar
 from singlomers_web.client import RunFailed
 from singlomers_web.samples import BadSample, summarize
 from singlomers_web.settings import Settings
@@ -164,8 +165,90 @@ def annotated(ws: Workspace) -> dict[str, Any]:
     return ws.publish_download(target, "annotated.h5ad")
 
 
+def batch_members(ws: Workspace) -> list[dict]:
+    """The members of the spec in batch order, as batch_derive.batch_members() reads them from the Store."""
+    members = []
+    for member in ws.spec["members"]:
+        run, sample, _ = ws.rows(member)
+        names = {f"sample_{key}": sample[key] for key in ("name", "cells", "summary")}
+        members.append({**run, **names})
+    return members
+
+
+def derive_batch(ws: Workspace) -> dict[str, Any]:
+    batch, members = sqlite_row(ws.spec["batch"]), batch_members(ws)
+    for member in members:
+        files = ws.manifest(member["artifact_generation"])
+        names = ["view.json"]
+        if batch["task"] == "classification":
+            wanted = ("pred_class.bin", "confidence.bin", "margin.bin")
+            names += [n for n in files if n.startswith("columns/") and (n[8:] in wanted or n[8:].startswith("prob_"))]
+        elif batch["task"] == "embedding":
+            ws.output(member)
+        ws.fetch(files, ws.root / "runs" / str(member["id"]), names)
+    start = time.perf_counter()
+    batch_derive.derive_batch_from_paths(ws.root, batch, members)
+    seconds = time.perf_counter() - start
+    return {**ws.publish(ws.root / "batches" / str(batch["id"]), "batch"), "derive_seconds": round(seconds, 3)}
+
+
+def batch_recluster(ws: Workspace) -> dict[str, Any]:
+    folder = ws.root / "batches" / str(ws.spec["batch_id"])
+    files = ws.manifest(str(ws.spec["prior_generation"]))
+    ws.fetch(files, folder, ["view.json", "graph.npz", *[n for n in ("nearest.npy",) if n in files]])
+    clusters = batch_derive.batch_clusters_again(folder, float(ws.spec["resolution"]))
+    return {**publish_clusters(ws, folder, "batch", files), "clusters": clusters["clusters"]}
+
+
+def batch_annotated(ws: Workspace) -> dict[str, Any]:
+    batch, members = sqlite_row(ws.spec["batch"]), batch_members(ws)
+    for member in members:
+        fetch_annotated_inputs(ws, member, ws.manifest(member["artifact_generation"]))
+    names = ANNOTATED_BATCH_FILES if batch["task"] == "embedding" else ("view.json",)
+    files = ws.manifest(str(ws.spec["batch_generation"]))
+    ws.fetch(files, ws.root / "batches" / str(batch["id"]), names)
+    target = ws.root / "tmp" / "archive.tar"
+    with open(target, "wb") as archive:
+        for chunk in iter_batch_tar(Settings(data_dir=ws.root), batch, members, "annotated"):
+            archive.write(chunk)
+    return ws.publish_download(target, "archive.tar")
+
+
+def cpu_fit(ws: Workspace) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """The result, and the files that the server promotes to `training/{id}/classifier/`."""
+    job, members = ws.spec["training"], ws.spec["members"]
+    hyper = dict(job.get("hyperparams") or {})
+    if not hyper.get("label_key"):
+        raise training.TrainingError(400, "classifier-fit requires hyperparams.label_key")
+    cells = sum(m["sample"]["cells"] for m in members)
+    if cells > Settings.max_cpu_fit_cells:
+        raise training.TrainingError(
+            400,
+            f"the source has {cells} cells, and the CPU fit takes at most {Settings.max_cpu_fit_cells}; "
+            "use the GPU classifier-fit",
+        )
+    runs = []
+    for member in members:
+        run, sample, _ = ws.rows(member)
+        ws.output(run)
+        runs.append({"id": run["id"], "sample_id": sample["id"], "name": sample["name"]})
+    raw, metrics = training.fit_classifier_cpu_from_paths(ws.root, runs, hyper)
+    result = {
+        "training_job_id": int(job["id"]),
+        "classifier_id": metrics["classifier_sha256"][:16],
+        "sha256": metrics["classifier_sha256"],
+        "hidden_size": metrics["hidden_size"],
+        "classes": metrics["classes"],
+        "metrics": metrics,
+    }
+    return result, {"classifier.skops": raw, "metrics.json": json.dumps(metrics).encode()}
+
+
 HANDLERS = {
     "derive_run": derive_run,
     "recluster": recluster,
     "annotated": annotated,
+    "derive_batch": derive_batch,
+    "batch_recluster": batch_recluster,
+    "batch_annotated": batch_annotated,
 }

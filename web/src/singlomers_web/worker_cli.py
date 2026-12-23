@@ -381,6 +381,22 @@ def dispatch_kind(
             )
         return {"training_job_id": tjob, "prepared_samples": len(sids)}, promotions
 
+    if kind == "cpu_fit":
+        with tempfile.TemporaryDirectory(prefix="singlomers-job-") as tmp:
+            result, files = worker_jobs.cpu_fit(worker_jobs.Workspace(spec, signer, Path(tmp)))
+        for name, data in files.items():
+            staged = f"{out_prefix}/classifier/{name}"
+            signer.put_bytes(wasabi_bucket, staged, data)
+            promotions.append(
+                {
+                    "bucket": wasabi_bucket,
+                    "staging_key": staged,
+                    "target_key": f"training/{result['training_job_id']}/classifier/{name}",
+                    "bytes": len(data),
+                }
+            )
+        return result, promotions
+
     raise BadSample(f"unhandled kind {kind}")
 
 

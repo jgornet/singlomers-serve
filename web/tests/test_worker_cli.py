@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import sqlite3
+import tarfile
 import time
 import uuid
 from pathlib import Path
@@ -16,7 +17,8 @@ import pandas as pd
 import pytest
 import scipy.sparse
 
-from singlomers_web import derive, worker_cli
+from singlomers_web import batch_derive, derive, worker_cli
+from singlomers_web.training import validate_skops_bytes
 from tests.conftest import make_h5ad
 
 HOT, COLD = "singlomers-gke-hot", "singlomers-gke"
@@ -336,6 +338,120 @@ def test_t23_a_failed_part_aborts_the_multipart_upload(lab: Lab) -> None:
     with pytest.raises(httpx.HTTPStatusError):  # the storage failed, so the Job crashes and the controller retries it
         lab.job({"kind": "derive_run", "run_id": 1, **member}, **small)
     assert lab.tr.multipart_aborted == 1 and lab.tr.multipart == {}
+
+
+def cohort(lab: Lab, task: str, sizes: list[int]) -> tuple[dict, list[dict]]:
+    """A batch row and its members, each with the state done and its views."""
+    members = []
+    for i, cells in enumerate(sizes):
+        sample = lab.sample(f"s{i}", cells=cells, seed=i)
+        if task == "embedding":
+            output = embedding(cells, i)
+        else:
+            output = npz(cells) if task == "classification" else simulation(lab, sample)
+        members.append(
+            lab.run(sample, task, output, batch_id=5, **({"radius": "400.0"} if task != "embedding" else {}))
+        )
+        lab.derive(members[-1])
+    batch = {
+        "id": 5,
+        "name": "cohort",
+        "model": "m",
+        "task": task,
+        "classifier_id": None,
+        "arguments": {},
+        "state": "deriving",
+        "artifact_generation": "",
+        "created_at": "2026-12-23T00:00:00Z",
+    }
+    return batch, members
+
+
+@pytest.mark.parametrize("task", ["embedding", "classification", "simulation"])
+def test_t21_derive_batch_makes_a_cohort_view(lab: Lab, task: str) -> None:
+    batch, members = cohort(lab, task, [45, 30])
+    payload, files = lab.ok({"kind": "derive_batch", "batch_id": 5, "batch": batch, "members": members})
+    view = json.loads(lab.read(files, "view.json"))
+    assert (view["task"], view["cells"], view["num_samples"]) == (task, 75, 2)
+    assert [s["offset"] for s in view["samples"]] == [0, 45] and payload["derive_seconds"] > 0
+    assert np.bincount(np.frombuffer(lab.read(files, "sample.bin"), "<u2")).tolist() == [45, 30]
+    if task == "embedding":
+        assert view["clusters"]["count"] > 1 and {"graph.npz", "pca.npy", "umap.npy"} <= set(files)
+    elif task == "classification":
+        assert [s["cells"] for s in view["classification"]["per_sample"]] == [45, 30]
+        assert len(lab.read(files, "prob_2.bin")) == 75 * 4
+    else:
+        assert len(view["per_sample"]) == 2 and view["gene_leaderboard"]
+
+    lab.tr.objects[(HOT, "gen/empty/manifest.json")] = b'{"files": {}}'
+    members[0]["run"]["artifact_generation"] = "empty"
+    result, _ = lab.job({"kind": "derive_batch", "batch_id": 5, "batch": batch, "members": members})
+    assert result["http_code"] == 422 and "view.json" in result["error"]
+
+
+def test_t21_batch_recluster_with_landmarks_and_t20_the_tar(lab: Lab, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The clusters of the landmarks go to each cell, and the tar has the members in the order of the batch."""
+    batch, members = cohort(lab, "embedding", [60, 45])
+    original = batch_derive.derive_batch_from_paths
+    monkeypatch.setattr(  # landmarks above 70 cells, in place of 1,000,000
+        batch_derive, "derive_batch_from_paths", lambda *args: original(*args, max_cells=70)
+    )
+    payload, before = lab.ok({"kind": "derive_batch", "batch_id": 5, "batch": batch, "members": members})
+    first = payload["artifact_generation"]
+    assert json.loads(lab.read(before, "view.json"))["landmarks"] == 70 and "nearest.npy" in before
+    spec = {"batch_id": 5, "batch": batch, "resolution": 3.0, "prior_generation": first}
+    payload, after = lab.ok({"kind": "batch_recluster", **spec})
+    assert {n for n in after if after[n] != before[n]} == {"view.json", "cluster.bin", "columns/cluster.bin"}
+    labels = np.frombuffer(lab.read(after, "cluster.bin"), "<u2")
+    view = json.loads(lab.read(after, "view.json"))
+    assert labels.size == 105 and labels.max() + 1 == view["clusters"]["count"] == payload["clusters"]["count"]
+
+    spec = {"batch_id": 5, "batch": batch, "members": members, "batch_generation": payload["artifact_generation"]}
+    payload, _ = lab.ok({"kind": "batch_annotated", **spec}, multipart_threshold=5000, multipart_part_size=50_000)
+    raw = lab.tr.objects[(COLD, payload["download_object_key"])]
+    assert payload["download_object_key"].endswith("/archive.tar") and lab.tr.multipart_completed >= 1
+    with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+        names = tar.getnames()
+        manifest = json.loads(tar.extractfile("manifest.json").read())
+        assert names[:2] == ["manifest.json", "summary.csv"] and len(names) == 4
+        assert [m["run_id"] for m in manifest["members"]] == [1, 2]
+        second = anndata.read_h5ad(io.BytesIO(tar.extractfile(names[3]).read()))
+    assert second.n_obs == 45 and second.obsm["X_singlomers_batch_umap"].shape == (45, 2)
+    assert second.obs["singlomers_batch_leiden"].astype(int).tolist() == labels[60:].tolist()
+
+
+@pytest.mark.parametrize("sizes", [[45], [45, 30, 36]])
+def test_t22_cpu_fit_and_validate_skops(lab: Lab, sizes: list[int]) -> None:
+    """T22: a verified classifier of 1 run or of a batch, with the values for the row in `classifiers`."""
+    _, members = cohort(lab, "embedding", sizes)
+    training = {"id": 7, "name": "t", "recipe": "classifier-fit", "hyperparams": {"label_key": "cell_type"}}
+    spec = {"kind": "cpu_fit", "training_job_id": 7, "training": training, "members": members}
+    result, generation = lab.job(spec)
+    assert result["status"] == "ok", result["error"]
+    payload = result["result"]
+    assert (payload["hidden_size"], payload["classes"]) == (16, ["type_0", "type_1", "type_2"])
+    assert payload["classifier_id"] == payload["sha256"][:16] and payload["metrics"]["accuracy"] > 0.9
+    targets = {p["target_key"]: p["staging_key"] for p in result["promotions"]}
+    assert set(targets) == {f"training/7/classifier/{name}" for name in ("classifier.skops", "metrics.json")}
+    raw = lab.tr.objects[(COLD, targets["training/7/classifier/classifier.skops"])]
+    assert validate_skops_bytes(raw) == (16, payload["classes"], payload["sha256"])
+
+    lab.tr.objects[(COLD, "uri-staging/sk1")] = raw
+    result, _ = lab.job({"kind": "validate_skops", "staging_key": "uri-staging/sk1"})
+    assert (result["result"]["hidden_size"], result["result"]["classes"]) == (16, payload["classes"])
+    lab.tr.objects[(COLD, "uri-staging/sk2")] = b"SKOPS_VALID_BYTES"
+    result, _ = lab.job({"kind": "validate_skops", "staging_key": "uri-staging/sk2"})
+    assert (result["status"], result["http_code"], result["promotions"]) == ("error", 400, [])
+    for hyper in ({"label_key": "nope"}, {}):
+        result, _ = lab.job({**spec, "training": {**training, "hyperparams": hyper}})
+        assert (result["status"], result["http_code"]) == ("error", 400), result
+
+
+def test_t23_a_test_covers_each_kind() -> None:
+    """T23: each kind has a job in this file, and the `lab` fixture blocks sqlite3.connect in all of them."""
+    source = Path(__file__).read_text()
+    assert all(f'"kind": "{kind}"' in source for kind in worker_cli.RUNTIME_JOB_KINDS)
+    assert len(worker_cli.RUNTIME_JOB_KINDS) == 12
 
 
 def test_t14_ingest_kinds_and_multipart(lab: Lab, tmp_path: Path) -> None:
