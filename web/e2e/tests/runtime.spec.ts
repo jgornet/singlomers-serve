@@ -179,7 +179,7 @@ test.describe('the runtime path from an upload to an annotated download (T24)', 
     expect((await file.body()).subarray(0, 8)).toEqual(Buffer.from('\x89HDF\r\n\x1a\n', 'latin1'))
   })
 
-  test('a batch ends with a joint view of its samples', async ({ request }) => {
+  test('a batch ends with a joint view of its samples, and a delete removes it', async ({ request }) => {
     const sampleIds: string[] = []
     for (const index of [1, 2, 3]) {
       const path = join(dirname(FIXTURE), `singlomers-e2e-cohort-${index}.h5ad`)
@@ -204,6 +204,10 @@ test.describe('the runtime path from an upload to an annotated download (T24)', 
     expect(view.clusters.count).toBeGreaterThan(0)
     expect((await column(request, base, 'cluster')).byteLength).toBe(3 * CELLS * 2)
     expect((await column(request, base, 'umap_1')).byteLength).toBe(3 * CELLS * 4)
+
+    const deleted = await request.delete(base, { headers: HEADERS })
+    expect(deleted.status(), await deleted.text()).toBe(200)
+    expect((await request.get(base)).status()).toBe(404)
   })
 })
 

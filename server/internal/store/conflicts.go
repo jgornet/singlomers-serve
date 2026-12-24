@@ -255,8 +255,8 @@ func (s *Store) DeleteBatchTx(ctx context.Context, batchID int64) ([]string, err
 		    finished_at = CASE WHEN state = 'queued' THEN now() ELSE finished_at END
 		WHERE state IN ('queued', 'launching', 'running')
 		  AND ((ref_type = 'batch' AND ref_id = $1)
-		       OR (ref_type = 'run' AND ref_id IN (SELECT id::text FROM runs WHERE batch_id = $1)))
-		RETURNING COALESCE(k8s_job_name, '')`, strconv.FormatInt(batchID, 10))
+		       OR (ref_type = 'run' AND ref_id IN (SELECT id::text FROM runs WHERE batch_id = $2)))
+		RETURNING COALESCE(k8s_job_name, '')`, strconv.FormatInt(batchID, 10), batchID)
 	if err != nil {
 		return nil, err
 	}

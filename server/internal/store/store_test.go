@@ -205,3 +205,53 @@ func TestT2ConflictMatrixAndReaderLeases(t *testing.T) {
 	}
 	_ = s.ReleaseReaderLease(ctx, lease.ID)
 }
+
+// A delete of a batch removes its runs, and cancels the jobs of the batch and of its runs.
+func TestDeleteBatchCancelsTheJobsOfItsRuns(t *testing.T) {
+	ctx := context.Background()
+	s := setupStore(t, "")
+	var batchID, runID, otherID int64
+	if err := s.Pool().QueryRow(ctx, `
+		WITH one AS (INSERT INTO samples (id, name, source, bytes, cells, genes, summary, artifact_generation, storage_bytes)
+			VALUES ('s1', 'sample1', 'upload', 100, 10, 5, '{}', 'g1', 500) RETURNING id)
+		INSERT INTO batches (name, model, task, arguments, input_policy, state, total_runs, turn)
+		SELECT 'b', 'm1', 'embedding', '{}', '{}', 'done', 1, 0 FROM one RETURNING id`).Scan(&batchID); err != nil {
+		t.Fatal(err)
+	}
+	for id, batch := range map[*int64]*int64{&runID: &batchID, &otherID: nil} {
+		if err := s.Pool().QueryRow(ctx, `
+			INSERT INTO runs (sample_id, batch_id, model, task, arguments, input, state)
+			VALUES ('s1', $1, 'm1', 'embedding', '{}', '{}', 'done') RETURNING id`, batch).Scan(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	jobs := map[string]string{}
+	for name, ref := range map[string][2]string{
+		"batch": {"batch", strconv.FormatInt(batchID, 10)}, "run": {"run", strconv.FormatInt(runID, 10)},
+		"other": {"run", strconv.FormatInt(otherID, 10)},
+	} {
+		j, _, err := s.EnqueueCPUJob(ctx, store.EnqueueCPUJobParams{
+			Kind: "recluster", Lane: "interactive", RefType: ref[0], RefID: ref[1], Spec: json.RawMessage(`{}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		jobs[name] = j.ID.String()
+	}
+	if _, err := s.DeleteBatchTx(ctx, batchID); err != nil {
+		t.Fatalf("DeleteBatchTx: %v", err)
+	}
+	for name, want := range map[string]string{"batch": "cancelled", "run": "cancelled", "other": "queued"} {
+		var state string
+		if err := s.Pool().QueryRow(ctx, `SELECT state FROM cpu_jobs WHERE id = $1`, jobs[name]).Scan(&state); err != nil || state != want {
+			t.Errorf("job of the %s: state %q, want %q (%v)", name, state, want, err)
+		}
+	}
+	var runs int
+	if err := s.Pool().QueryRow(ctx, `SELECT count(*) FROM runs`).Scan(&runs); err != nil || runs != 1 {
+		t.Errorf("%d runs stay, want 1 (%v)", runs, err)
+	}
+	if _, err := s.DeleteBatchTx(ctx, batchID); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("second delete: %v, want ErrNotFound", err)
+	}
+}
