@@ -42,7 +42,6 @@ NECESSARY = {
     ],
     ("batch", "classification"): ["view.json", *columns("x", "y", "sample", "pred_class", "confidence", "margin")],
     ("batch", "simulation"): ["view.json"],
-    ("sample", ""): ["columns/manifest.json"],
 }
 
 
@@ -75,25 +74,36 @@ def main() -> int:
     listing = output(["gcloud", "storage", "ls", f"gs://{args.bucket}/gen/**"])
     objects = {line.removeprefix(f"gs://{args.bucket}/") for line in listing.split()}
 
-    # 2 kinds of resource name more files in a document: the labels of a classification, and the cell IDs of a sample.
-    documents = {}
-    for row in rows:
-        name = {"sample": "columns/manifest.json", "run": "view.json"}.get(row["kind"])
-        if name and (row["kind"] == "sample" or row["task"] == "classification"):
-            key = f"gen/{row['generation']}/{name}"
-            if key in objects:
-                documents[key] = row
-    read = read_documents(args.bucket, list(documents))
+    # The manifest of a generation names its files, and a file can be in an older generation: a recluster writes only
+    # the new clusters. A sample has columns/manifest.json, and a generation of the backfill can have no manifest.
+    names = {"sample": "columns/manifest.json"}
+    keys = [f"gen/{row['generation']}/{names.get(row['kind'], 'manifest.json')}" for row in rows]
+    manifests = read_documents(args.bucket, sorted({key for key in keys if key in objects}))
+
+    def stored(row: dict, key: str, name: str) -> str:
+        """The key of a file of a generation, from its manifest."""
+        files = manifests.get(key, {}).get("files") or {}
+        return files.get(name) or files.get(name.removeprefix("columns/")) or f"gen/{row['generation']}/{name}"
+
+    views = {
+        key: stored(row, key, "view.json")
+        for row, key in zip(rows, keys, strict=True)
+        if (row["kind"], row["task"]) == ("run", "classification")
+    }
+    labels = read_documents(args.bucket, sorted({view for view in views.values() if view in objects}))
 
     missing, counts = 0, {}
-    for row in rows:
-        prefix = f"gen/{row['generation']}/"
-        need = [prefix + name for name in NECESSARY[row["kind"], row["task"]]]
-        if row["kind"] == "sample" and (manifest := read.get(prefix + "columns/manifest.json")):
-            need.append(manifest.get("cell_id_key") or prefix + "the cell_id_key of the manifest")
-        if row["task"] == "classification" and row["kind"] == "run" and (view := read.get(prefix + "view.json")):
-            need += [prefix + f"columns/prob_{k}.bin" for k in range(len(view["classification"]["labels"]))]
-        absent = [key for key in need if key not in objects] if row["generation"] else ["a generation"]
+    for row, key in zip(rows, keys, strict=True):
+        need = (
+            [key]
+            if row["kind"] == "sample"
+            else [stored(row, key, name) for name in NECESSARY[row["kind"], row["task"]]]
+        )
+        if row["kind"] == "sample" and key in manifests:
+            need.append(manifests[key].get("cell_id_key") or "the cell_id_key of the manifest")
+        if view := labels.get(views.get(key, "")):
+            need += [stored(row, key, f"columns/prob_{k}.bin") for k in range(len(view["classification"]["labels"]))]
+        absent = [name for name in need if name not in objects] if row["generation"] else ["a generation"]
         kind = f"{row['task']} {row['kind']}".strip()
         total, bad = counts.get(kind, (0, 0))
         counts[kind] = (total + 1, bad + bool(absent))
