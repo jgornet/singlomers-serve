@@ -8,32 +8,48 @@
 
 As of 2026-12-24. Step numbers are those of the Work plan. The branch is =feat/web-runtime-parity= of =singlomers-serve=, from =d9f47a5=. There is no pull request.
 
-| Step | What                                   | State                                                      |
-|------+----------------------------------------+------------------------------------------------------------|
-| 1    | Genes                                  | Done, =7d7371a=                                              |
-| 2    | Sample object and columns              | Done, =7d996b5=                                              |
-| 3    | Batch defaults, limits and =/api/config= | Done, =5c91ce0=                                              |
-| 4    | Revocation header                      | Done, =c9ddca5=                                              |
-| 5    | Run table                              | Done, =8a28026=                                              |
-| 6    | Batch summary and table                | Done, =67a0cb8=                                              |
-| 7    | Raw archive                            | Done, =35de006=                                              |
-| 8    | Comparison                             | Done, =12eb65b=                                              |
-| 9    | Records and report                     | Done, =f48cecb=                                              |
-| 10   | =gene_stats.npy=                         | Done, =8076db4=                                              |
-| 11   | Functions with no store                | Done, =548811d=                                              |
-| 12   | Specifications and admission           | Done, =93924b4=                                              |
-| 13   | Worker handlers                        | Done, =49beb17=                                              |
-| 14   | Publication of samples                 | Done, =73423ed=                                              |
-| 15   | Training inputs                        | Done, =fc8a825=                                              |
-| 16   | Retry delay                            | Done, =155825a=                                              |
-| 17   | Browser tests                          | Done, =b99e7a3=                                              |
-| 18   | Release                                | In progress: the inventory is done, staging is not started |
+| Step | What                                   | State                                                                              |
+|------+----------------------------------------+------------------------------------------------------------------------------------|
+| 1    | Genes                                  | Done, =7d7371a=                                                                      |
+| 2    | Sample object and columns              | Done, =7d996b5=                                                                      |
+| 3    | Batch defaults, limits and =/api/config= | Done, =5c91ce0=                                                                      |
+| 4    | Revocation header                      | Done, =c9ddca5=                                                                      |
+| 5    | Run table                              | Done, =8a28026=                                                                      |
+| 6    | Batch summary and table                | Done, =67a0cb8=                                                                      |
+| 7    | Raw archive                            | Done, =35de006=                                                                      |
+| 8    | Comparison                             | Done, =12eb65b=                                                                      |
+| 9    | Records and report                     | Done, =f48cecb=                                                                      |
+| 10   | =gene_stats.npy=                         | Done, =8076db4=                                                                      |
+| 11   | Functions with no store                | Done, =548811d=                                                                      |
+| 12   | Specifications and admission           | Done, =93924b4=                                                                      |
+| 13   | Worker handlers                        | Done, =49beb17=                                                                      |
+| 14   | Publication of samples                 | Done, =73423ed=                                                                      |
+| 15   | Training inputs                        | Done, =fc8a825=                                                                      |
+| 16   | Retry delay                            | Done, =155825a=                                                                      |
+| 17   | Browser tests                          | Done, =b99e7a3=                                                                      |
+| 18   | Release                                | In progress: T18 passed, M3 and M5 need the peak memory, production is not started |
 
 Not verified:
 
-- No step runs on staging or in production. T18 and M1-M6 are not started.
+- No step runs in production.
+- M3 and M5: the peak memory of the jobs. The values are in =cpu_jobs= of staging, and the sign-in to the cluster ended before they were read.
+- M6: the time through the gateway. Staging has no DNS record, so the test used a port-forward.
+- The commits =3a883dc=, =150d42f= and =0bf4a88= do not run on staging yet.
 
-=scripts/inventory-export-files.py= ran on production on 2026-12-23 and found no missing file: 134 embedding runs, 9 simulation runs, 2 embedding batches and 422 samples. Production has no classification.
+T18 passed on staging on 2026-12-24 with the images of =321f845= (Helm revision 9), the model =cifm-v1-100m-data-v1-23m= and 2 public Visium samples of a spinal cord (5,156 and 3,642 spots, 18,085 genes):
+
+- In the browser: upload, Preprocess & QC as a preview and as a run, a synthetic Xenium archive, an embedding from a cold GPU node, a simulation with 2 perturbations and 2 steps, the comparison of a classification, 3 batches, each CSV file and an archive.
+- With the agent tools: =singlomers_query_run_records= with 5 filters and 1 bad sort, =singlomers_preprocess_sample= as a dry run and as a run.
+- 2 training jobs, with 1 and 5 samples, prepared their inputs. The test then cancelled them.
+
+The trial found 2 faults outside the 11 faults of this design. Both are corrected on this branch:
+
+- =DELETE /api/batches/<id>= gave 500 for each batch, because =DeleteBatchTx= compared a number with a text (=3a883dc=). Production has this fault.
+- 1 sample with no list of checks stopped the New run form for all samples (=150d42f=). Only a synthetic sample of staging has no list, and no sample in production.
+
+1 fault stays open: the preflight check of a run always reports =0 of N genes match model vocabulary= and passes. The Go server gives =sanity.CheckRun= no vocabulary, so a sample with no gene of the model is not refused.
+
+=scripts/inventory-export-files.py= ran on production on 2026-12-24 and found no missing file: 134 embedding runs, 9 simulation runs, 2 embedding batches and 422 samples. Production has no classification.
 
 ** Where the code differs from the design
 
@@ -757,7 +773,7 @@ A test of a Go route is in a new file that uses only existing helpers. A test of
 
 * Measurement
 
-Nothing is measured yet. The numbers below are targets.
+The targets:
 
 | Id | Target                                                                                                                             | How to measure                                                       |
 |----+------------------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------------------------|
@@ -767,6 +783,17 @@ Nothing is measured yet. The numbers below are targets.
 | M4 | Dry run of a sample with 100,000 cells on a warm node: less than 30 s from the request to the report                               | 5 requests on staging                                                |
 | M5 | =build_request=: peak RSS does not grow with the number of samples                                                                   | 1 sample and 5 samples of 300 MB                                     |
 | M6 | Batch table of 1,000,000 cells: first byte in less than 2 s, and the end before the timeout of the gateway                         | =curl -w= on staging and through the gateway                           |
+
+Results on staging on 2026-12-24, with the images of =321f845= and synthetic samples. The requests used a port-forward to 1 server pod.
+
+| Id | Result                                                                                                                                                              | Target met               |
+|----+---------------------------------------------------------------------------------------------------------------------------------------------------------------------+--------------------------|
+| M1 | 2 tables of 1,000,000 cells (152 MB each) at the same time, 1 client with a limit of 1 MB/s: peak 43.4 MiB of the container, 53.7 MiB in the full trial. No restart | Yes                      |
+| M2 | 60,000 genes, 20 requests: p50 0.34 s, p95 0.58 s, maximum 0.78 s                                                                                                   | Yes                      |
+| M3 | 100,000 cells with 240,000,000 values, =minimal= preset: 299 s from the request to the end. Peak memory not read                                                      | Time only                |
+| M4 | 100,000 cells with 20,000,000 values, 5 dry runs: 11.3, 18.3, 11.3, 11.2 and 10.2 s                                                                                 | Yes                      |
+| M5 | 1 sample of 303 MB: 35 s. 5 samples of 303 MB: 108 s. Peak memory not read                                                                                          | Not known                |
+| M6 | First byte 0.73 s for 1 request, 1.23 s and 2.03 s for 2 requests at the same time. End after 13.1 s for 1 request. Gateway not measured                            | Yes, without the gateway |
 
 * Open questions
 
