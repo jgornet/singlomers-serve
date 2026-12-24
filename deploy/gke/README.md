@@ -238,3 +238,28 @@ its results, before you start the next group:
 
 `POST /api/runs/{id}/retry` gives 409 for a run of a batch. A run from before the rollout with
 `normalize` in its input gives 422 in its derive job: make a new run.
+
+### 5. Release of `designs/web-runtime-parity.org`
+
+First list the generations that miss a file of the exports. The script only reads, and it takes some minutes:
+
+```sh
+scripts/inventory-export-files.py      # production; --namespace and --bucket select another installation
+```
+
+Exit code 0 and `0 with a missing file` in each line is the expected result. Do not continue when a line names a
+missing file: the CSV files and the archive of that run or batch would fail.
+
+Then install both images on staging as in part 1, and do test T18: the browser cases of `web/e2e` with a real
+sample, 1 training job that ends its `build_request` job with `done`, and the MCP tools
+`singlomers_query_run_records` with a filter and `singlomers_preprocess_sample` as a dry run and as a run. Measure
+M1 to M6 of the design. Production follows as in part 2.
+
+A rollback to `c212499` is permitted, also after you open the writes: the old server reads all rows of this release.
+The old worker does not know the new job specifications, so cancel those jobs before `helm rollback`:
+
+```sh
+pg -c "UPDATE cpu_jobs SET state = 'cancelled', cancel_requested = TRUE, finished_at = now()
+       WHERE kind IN ('ingest', 'preprocess', 'preprocess_dry_run', 'build_request')
+       AND state IN ('queued', 'launching', 'running')"
+```
