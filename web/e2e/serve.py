@@ -1,8 +1,9 @@
-"""Start fake Switchyard and singlomers-web (Go + PostgreSQL + ExecDispatcher, or FastAPI) for Playwright E2E."""
+"""Start fake Switchyard and singlomers-web (Go + PostgreSQL + ExecDispatcher) for Playwright E2E."""
 
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import shutil
 import socket
@@ -29,7 +30,12 @@ REPO_ROOT = WEB_ROOT.parent
 if str(WEB_ROOT) not in sys.path:
     sys.path.insert(0, str(WEB_ROOT))
 
+from singlomers.data.vocabularies import resolve_known_vocabulary  # noqa: E402
+
 from tests.fake_switchyard import make_fake  # noqa: E402
+from tests.xenium_fixture import pack_zip, write_xenium_dir  # noqa: E402
+
+MODEL = "cifm-v1-100m-data-v1-23m"
 
 
 def free_port() -> int:
@@ -50,6 +56,7 @@ def write_fixture_h5ad(path: Path, seed: int = 11) -> None:
         {
             "<img src=x onerror=window.__xss=1>": pd.Categorical([f"group_{i % 3}" for i in range(cells)]),
             "score": np.linspace(0.0, 1.0, cells, dtype=np.float32),
+            "cell_type": pd.Categorical([("immune", "stroma", "tumour")[i % 3] for i in range(cells)]),
         },
         index=[f"cell_{i}" for i in range(cells)],
     )
@@ -62,6 +69,26 @@ def write_fixture_h5ad(path: Path, seed: int = 11) -> None:
     adata.write_h5ad(path)
 
 
+def write_raw_h5ad(path: Path) -> None:
+    """Raw counts for Preprocess & QC: 60 cells, 10 genes of the model and 2 genes that the model does not have."""
+    rng = np.random.default_rng(5)
+    cells, genes = 60, 12
+    counts = rng.poisson(4.0, size=(cells, genes)).astype(np.float32)
+    counts[:, 0] += 1.0
+    counts[:4, :] = 0.0
+    counts[:4, 0] = 1.0  # 4 cells with 1 count, which QC leaves out
+    known = [entry[0] for entry in (resolve_known_vocabulary(MODEL) or [])[: genes - 2]]
+    adata = anndata.AnnData(
+        X=scipy.sparse.csr_matrix(counts),
+        obs=pd.DataFrame({"slide": [f"s{i % 2}" for i in range(cells)]}, index=[f"c{i}" for i in range(cells)]),
+        var=pd.DataFrame(
+            {"symbol": [f"SYM{i}" for i in range(genes)]}, index=[*known, "ENSG99999999998", "ENSG99999999999"]
+        ),
+        obsm={"spatial": (rng.random((cells, 2)) * 200).astype(np.float32)},
+    )
+    adata.write_h5ad(path)
+
+
 class _FakeS3Store:
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -69,9 +96,32 @@ class _FakeS3Store:
         self.uploads: dict[str, tuple[tuple[str, str], dict[int, bytes]]] = {}
 
 
-def _start_fake_s3(port: int) -> ThreadingHTTPServer:
+def classify(store: _FakeS3Store, payload: dict, task: str) -> int:
+    """The classification of the fake model, on objects as the real model has it. It is wrong for the first 3 cells."""
+    if task != "classification":
+        raise ValueError(f"the fake model has no {task} on objects")
+
+    def target(uri: str) -> tuple[str, str]:
+        bucket, _, key = uri.removeprefix("s3://").partition("/")
+        return bucket, key
+
+    with store.lock:
+        body = store.objects[target(payload["input_uri"])]
+        assert target(payload["classifier_uri"]) in store.objects
+    truth = anndata.read_h5ad(io.BytesIO(body)).obs["cell_type"].astype("category")
+    codes = truth.cat.codes.to_numpy().astype(int)
+    codes[:3] = (codes[:3] + 1) % 3
+    scores = np.full((len(codes), 3), 0.1, dtype=np.float32)
+    scores[np.arange(len(codes)), codes] = 0.8
+    output = io.BytesIO()
+    np.savez(output, scores=scores, labels=truth.cat.categories.to_numpy().astype(str))
+    with store.lock:
+        store.objects[target(payload["output_uri"])] = output.getvalue()
+    return len(codes)
+
+
+def _start_fake_s3(port: int, store: _FakeS3Store) -> ThreadingHTTPServer:
     """An S3 stand-in with what the server and the worker use: objects, ranges, copies, lists and multipart uploads."""
-    store = _FakeS3Store()
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -232,7 +282,7 @@ def _find_pg_bin() -> Path | None:
     return None
 
 
-def _run_go_backend(tmp: Path, web_port: int, fake_port: int, fixture_out: Path) -> None:
+def _run_go_backend(tmp: Path, web_port: int, fake_port: int, fixture_out: Path, objects: _FakeS3Store) -> None:
     pg_bin = _find_pg_bin()
     db_url = os.environ.get("DATABASE_URL", "")
     pg_dir: Path | None = None
@@ -262,7 +312,7 @@ def _run_go_backend(tmp: Path, web_port: int, fake_port: int, fixture_out: Path)
 
     s3_port = free_port()
     internal_port = free_port()
-    s3_srv = _start_fake_s3(s3_port)
+    s3_srv = _start_fake_s3(s3_port, objects)
 
     go_bin = os.environ.get("SINGLOMERS_WEB_BIN")
     if not go_bin:
@@ -327,12 +377,21 @@ def main() -> None:
     # 3 slides of 1 cohort for T21. Each seed gives other values, so each file is 1 sample.
     for index in (1, 2, 3):
         write_fixture_h5ad(fixture_out.with_name(f"singlomers-e2e-cohort-{index}.h5ad"), seed=20 + index)
+    # The files of the browser cases have other values, so no case finds the sample of another case.
+    write_fixture_h5ad(fixture_out.with_name("singlomers-e2e-browser.h5ad"), seed=31)
+    for index in (1, 2, 3):
+        write_fixture_h5ad(fixture_out.with_name(f"singlomers-e2e-slide-{index}.h5ad"), seed=40 + index)
+    write_raw_h5ad(fixture_out.with_name("singlomers-e2e-raw.h5ad"))
+    xenium = fixture_out.with_name("singlomers-e2e-xenium.zip")
+    pack_zip(write_xenium_dir(tmp / "xenium"), xenium)
 
     os.environ.setdefault("NUMBA_CACHE_DIR", str(tmp / "numba-cache"))
 
-    fake = make_fake(key="e2e-key", aliases=("cifm-v1-100m-data-v1-23m",))
+    fake = make_fake(key="e2e-key", aliases=(MODEL,))
     # The first task call finds no GPU worker, as a scale from zero does. T24 checks that the run waits and then ends.
     fake.state.script = [(503, {"retry-after": "1"})]
+    objects = _FakeS3Store()
+    fake.state.uri_handler = lambda payload, task: classify(objects, payload, task)
     fake_cfg = uvicorn.Config(fake, host="127.0.0.1", port=fake_port, log_level="warning")
     fake_srv = uvicorn.Server(fake_cfg)
     t = threading.Thread(target=fake_srv.run, daemon=True)
@@ -340,25 +399,8 @@ def main() -> None:
     while not fake_srv.started:
         time.sleep(0.05)
 
-    backend = os.environ.get("E2E_BACKEND", "go")
     try:
-        if backend == "fastapi":
-            from singlomers_web.app import create_app
-            from singlomers_web.settings import Settings
-
-            settings = Settings(
-                data_dir=tmp / "data",
-                switchyard_url=f"http://127.0.0.1:{fake_port}",
-                key="e2e-key",
-                host="127.0.0.1",
-                port=web_port,
-                allowed_hosts=("127.0.0.1", "localhost", "[::1]"),
-            )
-            app = create_app(settings)
-            print(f"E2E_READY http://127.0.0.1:{web_port} {fixture_out}", flush=True)
-            uvicorn.run(app, host="127.0.0.1", port=web_port, workers=1, log_level="warning")
-        else:
-            _run_go_backend(tmp, web_port, fake_port, fixture_out)
+        _run_go_backend(tmp, web_port, fake_port, fixture_out, objects)
     finally:
         fake_srv.should_exit = True
         shutil.rmtree(tmp, ignore_errors=True)

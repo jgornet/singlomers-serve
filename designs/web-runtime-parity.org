@@ -25,8 +25,8 @@ As of 2026-12-23. Step numbers are those of the Work plan. The branch is =feat/w
 | 13   | Worker handlers                        | Done, =49beb17= |
 | 14   | Publication of samples                 | Done, =73423ed= |
 | 15   | Training inputs                        | Done, =fc8a825= |
-| 16   | Retry delay                            | Done          |
-| 17   | Browser tests                          | Not started   |
+| 16   | Retry delay                            | Done, =155825a= |
+| 17   | Browser tests                          | Done          |
 | 18   | Release                                | Not started   |
 
 Not verified:
@@ -51,6 +51,8 @@ Not verified:
 - Step 14: =singlomers_get_job= and =singlomers_get_sample= read a job through the same function as =singlomers_preprocess_sample=, so no agent tool gives a preview.
 - Step 15: the total of the request bodies has the limit of 8 GiB of =_upload_inputs()=, with code 413. The signer answers 403 for a refused key and for a bad token. The worker makes a typed failure only of the first, from the text of the error.
 - Step 16: the delay applies to each retryable fault, also a fault with no answer. The jitter only adds time, so a run waits 15 s to 18 s. =POST /api/runs/{id}/retry= still refuses a queued run with 409. A cancel and then a retry removes the delay.
+- Step 17: each of the 10 new browser cases fails on =bf1b17f= and passes on this branch. =e2e/serve.py= has no FastAPI entry, as question 3 decides, and its fake model classifies on objects. The page has no control that colours a sample alone, so the case of fault 6 reads the columns by request.
+- Step 17: the workflow runs =npx playwright test= with no file name, and =playwright.config.ts= reads only =tests/=. A new test file thus always runs. The start of the server has 180 s, because =serve.py= builds it.
 
 * Summary
 

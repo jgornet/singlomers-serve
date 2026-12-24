@@ -55,4 +55,4 @@ jobs:
         with: {node-version: 22, cache: npm, cache-dependency-path: web/ui/package-lock.json}
       - run: cd web && uv sync --frozen
       - run: cd web/ui && npm ci && npm run build
-      - run: cd web/e2e && npm ci && npx playwright install chromium && npx playwright test tests/runtime.spec.ts
+      - run: cd web/e2e && npm ci && npx playwright install chromium && npx playwright test
