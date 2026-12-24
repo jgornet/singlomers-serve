@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Play, Plus, Upload, X } from 'lucide-svelte'
   import { getJson, getList, send, uploadClassifierSkops } from '../lib/api'
-  import { levelClass, needsPreprocess, preprocessSource, preprocessTargets, replaceSelection } from '../lib/checks'
+  import { hasErrors, levelClass, needsPreprocess, preprocessSource, preprocessTargets, replaceSelection } from '../lib/checks'
   import {
     buildClampSpec,
     MAX_SIMULATION_STEPS,
@@ -92,7 +92,7 @@
   let error = $state('')
 
   const validSamples = $derived(
-    samples.filter((s) => !s.summary.checks.some((c) => c.level === 'error')),
+    samples.filter((s) => !hasErrors(s)),
   )
   const selectedSample = $derived(validSamples.find((s) => s.id === sampleId) ?? null)
   const callableModels = $derived(models.filter((m) => m.callable))
@@ -229,7 +229,7 @@
     getJson<Sample[]>('/samples?compact=1')
       .then((list) => {
         samples = list
-        const valid = list.filter((s) => !s.summary.checks.some((c) => c.level === 'error'))
+        const valid = list.filter((s) => !hasErrors(s))
         if (applyPrefill(list)) return
         if (prefillRun) {
           sampleId = prefillRun.sample_id
