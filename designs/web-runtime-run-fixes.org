@@ -43,7 +43,7 @@ All checks ran on 2026-12-23 on the local Linux workstation. The full checks ran
 
 Not verified:
 
-- Production: a =classification=, a batch, a sample in the body form, and M3, M4, M5, M9 and M10. The results of the recovery are in Measurement. Helm revision 15 installed =e0d9f9a= at 20:50 UTC on 2026-12-23 in admin-only mode. Revision 16 installed =f7696a1=, which includes =45a8354=, and revision 17 opened it to all users at 21:02 UTC. The user approved this step before the canary runs. A rollback to =681e9cd8= is not safe after this time, so a fault is corrected with a new release.
+- Production: a =classification=, a batch, a sample in the URI form (the 82 runs have the body form), and M3, M4, M5, M9 and M10. The results of the recovery are in Measurement. Helm revision 15 installed =e0d9f9a= at 20:50 UTC on 2026-12-23 in admin-only mode. Revision 16 installed =f7696a1=, which includes =45a8354=, and revision 17 opened it to all users at 21:02 UTC. The user approved this step before the canary runs. A rollback to =681e9cd8= is not safe after this time, so a fault is corrected with a new release.
 - M4 on staging, and M10 during a large body run. The local results above use a fake Switchyard and a fake S3, with samples of 48 cells. The staging results are in Measurement.
 - T1, T4, T5, T7 and T13 do not fail on =c28ec42= with an assertion. The test files do not compile there, because the signatures and the test helpers are new. The regression requirement holds for T17 only.
 - The GitHub workflow =web=. The branch has no run of it.
